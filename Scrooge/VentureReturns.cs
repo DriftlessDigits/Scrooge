@@ -10,35 +10,20 @@ using System.Text.RegularExpressions;
 namespace Scrooge;
 
 /// <summary>
-/// Venture-return tracking: makes the GC exit numerically honest. Captures
-/// each collected venture reward, then derives gil-per-venture and the
-/// empirical seals-to-gil rate the routing engine has been running on a
-/// placeholder for.
+/// Venture-return tracking: captures each collected venture reward from chat and
+/// derives gil-per-venture plus the empirical seals-to-gil rate for GC scoring.
 ///
-/// Data source is CHAT, not the addon. Live receipts 2026-07-12: the
-/// RetainerTaskResult addon carries only its button bar in AtkValues
-/// ([0]=2 [1]=Reassign [2]=Confirm) through PostSetup, PostRefresh AND
-/// PostRequestedUpdate - the reward is never in the value array. But the
-/// reward always prints to chat as "You obtain a &lt;item link&gt;" with a
-/// full ItemPayload (id + HQ), whether collected by hand or clicked through
-/// by AutoRetainer in a frame.
-///
-/// The capture is the collect's own chat grammar (rebuilt twice 08-16 - the
-/// first mixed sweep proved the one-dialog-one-reward window wrong three ways:
-/// loot lines race the dialog's arm under AutoRetainer, an exploration returns
-/// several lines, and a late line captured under the NEXT retainer's session
-/// mis-stamped the venture; the full-sweep transcript then proved a completion
-/// -line gate wrong too, because Quick Exploration never prints one): "You
-/// obtain" lines buffer while a retainer session is open, and "You pay
-/// &lt;name&gt; N ventures." flushes them with the attribution and the cost in
-/// the same ordered stream as the loot. No pay line, no row - a stale buffer
-/// drops loudly rather than guessing an owner.
+/// Data source is chat rather than the <c>RetainerTaskResult</c> addon (which carries
+/// only button labels in <c>AtkValues</c>). Rewards emit <c>"You obtain ..."</c>
+/// with an <c>ItemPayload</c> (item id + HQ). <c>"You obtain"</c> lines buffer while
+/// a retainer session is open and flush on <c>"You pay &lt;name&gt; N ventures."</c>
+/// with retainer attribution and token cost; unattributed buffers expire loudly.
 /// </summary>
 internal sealed class VentureReturnTracker : IDisposable
 {
   private static readonly Regex QuantityPattern = new(@"\b(\d+)\b", RegexOptions.Compiled);
 
-  /// <summary>The collect's closing line: You pay Elwyn 2 ventures. Name and the
+  /// <summary>The collect's closing line: You pay RetainerA 2 ventures. Name and the
   /// tokens actually paid, in the same ordered stream as the loot.</summary>
   private static readonly Regex PayPattern =
     new(@"^You pay (.+?) (\d+) ventures?\.", RegexOptions.Compiled);
@@ -47,14 +32,9 @@ internal sealed class VentureReturnTracker : IDisposable
   private readonly List<(DateTime At, uint ItemId, int Qty, bool IsHq)> _pending = [];
   private static readonly TimeSpan PendingTtl = TimeSpan.FromSeconds(30);
 
-  // THE STAMP BANK (V42 fallback, live-proven necessary 08-15 same night): the game
-  // clears the retainer's VentureId BEFORE the result dialog's PostSetup fires, so
-  // the arm-time read always came back 0 and every collect logged "unstamped". The
-  // only read that works is the one taken while the venture is still OUT - so the
-  // outstanding ids are polled on a slow clock and banked per retainer, and the arm
-  // spends the banked id. The bank self-corrects: a resend writes the new id on the
-  // next poll, and an id is never overwritten by a transitional zero (GameSafe skips
-  // them), so the value at arm time is the venture that just came home.
+  // Stamp bank: the game clears a retainer's VentureId before the result dialog's
+  // PostSetup fires, so outstanding venture IDs are polled periodically while out
+  // and banked per retainer (GameSafe skips transitional zeros).
   private readonly Dictionary<string, uint> _ventureBank = new(StringComparer.Ordinal);
   private DateTime _nextBankPoll = DateTime.MinValue;
   private static readonly TimeSpan BankPollEvery = TimeSpan.FromSeconds(5);
@@ -84,11 +64,11 @@ internal sealed class VentureReturnTracker : IDisposable
   private void OnFrameworkUpdate(Dalamud.Plugin.Services.IFramework _)
   {
     SweepPending();
-    if (DateTime.UtcNow < _nextBankPoll) return;
-    _nextBankPoll = DateTime.UtcNow + BankPollEvery;
+    if (Plugin.Clock.UtcDateTime() < _nextBankPoll) return;
+    _nextBankPoll = Plugin.Clock.UtcDateTime() + BankPollEvery;
     try
     {
-      foreach (var (name, ventureId) in GameSafe.RetainerVentures())
+      foreach (var (name, ventureId) in Plugin.Game.RetainerVentures())
         _ventureBank[name] = ventureId;
     }
     catch { /* unreadable this tick - the bank keeps what it had */ }
@@ -102,7 +82,7 @@ internal sealed class VentureReturnTracker : IDisposable
   ///   You obtain 10 Allagan silver pieces.                 &lt;- loot, one line each
   ///   You obtain 4 clumps of tumbleclaw weeds.
   ///   You assign your retainer "..."                       &lt;- (reassign, ignored)
-  ///   You pay Elwyn 2 ventures.                            &lt;- closes it: NAME + COST
+  ///   You pay RetainerA 2 ventures.                        &lt;- closes it: NAME + COST
   /// </code>
   ///
   /// Obtain lines buffer while a retainer session is open, then flush attributed
@@ -110,9 +90,8 @@ internal sealed class VentureReturnTracker : IDisposable
   /// AutoRetainer race that mis-stamped the first exploration structurally cannot
   /// cross a collect's rows onto another retainer. The venture id is the bank's
   /// entry for that name; the token cost is the pay line's own number - the game
-  /// saying what was actually paid. Explorations print a "... is now complete."
-  /// heading and quicks do not (live receipt 08-16), which is why nothing here
-  /// gates on one.
+  /// saying what was actually paid. Does not gate on completion headings because
+  /// Quick Explorations emit none.
   /// </summary>
   private void OnChatMessage(IHandleableChatMessage chatMessage)
   {
@@ -127,14 +106,12 @@ internal sealed class VentureReturnTracker : IDisposable
         return;
       }
 
-      // The verb gate keeps the duplicate "... is added to your inventory"
-      // phrasing out. THE RETAINER SESSION IS THE SCOPE, not a completion line
-      // (live receipt 08-16, Drift's full sweep transcript: Quick Exploration
-      // prints NO "is now complete." line, so a paragraph gated on one dropped
-      // every quick's reward while banking the explorations around them). A
-      // gathering or quest "You obtain" has no retainer open and buffers nowhere.
+      // Verb gate filters duplicate "... is added to your inventory" lines; scope uses
+      // OccupiedSummoningBell (not ActiveRetainerName alone, which lingers after closing
+      // the bell) and omits completion-line gating since Quick Explorations emit none.
       if (!text.StartsWith("You obtain", StringComparison.OrdinalIgnoreCase)
-          || GameSafe.ActiveRetainerName() is null)
+          || !Plugin.Game.Conditions[(int)Dalamud.Game.ClientState.Conditions.ConditionFlag.OccupiedSummoningBell]
+          || Plugin.Game.ActiveRetainerName() is null)
         return;
 
       var itemPayload = chatMessage.Message.Payloads.OfType<ItemPayload>().FirstOrDefault();
@@ -144,14 +121,12 @@ internal sealed class VentureReturnTracker : IDisposable
         return;
       }
 
-      // Quantity: leading count when present ("You obtain 2 ..."), else 1. The raw
-      // line rides the debug log (live receipt 08-16: knowing exactly which SeString
-      // arrived is what cracked the first mis-stamp - keep the evidence flowing).
+      // Quantity: leading count when present ("You obtain 2 ..."), else 1; keep raw debug log.
       var qtyMatch = QuantityPattern.Match(text);
       var quantity = qtyMatch.Success && int.TryParse(qtyMatch.Groups[1].Value, out var n) && n > 0 ? n : 1;
       Svc.Log.Debug($"[Ventures] buffered obtain line: \"{text}\" -> qty {quantity}");
 
-      _pending.Add((DateTime.UtcNow, itemPayload.ItemId, quantity, itemPayload.IsHQ));
+      _pending.Add((Plugin.Clock.UtcDateTime(), itemPayload.ItemId, quantity, itemPayload.IsHQ));
     }
     catch (Exception ex)
     {
@@ -177,7 +152,7 @@ internal sealed class VentureReturnTracker : IDisposable
     var (sheetCost, category) = ResolveVenture(ventureId);
     var cost = tokensPaid ?? sheetCost;
 
-    var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    var now = Plugin.Clock.UnixSeconds();
     foreach (var (_, itemId, quantity, isHq) in rows)
     {
       var key = (retainer, itemId, quantity, now / 60);
@@ -201,7 +176,7 @@ internal sealed class VentureReturnTracker : IDisposable
   private void SweepPending()
   {
     if (_pending.Count == 0) return;
-    if (DateTime.UtcNow - _pending[0].At < PendingTtl) return;
+    if (Plugin.Clock.UtcDateTime() - _pending[0].At < PendingTtl) return;
     Svc.Log.Warning($"[Ventures] {_pending.Count} buffered loot line(s) dropped - "
       + "no pay line arrived to attribute them");
     _pending.Clear();
@@ -237,8 +212,8 @@ internal sealed class VentureReturnTracker : IDisposable
 
 /// <summary>
 /// Derived venture economics over a rolling window. Values returns with the
-/// player's own quality-split sale prices, vendor floor as the fallback -
-/// local evidence only, same rules as everything else in the era.
+/// player's own quality-split sale prices, vendor floor as the fallback - using
+/// local evidence only.
 /// </summary>
 internal static class VentureReturns
 {
@@ -255,9 +230,9 @@ internal static class VentureReturns
   /// <summary>Rolling-window stats, cached 5 minutes. Null when storage is unavailable.</summary>
   internal static (long GilPerVenture, int Ventures, long TotalValue)? Stats()
   {
-    if (DateTime.UtcNow - _cacheAt < TimeSpan.FromMinutes(5))
+    if (Plugin.Clock.UtcDateTime() - _cacheAt < TimeSpan.FromMinutes(5))
       return _cached;
-    _cacheAt = DateTime.UtcNow;
+    _cacheAt = Plugin.Clock.UtcDateTime();
 
     try
     {
@@ -268,12 +243,13 @@ internal static class VentureReturns
         return _cached = (0, 0, 0);
       }
 
-      var sheet = Svc.Data.GetExcelSheet<Item>();
+      var lastSales = ReadLastSalePrices();
+
       var valued = new System.Collections.Generic.List<(long Value, int? VentureCost)>(rows.Count);
       long total = 0;
       foreach (var r in rows)
       {
-        var value = (long)ValuePerUnit(r.ItemId, r.IsHq, sheet) * r.Quantity;
+        var value = EstimatedTotalValue(r.ItemId, r.IsHq, r.Quantity, lastSales);
         total += value;
         valued.Add((value, r.VentureCost));
       }
@@ -291,16 +267,34 @@ internal static class VentureReturns
     }
   }
 
-  /// <summary>Own last sale for the variant, else vendor price - never a guess.</summary>
-  internal static int ValuePerUnit(uint itemId, bool isHq, Lumina.Excel.ExcelSheet<Item> sheet)
+  /// <summary>Loads the last-sale map once for venture valuation, logging any storage failure.</summary>
+  internal static IReadOnlyDictionary<(uint ItemId, bool IsHq), (int Price, long Timestamp, int? SoldAfterDays)> ReadLastSalePrices()
   {
-    try
+    try { return GilStorage.GetLastSalePrices(); }
+    catch (Exception ex)
     {
-      if (GilStorage.GetLastSalePrice(itemId, isHq) is int sale && sale > 0)
-        return sale;
+      Svc.Log.Warning(ex, "[Ventures] Failed to read last-sale prices; falling back to vendor values");
+      return new Dictionary<(uint ItemId, bool IsHq), (int Price, long Timestamp, int? SoldAfterDays)>();
     }
-    catch { /* storage unavailable - vendor floor below */ }
-    return sheet.TryGetRow(itemId, out var row) ? (int)row.PriceLow : 0;
+  }
+
+  /// <summary>Total estimated value for <paramref name="quantity"/> units using <paramref name="lastSales"/>, else vendor price.</summary>
+  internal static long EstimatedTotalValue(
+    uint itemId,
+    bool isHq,
+    int quantity,
+    IReadOnlyDictionary<(uint ItemId, bool IsHq), (int Price, long Timestamp, int? SoldAfterDays)> lastSales)
+    => quantity > 0 ? (long)ValuePerUnit(itemId, isHq, lastSales) * quantity : 0L;
+
+  /// <summary>Own last sale for the variant from <paramref name="lastSales"/>, else vendor price.</summary>
+  internal static int ValuePerUnit(
+    uint itemId,
+    bool isHq,
+    IReadOnlyDictionary<(uint ItemId, bool IsHq), (int Price, long Timestamp, int? SoldAfterDays)> lastSales)
+  {
+    if (lastSales.TryGetValue((itemId, isHq), out var sale) && sale.Price > 0)
+      return sale.Price;
+    return ItemCatalog.VendorPrice(itemId);
   }
 
   /// <summary>
@@ -309,12 +303,9 @@ internal static class VentureReturns
   /// rows exist - callers fall back to the config placeholder. THE number the GC
   /// exit was waiting for.
   ///
-  /// <para>Stamped rows only (V42, 08-15). The old form divided gil-per-venture by
-  /// a config knob that asserted every venture costs 2 tokens; the sheet says what
-  /// each one cost and the row carries it, so nothing here is believed any more.
-  /// Pre-stamp rows are excluded whole - value and cost both - because imputing
-  /// their cost is the guess the knob died for. <see cref="Stats"/> still counts
-  /// them: gil-per-venture is type-blind by nature and correct as it stands.</para>
+  /// <para>Uses stamped rows only (<c>VentureCost</c> from the sheet). Unstamped rows
+  /// are excluded from both numerator and denominator rather than imputing cost, while
+  /// <see cref="Stats"/> keeps all rows for type-blind gil-per-venture.</para>
   /// </summary>
   internal static int? EmpiricalSealToGilRate()
   {
@@ -329,7 +320,7 @@ internal static class VentureReturns
     {
       if (GilStorage.GetVentureTokenSpan(WindowDays) is not { } span)
         return null;
-      var days = (span.Last.Ts - span.First.Ts) / 86400.0;
+      var days = (span.Last.Ts - span.First.Ts) / (double)Durations.DaySeconds;
       return days >= 1 ? (span.Last.Tokens - span.First.Tokens) / days : null;
     }
     catch { return null; }

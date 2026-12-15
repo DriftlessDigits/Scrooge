@@ -14,10 +14,10 @@ public class DecisionReceiptsTests
     long price = 150, double median = 100, int n = 5, double age = 4,
     double spread = 0.2, int depth = 3,
     double? velocity = null, int qty = 1, double? stackNorm = null,
-    double bandLow = 0, double bandHigh = 0, int segmentCount = 0, string segmentCut = "",
+    double bandLow = 0, double bandHigh = 0,
     int? queuePosition = null, int clusterSize = 0)
     => new(price, median, n, age, spread, depth, velocity, qty, stackNorm,
-           bandLow, bandHigh, segmentCount, segmentCut, queuePosition, clusterSize);
+           bandLow, bandHigh, queuePosition, clusterSize);
 
   // --- Relative coordinates (item-agnostic) -----------------------------
 
@@ -167,7 +167,7 @@ public class DecisionReceiptsTests
     Assert.Equal(OutcomeState.Open, default(OutcomeState));
   }
 
-  // --- The band and the segment's story (A2/A4c) ------------------------
+  // --- The band (A4c) -----------------------------------------------------
 
   [Fact]
   public void BandRides_RelativeLikeEveryOtherCoordinate()
@@ -191,13 +191,21 @@ public class DecisionReceiptsTests
   }
 
   [Fact]
-  public void SegmentStory_RidesVerbatim()
+  public void NoReceiptCarriesTheSegmentsStory()
   {
-    // Who was still voting, and what demoted the rest - the receipt has to read
-    // back without re-deriving the segment from a tape that has moved on.
-    var c = Compute(Inputs(segmentCount: 7, segmentCut: "Cliff"));
+    // Board Pricing ruling 3 (2026-10-18): the going rate is the weighted median
+    // of the last twenty sales and nothing picks an era out of them, so there is
+    // no segment to narrate. segment_n / segment_cut retired with the V59 rung.
+    Assert.DoesNotContain(typeof(ReceiptInputs).GetProperties().Concat(typeof(ReceiptCoordinates).GetProperties()), p => p.Name.Contains("Segment"));
+  }
 
-    Assert.Equal(7, c.SegmentCount);
-    Assert.Equal("Cliff", c.SegmentCut);
+  [Fact]
+  public void NoVerdictOrReceiptCarriesTheQueueDoctrineShadow()
+  {
+    // Board Pricing ruling 4 (2026-10-18): the write-only "queue alone" shadow
+    // that rode every decision since 08-23 came down after losing both ways on
+    // 4,089 paired receipts. A future idea that wants a shadow earns its own.
+    Assert.DoesNotContain(typeof(LaneDecision).GetProperties(), p => p.Name.Contains("Shadow"));
+    Assert.DoesNotContain(typeof(ReceiptInputs).GetProperties().Concat(typeof(ReceiptCoordinates).GetProperties()), p => p.Name.Contains("Shadow"));
   }
 }

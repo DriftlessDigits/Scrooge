@@ -281,7 +281,7 @@ public class CachedPostTests
   {
     // A cached post must never dress as a fresh board read.
     var line = CachedPostNote.Line(1890, Now - 7200, Now).Line;
-    Assert.Equal("List: Posted at 1,890. Priced from your Look, 2 hours old.", line);
+    Assert.Equal("List: Posted at 1,890. Priced from your bag scan, 2 hours old.", line);
   }
 
   [Fact]

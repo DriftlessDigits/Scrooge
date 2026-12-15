@@ -105,7 +105,7 @@ public class RoundResumeTests
     var line = RoundResume.Line(LookDone, LookDone.AddHours(2), 34, 2);
 
     Assert.Equal(
-      "Look done 22:10 (2 hours ago) - 34 decisions cached, 2 rulings owed - resume the Act half.",
+      "Board read done 22:10 (2 hours ago) - 34 decisions cached, 2 rulings owed.",
       line);
   }
 
@@ -158,8 +158,8 @@ public class RoundResumeTests
     foreach (var hours in new[] { 0.01, 1, 6, 30, 200 })
     {
       var line = RoundResume.Line(LookDone, LookDone.AddHours(hours), 3, 1);
-      Assert.EndsWith("- 3 decisions cached, 1 ruling owed - resume the Act half.", line);
-      Assert.StartsWith("Look done 22:10 (", line);
+      Assert.EndsWith("- 3 decisions cached, 1 ruling owed.", line);
+      Assert.StartsWith("Board read done 22:10 (", line);
     }
   }
 

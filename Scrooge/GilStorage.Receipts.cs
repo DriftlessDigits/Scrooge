@@ -10,28 +10,24 @@ namespace Scrooge;
 ///
 /// <para>A receipt outlives the decision on purpose. It is opened with the ask, filled
 /// in when the item sells, and closed unfilled when the item is pulled, vanishes, or
-/// simply never clears — because a decision that produced no sale is still evidence,
+/// simply never clears - because a decision that produced no sale is still evidence,
 /// and dropping it would grade us only on the wins.</para>
 /// </summary>
 internal static partial class GilStorage
 {
   // =========================================================================
-  // Decision receipts (V19) — one row per pricing decision, relative coords
+  // Decision receipts (V19) - one row per pricing decision, relative coords
   // =========================================================================
 
   /// <summary>
-  /// Writes one decision receipt (design Section 4) and prunes the LISTING LANE -
-  /// (item, quality, retainer) - back to its most-recent
-  /// <paramref name="keepPerLane"/> receipts (bounded by inventory, not time; each
-  /// listing keeps its own window rather than sharing one with every other
-  /// retainer holding the same item). All coordinates are relative and
-  /// item-agnostic; arm_id + item_category +
-  /// stack coords ride from day one. The outcome join (time_to_clear / outcome_state)
-  /// is left open — a GilTrack confirm or an evict fills it later, never here.
+  /// Writes one decision receipt and prunes the listing lane (item, quality, retainer)
+  /// back to its most-recent <paramref name="keepPerLane"/> receipts (bounded per listing
+  /// lane rather than globally). All coordinates are relative and item-agnostic.
+  /// The outcome join (<c>time_to_clear</c> / <c>outcome_state</c>) is left open until
+  /// a GilTrack confirm or evict closes it.
   ///
-  /// <para><paramref name="undercutPosture"/> is the V45 stance tag - the pegged
-  /// knobs this price was written under, composed by <see cref="UndercutPosture"/>.
-  /// Written and never read back here; it is the undercut report card's corpus.</para>
+  /// <para><paramref name="undercutPosture"/> is the stance tag composed by
+  /// <see cref="UndercutPosture"/> recording the undercut config active at write time.</para>
   /// </summary>
   internal static long InsertDecisionReceipt(uint itemId, bool isHq, string retainerName,
       string itemCategory, string? armId, DecisionReceipts.ReceiptCoordinates c,
@@ -46,30 +42,28 @@ internal static partial class GilStorage
            board_depth, velocity_per_day,
            lane_n, lane_spread, weighted_lane_age_days, forecast_clearing_days,
            quantity, lane_stack_norm, outcome, evidence, outcome_state,
-           band_low_ratio, band_high_ratio, segment_n, segment_cut,
+           band_low_ratio, band_high_ratio,
            queue_position, cluster_size, decided_price, board_total,
            crasher_floor, crasher_ceiling, cluster_floor, cluster_ceiling, crowd_behind,
-           undercut_posture, seat_at_write, shadow_price, shadow_seat, shadow_defense)
+           undercut_posture, seat_at_write)
         VALUES (@now, @iid, @hq, @ret, @cat, @arm,
                 @depth, @vel,
                 @n, @spread, @age, @forecast,
                 @qty, @stacknorm, @outcome, @evidence, 'open',
-                @bandlow, @bandhigh, @segn, @segcut,
+                @bandlow, @bandhigh,
                 @queuepos, @cluster, @decided, @total,
                 @crashfloor, @crashceil, @clusfloor, @clusceil, @crowd,
-                @posture, @seat, @shadowprice, @shadowseat, @shadowdefense)",
+                @posture, @seat)",
       _connection, tx))
     {
-      insert.Parameters.AddWithValue("@now", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+      insert.Parameters.AddWithValue("@now", Plugin.Clock.UnixSeconds());
       insert.Parameters.AddWithValue("@iid", (long)itemId);
       insert.Parameters.AddWithValue("@hq", isHq ? 1 : 0);
       insert.Parameters.AddWithValue("@ret", retainerName);
       insert.Parameters.AddWithValue("@cat", itemCategory);
       insert.Parameters.AddWithValue("@arm", (object?)armId ?? DBNull.Value);
-      // position_in_lane and undercut_target_ratio are NOT in the column list above:
-      // the doctrine sweep (2026-08-15) retired both writers, so a receipt written
-      // from today leaves them NULL. The columns still exist and older rows still
-      // carry their values - see DecisionReceipts.ReceiptCoordinates.
+      // Legacy columns position_in_lane and undercut_target_ratio remain nullable in schema
+      // and are left NULL on new inserts; see DecisionReceipts.ReceiptCoordinates.
       insert.Parameters.AddWithValue("@depth", c.BoardDepth);
       insert.Parameters.AddWithValue("@vel", (object?)c.VelocityPerDay ?? DBNull.Value);
       insert.Parameters.AddWithValue("@n", c.LaneSampleCount);
@@ -82,23 +76,12 @@ internal static partial class GilStorage
       insert.Parameters.AddWithValue("@evidence", evidence);
       insert.Parameters.AddWithValue("@bandlow", (object?)c.BandLowRatio ?? DBNull.Value);
       insert.Parameters.AddWithValue("@bandhigh", (object?)c.BandHighRatio ?? DBNull.Value);
-      insert.Parameters.AddWithValue("@segn", c.SegmentCount);
-      insert.Parameters.AddWithValue("@segcut", c.SegmentCut);
       insert.Parameters.AddWithValue("@queuepos", (object?)c.QueuePosition ?? DBNull.Value);
       insert.Parameters.AddWithValue("@cluster", c.ClusterSize > 0 ? c.ClusterSize : DBNull.Value);
-      // competitor_position is NOT in the column list above: its writer retired
-      // 08-23 (the audit found every post-V30 row reading 0 - "crashers don't
-      // count" made the coordinate incapable of saying "not first"). The column
-      // stays, old rows keep their values, new rows leave it NULL - the same
-      // retirement shape as position_in_lane. seat_at_write is the honest
-      // replacement: the whole-queue 1-based seat the write actually bought.
+      // seat_at_write records the true 1-based queue seat across all cheaper foreign rows
+      // (crashers included). Legacy competitor_position remains nullable in schema and NULL
+      // on new inserts.
       insert.Parameters.AddWithValue("@seat", (object?)c.SeatAtWrite ?? DBNull.Value);
-      // The V47 shadow trio: the 3.1 queue-doctrine candidate's answer on the
-      // same board, banked beside the live decision. Write-only - 3.1's ruling
-      // session is the reader.
-      insert.Parameters.AddWithValue("@shadowprice", (object?)c.ShadowPrice ?? DBNull.Value);
-      insert.Parameters.AddWithValue("@shadowseat", (object?)c.ShadowSeat ?? DBNull.Value);
-      insert.Parameters.AddWithValue("@shadowdefense", (object?)c.ShadowDefense ?? DBNull.Value);
       // The absolute ask (V26). An OPERAND, not a coordinate - every other column
       // here is deliberately relative, which is exactly why the grader cannot
       // reconstruct the gil it needs to compare against settle prices. Null when
@@ -137,56 +120,11 @@ internal static partial class GilStorage
   }
 
   /// <summary>
-  /// The V47 shadow corpus, counted for the sitrep (ruled 08-23): how many
-  /// receipts carry the queue-doctrine shadow, and on how many the two worlds
-  /// made a DIFFERENT STEP DECISION - live stepped where the shadow joins, or
-  /// joined where it steps. GEOMETRY, never gil: the shadow's ask is one gil
-  /// under its front by construction while live writes wear posture (a
-  /// Humanized pinch, a gentleman's match), so a price comparison counts every
-  /// posture delta as a disagreement - the first live gauge read 123/135
-  /// "divergent" when the step decisions actually differed on 4 (08-23,
-  /// caught within the hour). Held rows sit out of BOTH counts (final pass,
-  /// 08-23): a hold banks a shadow but writes nothing live, so it can never be
-  /// divergent - counting it in Banked inflated the denominator and read the
-  /// divergence rate low. Banked = rows where both worlds wrote. The 3.1 ruling
-  /// session reads the rows themselves; this is the gauge that says whether
-  /// there is a corpus yet.
-  /// </summary>
-  internal static (int Banked, int Divergent) CountDoctrineShadow()
-  {
-    using var cmd = new SqliteCommand(
-      @"SELECT COUNT(*),
-               COALESCE(SUM(CASE WHEN queue_position IS NOT NULL
-                                  AND ((queue_position > 0 AND shadow_defense = 'front')
-                                    OR (queue_position = 0 AND shadow_defense <> 'front'))
-                                 THEN 1 ELSE 0 END), 0)
-          FROM decision_receipts
-         WHERE shadow_price IS NOT NULL
-           AND queue_position IS NOT NULL", Connection);
-    using var reader = cmd.ExecuteReader();
-    return reader.Read()
-      ? (Convert.ToInt32(reader.GetValue(0)), Convert.ToInt32(reader.GetValue(1)))
-      : (0, 0);
-  }
-
-  /// <summary>
-  /// The decided_price TRUE-UP (A12, walk #2): the receipt is written at
-  /// decision time, when only the ANCHOR is known - but decided_price's spec is
-  /// "the ABSOLUTE gil the decision wrote" (V26), and the anchor is not the
-  /// write. Golden Silk receipt 5943 banked 195 (the anchor) while the market
-  /// got 190 (the undercut) - the grader would have judged a price nobody was
-  /// asking. Called once the applied price is known, with the same honest
-  /// accounting rule the run summary uses (held = old price stands).
-  ///
-  /// <para>position_in_lane used to ride along here as decided_price / median. The
-  /// doctrine sweep (2026-08-15) retired that ratio's writer, so the arm and its lane
-  /// median argument are gone - what is left is the record of what we wrote.</para>
-  ///
-  /// <para><paramref name="retainerName"/> is trued up in the same statement (review
-  /// ruling S13): a cached post lists against a receipt recon wrote at a different
-  /// retainer, and the on-market lane, the retention window and the sale-outcome join
-  /// all key on that name. The SQL and its reasoning live in
-  /// <see cref="MarketMemorySchema.TrueUpReceipt"/>, where they are testable.</para>
+  /// Trues up <c>decided_price</c> once the applied listing price is known, because
+  /// decision-time inserts capture only the anchor while <c>decided_price</c> must reflect
+  /// the actual gil written. Also updates <paramref name="retainerName"/> so cached posts
+  /// adopting a recon receipt align the listing lane for retention and sale-outcome joins.
+  /// SQL lives in <see cref="MarketMemorySchema.TrueUpReceipt"/>.
   /// </summary>
   internal static void UpdateReceiptDecidedPrice(long receiptId, long appliedPrice,
       string? retainerName = null)
@@ -195,7 +133,7 @@ internal static partial class GilStorage
   /// <summary>
   /// Outcome join on a GilTrack sale confirm (design Section 4): fills time_to_clear
   /// on every OPEN receipt for the sold (item, quality) and marks it cleared. The V13
-  /// sold_after_days capture is the wiring model — the confirm is the only thing that
+  /// sold_after_days capture is the wiring model - the confirm is the only thing that
   /// closes a receipt as sold. Also upgrades the item's own market_events disappearance
   /// rows to sold/confirmed (same certainty-tier discipline; foreign rows never move).
   /// Returns the number of receipts cleared.
@@ -209,9 +147,8 @@ internal static partial class GilStorage
     // evidence upgrades ambiguity, never the reverse.
     var open = new List<(long Id, long CreatedAt)>();
     using (var read = new SqliteCommand(
-      // Looks sit out (08-23): a sale confirm closes LISTINGS, and an un-adopted
-      // recon receipt never described one - 'cleared' on it would bank a
-      // time_to_clear for an ask that was never up.
+      // Exclude un-adopted recon receipts: a sale confirm closes real listings, and a
+      // recon-only receipt never stood on the board.
       @"SELECT id, created_at FROM decision_receipts
         WHERE item_id = @iid AND is_hq = @hq
           AND outcome_state IN ('open', 'gone_unobserved')
@@ -296,10 +233,8 @@ internal static partial class GilStorage
   /// <para>Bounded by construction: receipt retention keeps 3 rows per lane, and
   /// only open ones come back, so this is a small read even on a fat book.</para>
   ///
-  /// <para>Un-adopted recon receipts are NOT on market (08-23, the Neo-Ishgardian
-  /// Sword: a Look banked at recon wore this tab as a standing ask). arm_id
-  /// 'recon' rows sit out until the hawk adopts them - the true-up clears the
-  /// mark the instant a real listing exists.</para>
+  /// <para>Un-adopted recon receipts (<c>arm_id = 'recon'</c>) are excluded until the
+  /// bell stage adopts and trues them up on an actual listing.</para>
   /// </summary>
   internal static List<ReceiptLine> GetOpenReceipts()
   {
@@ -338,18 +273,15 @@ internal static partial class GilStorage
   }
 
   /// <summary>
-  /// The newest banked ask trial for a variant, any retainer - the row memoir's
-  /// "we already ran this experiment" line (Drift, 08-02). One indexed point read;
-  /// null when the variant was never listed on record.
+  /// Newest banked ask trial for a variant across any retainer, or null if never listed.
+  /// Indexed point read.
   /// </summary>
   internal static (long Price, long CreatedAt, long? ClosedAt, string State, int? TimeToClearDays)?
     GetAskTrial(uint itemId, bool isHq)
   {
     using var cmd = new SqliteCommand(
-      // Un-adopted recon receipts sit out (08-23): a Look is not an ask trial -
-      // nothing was listed, so "an ask at N is still open" over one is a lie
-      // the reader has no way to catch. Adoption clears arm_id and the row
-      // re-enters as the ask it became.
+      // Exclude un-adopted recon receipts: a Look was never listed on the board;
+      // adoption clears arm_id once a real listing is posted.
       @"SELECT decided_price, created_at, closed_at, outcome_state, time_to_clear_days
         FROM decision_receipts
         WHERE item_id = @iid AND is_hq = @hq AND decided_price IS NOT NULL
@@ -367,88 +299,39 @@ internal static partial class GilStorage
   }
 
   /// <summary>
-  /// THE RECEIPT TRAIL for one variant (item 9, 08-06): the last
-  /// <paramref name="limit"/> asks we wrote for it on any retainer, open or
-  /// closed, with the A9 stamps where the grader reached them. The Ledger's
-  /// detail pane draws these; the selection and ordering rules are pure and
-  /// live in <see cref="BoardDetail.Trail"/>, so this only fetches.
-  ///
-  /// <para>One indexed read (ix_decision_receipts_item), bounded twice over -
-  /// by the LIMIT here and by receipt retention upstream, which keeps a handful
-  /// of rows per lane. It is called once per selected row per refresh, never
-  /// per frame.</para>
-  /// </summary>
-  internal static List<TrailReceipt> GetReceiptTrail(uint itemId, bool isHq, int limit = 5)
-  {
-    var rows = new List<TrailReceipt>();
-    using var cmd = new SqliteCommand(
-      @"SELECT id, created_at, retainer_name, decided_price, outcome_state,
-               interim_grade, final_grade, time_to_clear_days, queue_position,
-               arm_id
-        FROM decision_receipts
-        WHERE item_id = @iid AND is_hq = @hq
-        ORDER BY created_at DESC, id DESC
-        LIMIT @lim",
-      _connection);
-    cmd.Parameters.AddWithValue("@iid", (long)itemId);
-    cmd.Parameters.AddWithValue("@hq", isHq ? 1 : 0);
-    cmd.Parameters.AddWithValue("@lim", Math.Max(1, limit));
-    using var reader = cmd.ExecuteReader();
-    while (reader.Read())
-      rows.Add(new TrailReceipt(
-        reader.GetInt64(0),
-        reader.GetInt64(1),
-        reader.IsDBNull(2) ? "" : reader.GetString(2),
-        reader.IsDBNull(3) ? null : reader.GetInt64(3),
-        reader.IsDBNull(4) ? "" : reader.GetString(4),
-        reader.IsDBNull(5) ? null : reader.GetString(5),
-        reader.IsDBNull(6) ? null : reader.GetString(6),
-        reader.IsDBNull(7) ? null : reader.GetInt32(7),
-        reader.IsDBNull(8) ? null : reader.GetInt32(8),
-        IsLook: !reader.IsDBNull(9) && reader.GetString(9) == "recon"));
-    return rows;
-  }
-
-  /// <summary>
   /// Closes every OPEN receipt for a pulled/evicted (item, quality) as never-cleared
   /// (design Section 4): the listing left the board before it sold, so the spot it
-  /// took never got its test — that absence is the finding, not a gap to leave open.
+  /// took never got its test - that absence is the finding, not a gap to leave open.
   /// </summary>
   internal static int CloseReceiptsNeverCleared(uint itemId, bool isHq)
   {
     using var cmd = new SqliteCommand(
-      // Looks sit out (08-23): 'never_cleared' means a LISTING left the board
-      // unsold, and a recon receipt never had one. The row stays open-and-marked
-      // until adoption or retention prunes it.
+      // Exclude un-adopted recon receipts: 'never_cleared' applies only to real listings.
       @"UPDATE decision_receipts SET outcome_state = 'never_cleared', closed_at = @now
         WHERE item_id = @iid AND is_hq = @hq AND outcome_state = 'open'
           AND (arm_id IS NULL OR arm_id <> 'recon')",
       _connection);
-    cmd.Parameters.AddWithValue("@now", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+    cmd.Parameters.AddWithValue("@now", Plugin.Clock.UnixSeconds());
     cmd.Parameters.AddWithValue("@iid", (long)itemId);
     cmd.Parameters.AddWithValue("@hq", isHq ? 1 : 0);
     return cmd.ExecuteNonQuery();
   }
 
   /// <summary>
-  /// THE PINCH RECONCILER (08-02): a full sell-list read is proof of absence. Every
-  /// OPEN receipt on this retainer whose (item, quality) lane was not among the
-  /// observed listings closes as 'gone_unobserved' - it sold, expired, or was pulled
-  /// while nobody watched. This is the close OnMarket.cs promised ("stays open until
-  /// the next pinch reconciles it") and never had; without it a listing that left
-  /// the board unobserved stood open forever and the tab drew a ghost.
+  /// Reconciles open receipts against a full sell-list read: any open receipt on this
+  /// retainer whose lane was absent closes provisionally as <c>'gone_unobserved'</c>
+  /// (sold offline, expired, or pulled elsewhere).
   ///
-  /// <para>Provisional by design: a GilTrack sale confirm arriving later upgrades
-  /// the close to 'cleared' (<see cref="FillReceiptOutcomeOnSale"/> accepts both
-  /// states), so ordering against sale-history reconciliation cannot lose a grade -
-  /// running first costs a moment of pessimism, never a fact.</para>
+  /// <para>Provisional by design: a later GilTrack sale confirm upgrades
+  /// <c>'gone_unobserved'</c> to <c>'cleared'</c> via
+  /// <see cref="FillReceiptOutcomeOnSale"/>.</para>
   /// </summary>
   internal static int CloseReceiptsGoneUnobserved(string retainerName,
     IReadOnlySet<(uint ItemId, bool IsHq)> seenLanes)
   {
     var stale = new List<long>();
     using (var read = new SqliteCommand(
-      // Looks sit out (08-23): absence from the sell list proves nothing about
+      // Exclude un-adopted recon receipts: absence from the sell list proves nothing about
       // a receipt that never described a listing.
       @"SELECT id, item_id, is_hq FROM decision_receipts
         WHERE retainer_name = @ret AND outcome_state = 'open'
@@ -464,7 +347,7 @@ internal static partial class GilStorage
       }
     }
 
-    var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    var now = Plugin.Clock.UnixSeconds();
     foreach (var id in stale)
     {
       using var upd = new SqliteCommand(
@@ -513,13 +396,8 @@ internal static partial class GilStorage
   /// column to still be NULL, so a re-pinch inside the same window cannot rewrite
   /// a verdict with fresher evidence than the verdict was made on.</para>
   ///
-  /// <para>Grades feed NOTHING - no price logic reads them, nothing tunes off them.
-  /// They are drawn for a human on the detail pane's receipt trail and are read
-  /// nowhere else. margin_donated is the same: its two RULED consumers are the
-  /// Phase-4 revival trigger's frequency and magnitude reads, and neither is built.
-  /// A triage-case trap read it briefly and died with the traps register (3b-1), so the
-  /// column is back to what the corpus is for: banked write-only, food for the
-  /// scoreboard era. No price logic reads it, which is the part that matters.</para>
+  /// <para>Grades and <c>margin_donated</c> are banked for audit and UI inspection only;
+  /// pricing and routing logic never read them.</para>
   /// </summary>
   internal static void GradeReceiptsOnRecurrence(uint itemId, bool isHq, string retainerName,
       IReadOnlyList<ReceiptGrading.Settle> qualityMatchedSettles,
@@ -529,10 +407,8 @@ internal static partial class GilStorage
                          string State, long? ClosedAt, bool HasInterim, bool HasFinal,
                          bool HasMargin)>();
     using (var read = new SqliteCommand(
-      // Un-adopted recon receipts sit out of the WHOLE walk (08-23): a Look
-      // never stood on the board, so grading it is a grade of nothing - and as
-      // a successor it must not close a real ask's window either (a Look moved
-      // no price). Adoption clears arm_id and the row re-enters.
+      // Exclude un-adopted recon receipts: Looks never stood on the board and must not
+      // be graded or act as price-moving successors to real listings.
       @"SELECT id, created_at, decided_price, queue_position, outcome_state, closed_at,
                interim_grade, final_grade, margin_donated
         FROM decision_receipts
@@ -559,7 +435,7 @@ internal static partial class GilStorage
     }
     if (rows.Count == 0) return;
 
-    var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    var now = Plugin.Clock.UnixSeconds();
 
     // --- Interim: the newest open receipt, the one we are repricing right now ---
     var newest = rows[^1];

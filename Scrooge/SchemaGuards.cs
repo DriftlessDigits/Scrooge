@@ -5,13 +5,12 @@ using Microsoft.Data.Sqlite;
 namespace Scrooge;
 
 /// <summary>
-/// The three reads every migration here opens with, written once. SQLite has no
-/// ADD COLUMN IF NOT EXISTS, so idempotency is a table_info read rather than a
-/// clause - and that read was spelled out longhand in every schema file, which
-/// made the discipline a convention instead of a mechanism.
+/// Centralized SQLite schema inspection and column-guard helpers. Because SQLite lacks
+/// <c>ADD COLUMN IF NOT EXISTS</c>, idempotent migrations inspect <c>PRAGMA table_info</c>
+/// here before issuing <c>ALTER TABLE</c>.
 ///
 /// <para>Dalamud-free by construction (a connection and strings, nothing else), so
-/// the schema files that lean on it stay linked-source testable.</para>
+/// schema files that depend on it stay linked-source testable.</para>
 /// </summary>
 internal static class SchemaGuards
 {
@@ -22,6 +21,26 @@ internal static class SchemaGuards
       "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = @name;", connection);
     cmd.Parameters.AddWithValue("@name", table);
     return Convert.ToInt64(cmd.ExecuteScalar()) > 0;
+  }
+
+  /// <summary>Executes <paramref name="sql"/> and returns the scalar as Int64, defaulting null/DBNull to 0.</summary>
+  internal static long Scalar(SqliteConnection connection, string sql)
+  {
+    using var cmd = new SqliteCommand(sql, connection);
+    var result = cmd.ExecuteScalar();
+    return result is null or DBNull ? 0L : Convert.ToInt64(result);
+  }
+
+  /// <summary>Lists all user table names in <paramref name="connection"/>, excluding internal SQLite tables.</summary>
+  internal static List<string> UserTables(SqliteConnection connection)
+  {
+    var tables = new List<string>();
+    using var cmd = new SqliteCommand(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'", connection);
+    using var reader = cmd.ExecuteReader();
+    while (reader.Read())
+      tables.Add(reader.GetString(0));
+    return tables;
   }
 
   /// <summary>
@@ -58,6 +77,24 @@ internal static class SchemaGuards
       var name = ddl.Split(' ')[0];
       if (existing.Contains(name)) continue;
       using var alter = new SqliteCommand($"ALTER TABLE {table} ADD COLUMN {ddl};", connection);
+      alter.ExecuteNonQuery();
+    }
+  }
+
+  /// <summary>
+  /// Drops each named column that is still there, in order - the retirement
+  /// mirror of <see cref="EnsureColumns"/>. A missing table or an already
+  /// dropped column is a clean no-op, so a rung built on this re-runs safely.
+  /// SQLite's DROP COLUMN (3.35+) refuses a column that an index, constraint,
+  /// view or trigger still names; the caller owes that check.
+  /// </summary>
+  internal static void DropColumns(SqliteConnection connection, string table, params string[] columns)
+  {
+    var existing = Columns(connection, table);
+    foreach (var column in columns)
+    {
+      if (!existing.Contains(column)) continue;
+      using var alter = new SqliteCommand($"ALTER TABLE {table} DROP COLUMN {column};", connection);
       alter.ExecuteNonQuery();
     }
   }

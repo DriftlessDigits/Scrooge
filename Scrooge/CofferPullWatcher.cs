@@ -2,7 +2,6 @@ using Dalamud.Game.Chat;
 using Dalamud.Game.Text.SeStringHandling.Payloads;
 using Dalamud.Plugin.Services;
 using ECommons.DalamudServices;
-using Lumina.Excel.Sheets;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -11,43 +10,16 @@ using System.Text.RegularExpressions;
 namespace Scrooge;
 
 /// <summary>
-/// Captures Materiel Container pulls: which 20k-seal box was opened, and what
-/// came out of it. The seals' second exit, banked (V43).
+/// Passive watcher for Materiel Container 3.0 / 4.0 pulls into <c>coffer_pulls</c>.
 ///
-/// <para>Ventures are one way Grand Company seals become gil; the quartermaster's
-/// Materiel Container 3.0 / 4.0 is the other. The box costs 20,000 seals and returns
-/// a random mount or minion, and those are marketable - the eventual sale already
-/// rides the normal receipts pipeline. What was missing was the purchase side of the
-/// trade: nothing recorded that a box was opened, so a sale six days later had no
-/// cost to sit against.</para>
+/// <para>Because these containers are opened manually from inventory with no dedicated
+/// dialog lifecycle, <see cref="CofferPullWatcher"/> polls watched container counts on
+/// Framework update and pairs bag decreases with "You obtain" <c>ItemPayload</c> chat
+/// lines in either order via <see cref="CofferPullMatch"/>.</para>
 ///
-/// <para><b>Nothing reads these rows in 3.0.</b> Ruled 08-15 (Drift): <i>let the data
-/// bake.</i> This is passive gathering only. Comparing the two exits on a handful of
-/// pulls would be advising off noise, so the arithmetic waits for 3.1 and the writer
-/// ships now to give it a book to read.</para>
-///
-/// <para><b>The trigger is bags, not an addon.</b> Unlike venture coffers - which the
-/// plugin's own orchestrator opens, and can therefore report - these boxes are opened
-/// by hand from the inventory: right-click, use. There is no dialog whose lifecycle
-/// the plugin can hang a listener on. So the count of the watched containers is polled
-/// on Framework update, and a DECREASE is the "a box was just used" signal. The signal
-/// and the reward - the "You obtain" chat line with an ItemPayload - are the two edges
-/// of one pull, and the game delivers them in EITHER order (live receipt 2026-09-01:
-/// 6ms poll-first on one box, 13ms chat-first on the next). <see cref="CofferPullMatch"/>
-/// holds each edge for a short window and banks on whichever arrives second. One
-/// capture per pair - one box, one reward.</para>
-///
-/// <para><b>Scope is structural, not procedural.</b> The only thing that can arm this
-/// watcher is one of the watched container ids going down in the bags. Ordinary
-/// treasure coffers, venture coffers, deep dungeon chests and every other "You obtain"
-/// line in the game reach a disarmed watcher and are dropped on the first line of
-/// <see cref="OnChatMessage"/>. There is no filter to get wrong, because there is no
-/// path from an unwatched item to a row.</para>
-///
-/// <para>Ids resolve by NAME off the Item sheet at construction, never hardcoded: a
-/// literal from memory is a claim nobody can check, and a wrong one silently watches
-/// something else forever. A name that doesn't resolve is logged once and dropped -
-/// an empty watch list makes the watcher idle, which is the correct failure.</para>
+/// <para>Only decreases in the sheet-resolved watched container IDs can arm a capture;
+/// unrelated "You obtain" lines arrive disarmed and drop immediately in
+/// <see cref="OnChatMessage"/>.</para>
 /// </summary>
 internal sealed class CofferPullWatcher : IDisposable
 {
@@ -91,33 +63,18 @@ internal sealed class CofferPullWatcher : IDisposable
   }
 
   /// <summary>
-  /// One pass over the Item sheet, banking the ids of the watched names
-  /// (case-insensitive). Done once at construction - the sheet does not change
-  /// under a running game, and a per-tick lookup would be a sheet walk per frame.
+  /// Resolves IDs of the watched box names from <see cref="ItemCatalog"/> once at construction.
   /// </summary>
   private static uint[] ResolveWatchedIds()
   {
     var found = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
-    try
-    {
-      foreach (var row in Svc.Data.GetExcelSheet<Item>())
-      {
-        var name = row.Name.ExtractText();
-        if (name.Length == 0) continue;
-        foreach (var watched in WatchedNames)
-          if (string.Equals(name, watched, StringComparison.OrdinalIgnoreCase))
-            found.TryAdd(watched, row.RowId);
-      }
-    }
-    catch (Exception ex)
-    {
-      Svc.Log.Info($"[Coffers] item sheet walk failed - coffer capture idle this session: {ex.Message}");
-      return [];
-    }
-
     foreach (var watched in WatchedNames)
-      if (!found.ContainsKey(watched))
+    {
+      if (ItemCatalog.TryResolveItemId(watched, out var itemId))
+        found[watched] = itemId;
+      else
         Svc.Log.Info($"[Coffers] \"{watched}\" did not resolve on the Item sheet - not watching it");
+    }
 
     if (found.Count > 0)
       Svc.Log.Info($"[Coffers] watching {string.Join(", ", found.Select(kv => $"{kv.Key} ({kv.Value})"))}");
@@ -126,8 +83,8 @@ internal sealed class CofferPullWatcher : IDisposable
   }
 
   /// <summary>
-  /// The poll. Two GetInventoryItemCount calls a tick at most, and none at all
-  /// while logged out or when no id resolved.
+  /// Polls watched container quantities via <see cref="Bags.WholeQuantityOf"/> so partially
+  /// read bags never look like dropped box counts and accidentally arm a pull.
   /// </summary>
   private void OnFrameworkUpdate(IFramework _)
   {
@@ -135,7 +92,7 @@ internal sealed class CofferPullWatcher : IDisposable
 
     // Logged out / loading: forget every baseline without arming. The count is not
     // "0 boxes", it is "no answer", and the difference is the phantom-pull guard.
-    if (!ECommons.GameHelpers.Player.Available)
+    if (!Plugin.Game.PlayerAvailable)
     {
       _baseline.Clear();
       return;
@@ -143,8 +100,9 @@ internal sealed class CofferPullWatcher : IDisposable
 
     try
     {
+      var bag = Plugin.Game.Bag;
       foreach (var id in _watched)
-        Observe(id, GameSafe.InventoryItemCount(id));
+        Observe(id, Bags.WholeQuantityOf(bag, id));
     }
     catch (Exception ex)
     {
@@ -167,7 +125,7 @@ internal sealed class CofferPullWatcher : IDisposable
       case CofferCountMove.Arm:
         _baseline[containerId] = reading!.Value;
         Svc.Log.Debug($"[Coffers] container {containerId} count fell to {reading} - armed for the pull");
-        Bank(_match.Arm(containerId, DateTime.UtcNow), "chat line arrived first");
+        Bank(_match.Arm(containerId, Plugin.Clock.UtcDateTime()), "chat line arrived first");
         return;
 
       default:
@@ -196,7 +154,7 @@ internal sealed class CofferPullWatcher : IDisposable
       var qtyMatch = QuantityPattern.Match(text);
       var quantity = qtyMatch.Success && int.TryParse(qtyMatch.Groups[1].Value, out var n) && n > 0 ? n : 1;
 
-      Bank(_match.Obtain(itemPayload.ItemId, quantity, itemPayload.IsHQ, DateTime.UtcNow), "arm came first");
+      Bank(_match.Obtain(itemPayload.ItemId, quantity, itemPayload.IsHQ, Plugin.Clock.UtcDateTime()), "arm came first");
     }
     catch (Exception ex)
     {
@@ -209,7 +167,7 @@ internal sealed class CofferPullWatcher : IDisposable
   {
     if (paired is not { } pull) return;
 
-    var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    var now = Plugin.Clock.UnixSeconds();
     var key = (pull.Container, pull.ItemId, pull.Quantity, now / 60);
     if (_lastCapture == key) return;
     _lastCapture = key;

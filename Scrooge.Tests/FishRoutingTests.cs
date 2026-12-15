@@ -78,6 +78,20 @@ public class FishRoutingTests
   }
 
   [Fact]
+  public void Melt_NonEquipmentNeverBorrowsBuiltInGearBaseline()
+  {
+    var builtIn = MeltPriorTable.Empty.For(610, isEquipment: true, isDesynthable: true);
+    Assert.NotNull(builtIn);
+    Assert.Null(MeltPriorTable.Empty.For(610, isEquipment: false, isDesynthable: true));
+
+    var furnishingVerdict = RoutingRules.Evaluate(
+      T.Gear(equipment: false, desynthable: true, vendor: 100, meltPrior: builtIn),
+      T.Batch());
+    Assert.NotEqual(RoutingExit.Desynth, furnishingVerdict.Exit);
+    Assert.Null(furnishingVerdict.Scores!.Value.Melt);
+  }
+
+  [Fact]
   public void Melt_ASkillupIsTheFishsOneMeltCase()
   {
     // A red-eligible fish IS the CUL training case: skillup worth carries the
@@ -89,73 +103,45 @@ public class FishRoutingTests
   }
 
   [Fact]
-  public void Melt_ASkillupThatOutbidsALookSaysSo()
+  public void Melt_ASkillupThatOutbidsTheWriteSaysSo()
   {
     // The Ceremonial Codex receipt (2026-08-28): melt won on the red peg over
-    // a 33,331 Look and the reason never mentioned the contest. The decision's
-    // live operands belong at the decision.
+    // a 33,331 List and the reason never mentioned the contest. The decision's
+    // live operands belong at the decision - and since Board Pricing ruling 5
+    // the List operand is the write.
     var verdict = RoutingRules.Evaluate(
       T.Gear(equipment: false, desynthable: true, redSkillup: true, vendor: 5,
-        lookAsk: 33_331, lookAgeHours: 0.2),
+        write: T.Write(33_331)),
       T.Batch());
     Assert.Equal(RoutingExit.Desynth, verdict.Exit);
-    Assert.Contains("Outbids your Look at 33,331", verdict.Reason);
+    Assert.Contains("Outbids what you'd write, 33,331.", verdict.Reason);
   }
 
   [Fact]
-  public void Melt_ASkillupOverTheTapeNamesTheTapeNotTheLook()
+  public void Melt_TheOutbidClauseNamesTheWrite_NeverTheOwnSale()
   {
-    // The Ceremonial Earring receipt (2026-08-29): the tape seated List at
-    // ~70,000 while the outbid clause quoted the unseated Look at 99,499 —
-    // one row, two "what List is worth" numbers. The clause names the SEATED
-    // witness (the cell's own operand); the Look rides as a labeled aside in
-    // recon's own grammar, because "what it settles for" and "what you'd ask"
-    // answer different questions.
+    // The Ceremonial Earring receipt (2026-08-29) was one row with two "what
+    // List is worth" numbers. There is one now: a 40,000 sale of your own
+    // beside a 70,000 write is an aside, and the clause quotes the operand.
     var verdict = RoutingRules.Evaluate(
       T.Gear(equipment: false, desynthable: true, redSkillup: true, vendor: 5,
-        tapeMedian: 70_000, tapeCount: 20,
-        lookAsk: 99_499, lookAgeHours: 0.2),
+        write: T.Write(70_000, sales: 20), sale: (40_000, 1_000, 3), saleAgeDays: 2),
       T.Batch());
     Assert.Equal(RoutingExit.Desynth, verdict.Exit);
-    Assert.Contains("Outbids what it settles for, ~70,000 (20 sales)", verdict.Reason);
-    Assert.Contains("Listed, you'd ask 99,499", verdict.Reason);
-    Assert.DoesNotContain("Outbids your Look", verdict.Reason);
+    Assert.Contains("Outbids what you'd write, 70,000.", verdict.Reason);
+    Assert.DoesNotContain("own sale", verdict.Reason);
+    Assert.DoesNotContain("40,000", verdict.Reason);
   }
 
   [Fact]
-  public void Melt_ASkillupOverTheTapeWithNoLookSkipsTheAskAside()
+  public void Melt_ASkillupUnderTheWriteStaysQuietAboutIt()
   {
-    // No Look means no ask to speak of — the aside must not invent one.
-    var verdict = RoutingRules.Evaluate(
-      T.Gear(equipment: false, desynthable: true, redSkillup: true, vendor: 5,
-        tapeMedian: 70_000, tapeCount: 20),
-      T.Batch());
-    Assert.Equal(RoutingExit.Desynth, verdict.Exit);
-    Assert.Contains("Outbids what it settles for, ~70,000 (20 sales)", verdict.Reason);
-    Assert.DoesNotContain("you'd ask", verdict.Reason);
-  }
-
-  [Fact]
-  public void Melt_ASkillupOverYourOwnSaleNamesTheSale()
-  {
-    // Own-sale seat: same law, the seated witness speaks.
-    var verdict = RoutingRules.Evaluate(
-      T.Gear(equipment: false, desynthable: true, redSkillup: true, vendor: 5,
-        sale: (40_000, 1_000, 3), saleAgeDays: 2),
-      T.Batch());
-    Assert.Equal(RoutingExit.Desynth, verdict.Exit);
-    Assert.Contains("Outbids your own sale at 40,000", verdict.Reason);
-  }
-
-  [Fact]
-  public void Melt_ASkillupUnderTheLookStaysQuietAboutIt()
-  {
-    // Worth below the Look = no outbid happened; the sentence must not claim one.
+    // Worth below the write = no outbid happened; the sentence must not claim one.
     var verdict = RoutingRules.Evaluate(
       T.Gear(equipment: false, desynthable: true, skillup: true, vendor: 5,
-        lookAsk: 80_000, lookAgeHours: 0.2),
+        write: T.Write(80_000)),
       T.Batch());
-    Assert.DoesNotContain("outbids", verdict.Reason);
+    Assert.DoesNotContain("outbids", verdict.Reason, StringComparison.OrdinalIgnoreCase);
   }
 
   [Fact]

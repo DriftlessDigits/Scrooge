@@ -13,41 +13,20 @@ internal enum RoundPlace
 }
 
 /// <summary>
-/// The full round in workflow order (Drift's endgame sentence, 2026-07-19).
-/// PUBLIC because the persisted round state (<see cref="RoundState"/>) carries
-/// these values through the config JSON - a public property cannot expose an
-/// internal enum.
+/// Round stages in workflow order. Public because <see cref="RoundState"/> exposes these
+/// values in serialized plugin configuration.
 ///
-/// <para>THE VALUES ARE EXPLICIT AND FROZEN. The 07-25 rebuild deleted the
-/// Reprice stage (the bell absorbed it - see <see cref="RoundPlan.Order"/>), and
-/// the persisted Done list stores these as numbers. Renumbering the survivors
-/// would have silently re-read a saved "Desynth" as "TurnIn" on the next reload,
-/// so 2 stays a retired hole forever. A restored round carrying the old value
-/// deserializes harmlessly and is dropped on restore (see
-/// <see cref="RoundPlan.Restore"/>): the reprice work re-derives into the bell.</para>
-///
-/// <para>THE CONTRACT THE FREEZE ACTUALLY BUYS, MEASURED 2026-08-10. The Rounds
-/// rename asked whether renaming any of this was safe, and the answer was proven
-/// against the live config rather than assumed: Dalamud writes the plugin config
-/// through Newtonsoft with TypeNameHandling.Objects, which stores enums as
-/// NUMBERS ("UndercutMode": 4 on disk) and class identities as strings
-/// ("$type": "Scrooge.RoundState, Scrooge"). So the two halves of a rename carry
-/// opposite risk, and this comment is the receipt for both:
+/// <para><b>Numeric values are frozen.</b> Dalamud serializes configuration via Newtonsoft
+/// with <c>TypeNameHandling.Objects</c>, storing enum values as integers and persisted class
+/// identities as <c>$type</c> strings:</para>
 /// <list type="bullet">
-///   <item>Renaming a MEMBER of this enum is free - the number is what was saved,
-///     and a renamed member re-reads its own saved value unchanged. That is what
-///     lets Rounds re-word the stage list at all.</item>
-///   <item>Renaming the NUMBERS is still fatal, for the reason above.</item>
-///   <item>Renaming a persisted CLASS is fatal in a way nothing here warned about
-///     until 08-10: the old $type no longer resolves and Newtonsoft throws while
-///     reading the WHOLE config, not just that property. See
-///     <see cref="LegacyRoundConfig"/> for the door that keeps out.</item>
-/// </list></para>
-///
-/// <para>The Rounds stages (5 and 6) take the next free numbers rather than the
-/// retired 2, for the same reason 2 was retired: a persisted round from before
-/// this build carries 2 meaning "Reprice", and handing that number to Recon would
-/// resurrect a dead mark wearing a live stage's name.</para>
+///   <item>Renaming an enum member is safe because JSON stores the integer value.</item>
+///   <item>Renumbering existing integer values corrupts saved <see cref="RoundState"/> data;
+///     value <c>2</c> stays reserved/unused so older saved marks deserialize cleanly and
+///     are dropped on <see cref="RoundPlan.Restore"/>.</item>
+///   <item>Renaming a persisted config class breaks deserialization across the whole config
+///     unless a migration shim (such as <see cref="SweepState"/>) remains in place.</item>
+/// </list>
 /// </summary>
 public enum RoundStage
 {
@@ -55,42 +34,39 @@ public enum RoundStage
   Pinch = 0,
   /// <summary>Everything that needs a retainer: list, reprice, pull-and-vendor.</summary>
   BellRun = 1,
-  // 2 = the retired Reprice stage. Never reuse it - persisted rounds carry it.
+  // 2 is reserved (never reuse - persisted configs may reference it).
   /// <summary>Melt the skillup/yield pile at the desynthesis window.</summary>
   Desynth = 3,
   /// <summary>Churn the rest to seals at the GC's Expert Delivery.</summary>
   TurnIn = 4,
   /// <summary>
-  /// The hawk's front half, read-bank-cancel: walk the listable bag at a bell,
-  /// run the pricing spine on a real board, bank the decision, and CANCEL the
-  /// panel instead of posting. Recon buys the ground truth the act half spends.
-  /// Executor since unit 2 (recon-run): <see cref="ReconRunOrchestrator"/>, whose
-  /// work set derives from <see cref="ReconFreshness"/> rather than being chosen.
+  /// Read-bank-cancel stage: walks listable bag items at a bell, prices against live
+  /// boards, banks decisions, and cancels without posting. Executed by
+  /// <see cref="ReconRunOrchestrator"/> using <see cref="ReconFreshness"/>.
   /// </summary>
   Recon = 5,
   /// <summary>
-  /// THE HUMAN HINGE - the one stage whose executor is Drift. It presents the
-  /// board against recon's fresh decisions and marks done only when he presses
-  /// Continue (see <see cref="RoundPlan.MarkDone"/> and the contract-B note on
-  /// <see cref="RoundPlan.Order"/>). Its presenter is the Accountant's triage step
-  /// (unit 5), which is also the board's only host.
-  ///
-  /// <para>THE NAME COLLISION IS GONE (unit 5). Until this unit <c>RunKind.Triage</c>
-  /// was an unrelated meaning - the standing-listing EXECUTOR that reprices, pulls
-  /// and vendors, and which maps to <see cref="BellRun"/>, not here. That family
-  /// (StandingOrchestrator, StandingAction, StandingMemory, EffectiveStandingPile) was
-  /// re-seated onto the rows it actually works - the ones already standing on the
-  /// market - so Triage now means exactly one thing in this codebase: this stage.</para>
+  /// Human review hinge between Look and Act stages: presents board and bag decisions
+  /// in Review and marks done only when the player presses Continue (<see cref="RoundPlan.MarkDone"/>).
   /// </summary>
   Triage = 6,
 }
 
 /// <summary>
-/// The named gap a HALT holds over a dead stage (spec 2026-07-23,
-/// "Failure semantics: HALT-NAME-RESUME"). A mid-flow death does not silently
-/// un-mark and roll on; it stops the round and names what died so the deck can
-/// say it out loud. The message is composed at halt time and persisted verbatim
-/// - the two factories are the two spec-sanctioned ways to phrase it.
+/// Which Round launch mode the cursor walks. Serialized as an integer in
+/// <see cref="RoundState"/>; keep the ordinals fixed forever.
+/// </summary>
+public enum RoundMode
+{
+  /// <summary>Full Round: Listings -> Bag Scan -> Review -> Desynth -> Retainers -> GC Turn-in.</summary>
+  FullRound = 0,
+  /// <summary>Listings-only pass: Listings -> Review (if flagged) -> Retainers (standing leg only).</summary>
+  RepriceListings = 1,
+}
+
+/// <summary>
+/// Named fault held over a failed stage. Freezes the round at the failed stage and
+/// preserves the verbatim error message for display rather than silently advancing.
 /// </summary>
 public sealed record RoundHalt(RoundStage Stage, string Message)
 {
@@ -135,7 +111,7 @@ public sealed class RoundState
   /// <summary>A round was underway when this was written.</summary>
   public bool Active { get; set; }
 
-  /// <summary>Stages marked done - stamped at the stage's run COMPLETION (SF2, 2026-08-13; fire-time marks lied for the length of the run).</summary>
+  /// <summary>Stages marked done upon completion of each stage.</summary>
   public List<RoundStage> Done { get; set; } = new();
 
   /// <summary>The halted stage, or null if the round was flowing normally.</summary>
@@ -148,146 +124,86 @@ public sealed class RoundState
   public long StartedAtUnix { get; set; }
 
   /// <summary>
-  /// THE ROUND'S IDENTITY (Rounds unit 4): the <c>round_runs.id</c> the DB issued when
-  /// this round started. 0 = no banked run - a round from before this build, a round
-  /// whose start could not reach storage, or no round at all.
-  ///
-  /// <para>Adding a PROPERTY to this class is safe where renaming the class would be
-  /// fatal (see the receipts on <see cref="RoundStage"/>): the persisted $type still
-  /// resolves, a config written without this key simply reads 0, and a config written
-  /// with it reads back into an older build as an unmapped property. It joins here
-  /// rather than living beside the state because the cursor, the banked transcript
-  /// and the decision-cache rows have to agree about WHICH round they belong to, and
-  /// a second home for that fact is a second thing that can be stale.</para>
+  /// Database <c>round_runs.id</c> issued when this round started (0 when unbanked).
+  /// Persisted here so cursor state, transcript rows, and decision-cache rows share one
+  /// identity across reloads.
   /// </summary>
   public long RunId { get; set; }
 
   /// <summary>
-  /// WHAT THE HUMAN RULED AGAINST (invariant B, the unit-5 addendum): the gate-joiner
-  /// variants in the bags at the hinge's Continue press, encoded one per number (see
-  /// <see cref="BellCommit.Encode"/>). Empty means no snapshot - either the hinge has
-  /// not committed yet, or it committed under a build that did not take one.
-  ///
-  /// <para><b>It is persisted, and that is the whole call.</b> The alternative - let a
-  /// reload mid-act re-snapshot at Resume - restores the exact drift this closes, at
-  /// the one moment nobody would notice: everything that landed in the bags between
-  /// the hinge and the reload would be re-admitted as though the human had ruled on
-  /// it. The reload is precisely what the persisted cursor exists to survive, so the
-  /// commit has to survive it too. Adding a property is safe where renaming the class
-  /// is fatal (see the receipts on <see cref="RoundStage"/>): a config written without
-  /// this key reads an empty list, which the admission rule treats as fail-closed.</para>
+  /// Gate-joiner bag variants present when Continue was pressed, encoded via
+  /// <see cref="BellCommit.Encode"/> (empty before commit). Persisted so a mid-act reload
+  /// never re-admits items added to bags after Continue; absent keys decode empty (fail-closed).
   /// </summary>
   public List<long> CommittedGateRows { get; set; } = new();
 
   /// <summary>
-  /// The ROUTED half of the same commit (addendum 2): the bag-gear variants the
-  /// confidence gate had cleared at the press. Two lists rather than one, because they
-  /// are two scans with two precedence rules and a merged list could not tell a gate
-  /// row that vanished from a routed row that did.
-  ///
-  /// <para><b>Empty and absent are one answer here, provably.</b> Both decode to a null
-  /// snapshot, which the admission rule reads as fail-closed - and a genuinely empty
-  /// commit admits exactly the same set as a lost one (nothing, modulo this Round's
-  /// yields, which are asked first). So the encoding does not need a presence flag to
-  /// stay honest; it needs one only if the two cases ever come to differ, and the day
-  /// they do is the day this comment is wrong rather than the day the data is.</para>
+  /// Bag-gear variants cleared by the confidence gate at Continue press. Kept separate
+  /// from <see cref="CommittedGateRows"/> because the two scans have distinct precedence
+  /// rules; empty and missing both decode fail-closed.
   /// </summary>
   public List<long> CommittedRoutedRows { get; set; } = new();
 
   /// <summary>
-  /// The MELT half of the same commit (review ruling S4, 2026-08-12): the variants the
-  /// router had routed to Desynth when the human pressed Continue. The melt executor
-  /// selects a pile in the salvage window off a LIVE read, so before this a piece of
-  /// gear that reached the bags between the press and the melt was selected and
-  /// destroyed - the harshest verb in the Round, off a press that was about other gear.
-  ///
-  /// <para>Same encoding, same empty-is-null collapse, same fail-closed reading as the
-  /// two halves above: one doctrine, four verbs, no per-verb spelling of it.</para>
+  /// Variants routed to Desynth when Continue was pressed. Persisted so the desynthesis
+  /// executor only melts gear committed at Continue rather than items acquired later.
   /// </summary>
   public List<long> CommittedMeltRows { get; set; } = new();
 
   /// <summary>
-  /// The TURN-IN half of the same commit (review ruling S4). The variants routed to the
-  /// GC counter at the press. Handed to Expert Delivery the item is gone exactly as a
-  /// melted one is, and the turn-in stage read its set live for the same reason the
-  /// melt did - nobody had asked the question of it yet.
+  /// Variants routed to GC Expert Delivery when Continue was pressed. Persisted so the
+  /// turn-in executor only turns in gear committed at Continue.
   /// </summary>
   public List<long> CommittedChurnRows { get; set; } = new();
 
   /// <summary>
-  /// The <c>desynth_runs.id</c> of every melt this Round fired - the join that answers
-  /// "is this item something WE made tonight?", which is invariant B's one declared
-  /// exception. A list, not a scalar: a halted melt that the human resumes is a second
-  /// run row, and both runs' yields are equally this Round's.
-  ///
-  /// <para>Persisted for the same reason above and one more: the yields themselves are
-  /// already durable (<c>desynth_yields</c>), so the only thing a reload could lose is
-  /// the pointer to them - and losing the pointer would hold back exactly the rows the
-  /// ruling most wants admitted.</para>
+  /// Database <c>desynth_runs.id</c> values created by melts in this round (a list because
+  /// a halted and resumed melt creates a second run). Persisted so yields created during
+  /// this round remain admitted across reloads.
   /// </summary>
   public List<long> MeltRunIds { get; set; } = new();
 
   /// <summary>
-  /// A RE-LOOK IS OWED (review ruling S6, 2026-08-12): the player pressed Re-Look and
-  /// no recon has read a board since. While it stands, the recon stage's work set is
-  /// the WHOLE listable bag rather than the stale half, and the deck's count says so.
-  ///
-  /// <para><b>It is persisted for the same reason the cursor is.</b> The latch used to
-  /// live only in the window, so a reload between the press and the walk to the bell
-  /// dropped it silently: the round came back holding, the player pressed Resume, and
-  /// recon re-derived the ordinary stale-half work set - which, twenty minutes after a
-  /// Look, is empty. The cursor skips the stage, the rail shows Recon done, and the
-  /// player believes every board was re-read when none was. A verb whose entire meaning
-  /// is "ignore the freshness window" cannot be the one piece of the round that a
-  /// reload forgets.</para>
-  ///
-  /// <para>Adding a property is safe where renaming the class is fatal (see the
-  /// receipts on <see cref="RoundStage"/>): a config written without this key reads
-  /// false, which is a round with no Re-Look owed - the fail-closed answer.</para>
+  /// True when the player pressed Re-Look and no recon pass has started reading boards yet.
+  /// Causes recon to scan the entire listable bag rather than only stale items. Persisted
+  /// across reloads; missing key defaults to false (fail-closed).
   /// </summary>
   public bool ReLookPending { get; set; }
+
+  /// <summary>
+  /// Whether this Round is a full Round or a Reprice Listings pass. Defaults to
+  /// <see cref="RoundMode.FullRound"/> so configs written before this property
+  /// deserialize as Full Round cleanly.
+  /// </summary>
+  public RoundMode Mode { get; set; } = RoundMode.FullRound;
+
+  /// <summary>
+  /// Bag variants the player unchecked on the Hawk Wares front door for this
+  /// Round only, encoded via <see cref="BellCommit.Encode"/>. Empty means all
+  /// eligible bag items are in scope; cleared on Round teardown so the next Round starts fresh.
+  /// </summary>
+  public List<long> SkippedBagVariants { get; set; } = new();
+
+  /// <summary>
+  /// Cumulative completed item counts per stage during this Round (e.g. multi-pass
+  /// GC turn-in sums). Persisted alongside cursor state so reloads preserve stage tallies.
+  /// </summary>
+  public Dictionary<RoundStage, int> StageTally { get; set; } = new();
 }
 
 /// <summary>
-/// THE PRE-ROUNDS SHAPE, KEPT ALIVE ON PURPOSE. This is <see cref="RoundState"/>
-/// under its old name, and it exists for exactly one reason: the config on disk
-/// names it.
+/// Legacy config deserialization shim for <see cref="RoundState"/>.
 ///
-/// <para>Dalamud serializes the plugin config with Newtonsoft's
-/// TypeNameHandling.Objects, which writes a class IDENTITY into the file
-/// alongside the data - <c>"$type": "Scrooge.SweepState, Scrooge"</c>, sitting in
-/// every config written before 2026-08-10. Measured that day rather than assumed
-/// (probe against the live Scrooge.json + a reproduction on the same serializer
-/// settings): if a property still MAPS and its recorded $type no longer resolves,
-/// Newtonsoft throws <i>Error resolving type specified in JSON</i> and the whole
-/// config load dies - not the property, the file. Every setting Drift has ever
-/// tuned, gone to a default, because a class got a better name.</para>
-///
-/// <para>The same probe found the escape: a property that maps to NOTHING is
-/// skipped whole, $type unread, no throw. So the rename is safe the moment the
-/// old KEY stops resolving too - and the old data is then simply lost. Keeping
-/// this class is what buys the third option: the old key still lands somewhere,
-/// so an in-flight round survives the version it was renamed in. It is read once
-/// by <see cref="LegacyRoundConfig.Fold"/>, folded forward, and nulled.</para>
-///
-/// <para><b>This type is write-never.</b> Nothing exports to it; <c>Export</c>
-/// writes <see cref="RoundState"/> only. It is the one sanctioned exception to the
-/// naming sweep's "zero live Sweep* identifiers", on the same footing as migration
-/// history: it does not name a thing the plugin does, it names a thing the plugin
-/// USED to write, and it can be deleted once no config in the wild still carries
-/// the old key.</para>
+/// <para>Dalamud serializes config via Newtonsoft <c>TypeNameHandling.Objects</c>, which
+/// embeds <c>"$type": "Scrooge.SweepState, Scrooge"</c> in older config files. Keeping this
+/// write-never class allows <see cref="LegacyRoundConfig.Fold"/> to migrate legacy configs
+/// cleanly instead of failing deserialization across the entire configuration file.</para>
 /// </summary>
 public sealed class SweepState
 {
   public bool Active { get; set; }
 
-  /// <summary>
-  /// The old stage marks. Typed as the NEW enum deliberately - the persisted
-  /// values are numbers and those numbers are frozen (see
-  /// <see cref="RoundStage"/>), so the old list re-reads correctly under the new
-  /// name with no conversion at all. A second frozen-number enum would be two
-  /// copies of one contract, which is how the copies drift.
-  /// </summary>
+  /// <summary>Persisted stage marks, using the frozen numeric <see cref="RoundStage"/> values.</summary>
   public List<RoundStage> Done { get; set; } = new();
 
   public RoundStage? HaltStage { get; set; }
@@ -298,21 +214,9 @@ public sealed class SweepState
 }
 
 /// <summary>
-/// THE ONE-WAY FOLD from the pre-Rounds config keys to the Rounds ones. Two keys
-/// were renamed when the sweep became the round - <c>Sweep</c> (the held place)
-/// and <c>SweepStalenessCeilingHours</c> (the sanity ceiling) - and the ruling on
-/// the naming sweep was that config keys migrate SILENTLY: a player does not
-/// re-tune his settings because we re-worded ours.
-///
-/// <para>Pure, so the migration is testable without a game running - which
-/// matters more here than usual, because the failure mode this guards is one
-/// nobody sees until a config in the wild fails to load.</para>
-///
-/// <para><b>One way, once.</b> The caller writes the folded values back, nulls the
-/// legacy pair, and saves; the next session finds nothing to fold. New-shape data
-/// always WINS - a live <paramref name="round"/> is never clobbered by a stale
-/// legacy blob, because the only way both exist is a downgrade-then-upgrade, and
-/// in that order the newer write is the truthful one.</para>
+/// One-way pure migration folding legacy round configuration keys into
+/// <see cref="RoundState"/> and current settings without losing user preferences.
+/// New-format values always take precedence over legacy values.
 /// </summary>
 internal static class LegacyRoundConfig
 {
@@ -337,10 +241,7 @@ internal static class LegacyRoundConfig
         HaltStage = legacyRound.HaltStage,
         HaltMessage = legacyRound.HaltMessage,
         StartedAtUnix = legacyRound.StartedAtUnix,
-        // RunId stays 0 and that is the honest answer: the old shape predates the
-        // round_runs table, so there is no banked run for this round to claim. It
-        // flows on with an in-memory-only transcript, exactly as it did before, and
-        // the next round starts a banked one.
+        // Legacy config predates round_runs; RunId remains 0 until the next round.
       };
       migrated = true;
     }
@@ -357,9 +258,7 @@ internal static class LegacyRoundConfig
       migrated = true;
     }
 
-    // The run log's key came across in unit 5, when the Ledger name was reissued to
-    // the transcript. Same rule, same reason: a player who turned the log OFF must
-    // not find it back on because the window got a better name.
+    // Preserve the player's log-enabled preference across config key migration.
     if (legacyLogEnabled is bool enabled)
     {
       logEnabled = enabled;
@@ -371,80 +270,38 @@ internal static class LegacyRoundConfig
 }
 
 /// <summary>
-/// The one-button round's cursor: pinch -&gt; melt -&gt; bell -&gt; turn in, walking
-/// between stops. A stage with no work is skipped silently, and a stage is marked
-/// done AT FIRE TIME.
+/// Round workflow cursor across ordered stages. Stages with no work are skipped silently,
+/// and each executed stage is marked done upon completion (never when launched).
 ///
-/// <para>WHAT STARTS A STAGE (WALK unit 9, Drift 07-25). Originally: one player
-/// press per stage. Now: ONE press starts the round, and the stages FLOW - the
-/// deck fires the next stage when its predecessor's run completes and the player
-/// is standing where it happens, or on ARRIVAL when he isn't. The first law is
-/// unchanged and now structural rather than procedural: the advance rule
-/// (<see cref="FlowPlan.Advance"/>) answers Nothing unless a round the human
-/// pressed is live and un-halted, so nothing in this file can ever fire without
-/// that press behind it. The per-stage button survives as an override.</para>
+/// <para>One press starts the round, and <see cref="FlowPlan.Advance"/> chains subsequent
+/// stages when predecessors complete and location requirements match (never firing without
+/// an active un-halted round). Per-stage buttons remain available as overrides.</para>
 ///
-/// WALK unit 2 adds the RUN MODEL on top of that dumb cursor:
+/// <para>Run-model invariants:</para>
 /// <list type="bullet">
-///   <item><b>Halt</b> - a mid-flow stage death does not un-mark and roll on; it
-///     HALTS the round, holding the cursor and the completion marks in place and
-///     naming the gap. The deck must never offer the next stage past a corpse,
-///     so <see cref="Next"/> returns null while halted.</item>
-///   <item><b>Resume</b> - re-offers the HALTED stage as current (its executor
-///     rescans at fire time), never a replay from the top and never a re-fire of
-///     a completed stage.</item>
-///   <item><b>Persistence</b> - <see cref="Export"/> / <see cref="Restore"/> carry
-///     the held place across a reload; <see cref="IsStale"/> retires a round too
-///     old to trust.</item>
+///   <item><b>Halt</b> - a mid-flow failure freezes the round, keeps prior completion marks,
+///     and holds the fault message; <see cref="Next"/> returns null while halted.</item>
+///   <item><b>Resume</b> - clears the halt and re-offers the failed stage (its executor
+///     rescans when launched) without replaying completed stages.</item>
+///   <item><b>Persistence</b> - <see cref="Export"/> / <see cref="Restore"/> preserve the
+///     held cursor across reloads; <see cref="IsStale"/> retires rounds older than the ceiling.</item>
 /// </list>
-/// The distinction from <see cref="Unmark"/> is deliberate: Unmark is the quiet
-/// fire-time revert (the stage goes straight back onto the cursor); Halt is the
-/// loud stop (the round freezes at the corpse until the player Resumes).
-/// Pure and Dalamud-free (linked into the test project): the window feeds it
-/// work counts, location, timestamps, and abort reasons; it answers "what's next,
-/// where, and is anything blocking."
+/// <see cref="Unmark"/> quietly puts a stage back onto the cursor, whereas <see cref="Halt"/>
+/// freezes the round until resumed. Pure and Dalamud-free (linked into Scrooge.Tests).
 /// </summary>
 internal sealed class RoundPlan
 {
   /// <summary>
-  /// THE RULED ORDER (Drift, 2026-07-25): <b>pinch -&gt; melt -&gt; bell -&gt; turn
-  /// in</b> - "figure out what to melt, melt it, THEN post gained mats + other
-  /// sellables". The 07-24 lap ran the old order (bell before melt) and 18 melts'
-  /// worth of yields sat in the bags with no prompt while the round completed
-  /// around them: the melt FEEDS the bell, so it cannot follow it.
+  /// Full-round stage workflow order: Look (<c>Pinch</c>, <c>Recon</c>), Review waist
+  /// (<c>Triage</c>), and Act (<c>Desynth</c>, <c>BellRun</c>, <c>TurnIn</c>).
   ///
-  /// <para>The Reprice stage is gone from this list, not moved. The bell is now
-  /// the retainer errand entire - list, reprice, pull-and-vendor - so a separate
-  /// stage for one of its three verbs was a second door onto the same stop.</para>
+  /// <para>Look stages only read boards at a bell and consume nothing. Act stages modify
+  /// or destroy items irreversibly. <c>Recon</c> precedes <c>Desynth</c> so desynthesis
+  /// never destroys gear against stale guesses; <c>Desynth</c> precedes <c>BellRun</c>
+  /// so melt yields are in bags before retainers list.</para>
   ///
-  /// <para><b>THE LOOK/ACT WAIST (Rounds, ruled 2026-08-06, ordered 08-10):</b>
-  /// pinch -&gt; recon -&gt; <i>triage</i> -&gt; melt -&gt; list -&gt; GC. The list is
-  /// no longer four errands in a convenient sequence; it is two halves with a
-  /// human between them. LOOK is Pinch + Recon - both are board reads at a bell,
-  /// the same errand at the same stop, which is why they sit adjacent and why
-  /// <see cref="PlaceOf"/> answers Bell for both. ACT is Desynth + BellRun +
-  /// TurnIn, and every one of them spends something that cannot be un-spent.</para>
-  ///
-  /// <para><b>Recon-before-Desynth is the irreversibility interlock, and it is the
-  /// ONE ordering constraint in this array that is not about efficiency.</b> The
-  /// melt destroys the item. If the melt ran before its List door had seen a real
-  /// board, the round would be answering "is this worth more melted than listed?"
-  /// off banked guesses, and the wrong answer is unrecoverable in a way a bad
-  /// listing never is (a bad price gets repriced next round; a melted item is
-  /// gone). So the read half completes, in full, before anything irreversible
-  /// begins. Moving Recon after Desynth would compile, pass every other test in
-  /// this file, and quietly cost real items - which is why the position has a
-  /// test of its own.</para>
-  ///
-  /// <para><b>Triage sits at the waist and is CONTRACT B</b> (the melt precedent,
-  /// 07-26): it is offered and fired like any stage, but it marks done only on the
-  /// human's explicit press - <see cref="MarkDone"/> called with
-  /// <see cref="RoundStage.Triage"/> from the Continue button. Because
-  /// <see cref="Next"/> walks the array in order and stops at the first unfinished
-  /// stage that has work, a fired-not-done Triage BLOCKS the cursor: no act stage
-  /// can be offered while the hinge is standing open. That is not a rule written
-  /// anywhere in the flow - it is what the cursor already does, applied to a stage
-  /// that declines to mark itself.</para>
+  /// <para><c>Triage</c> sits at the waist and marks done only when the player presses
+  /// Continue (<see cref="MarkDone"/>), keeping Act stages blocked until confirmed.</para>
   /// </summary>
   internal static readonly RoundStage[] Order =
   {
@@ -459,20 +316,45 @@ internal sealed class RoundPlan
     RoundStage.TurnIn,
   };
 
-  // HasExecutor IS DELETED (Rounds unit 5), on its own instructions. It was the
-  // campaign's interim register - which stages this build could actually RUN - and it
-  // existed so the deck's work answer, the skip checkboxes and the stage rail could
-  // not disagree about a temporary fact. Recon came off it in unit 2; the hinge came
-  // off it here, when the Accountant's triage step became its presenter and Drift's
-  // Continue press became its executor. The day it returned true for everything was
-  // the day it stopped earning its place, and a register that always says yes is a
-  // register nobody reads.
+  /// <summary>
+  /// The stage order for a <see cref="RoundMode.RepriceListings"/> pass:
+  /// check standing market listings, let the player review flagged rows if any,
+  /// then run only the standing retainer leg.
+  /// </summary>
+  internal static readonly RoundStage[] RepriceOrder =
+  {
+    RoundStage.Pinch,
+    RoundStage.Triage,
+    RoundStage.BellRun,
+  };
+
+  /// <summary>The ordered stages for <paramref name="mode"/>.</summary>
+  internal static RoundStage[] OrderFor(RoundMode mode)
+    => mode == RoundMode.RepriceListings ? RepriceOrder : Order;
+
+  /// <summary>Plain-English stage label shared across the Round rail, feed, and log.</summary>
+  internal static string StageName(RoundStage stage) => stage switch
+  {
+    RoundStage.Pinch => "Listings",
+    RoundStage.Recon => "Bag Scan",
+    RoundStage.Triage => "Review",
+    RoundStage.Desynth => "Desynth",
+    RoundStage.BellRun => "Retainers",
+    RoundStage.TurnIn => "GC Turn-in",
+    _ => stage.ToString(),
+  };
 
   private readonly HashSet<RoundStage> _done = new();
   private RoundHalt? _halt;
 
   /// <summary>A round is underway - the deck shows the cursor.</summary>
   internal bool Active { get; private set; }
+
+  /// <summary>Whether the active Round runs all six stages or only the listing reprice pass.</summary>
+  internal RoundMode Mode { get; private set; } = RoundMode.FullRound;
+
+  /// <summary>The ordered stage list for the current <see cref="Mode"/>.</summary>
+  internal RoundStage[] ActiveOrder => OrderFor(Mode);
 
   /// <summary>When the current round started - the staleness clock's zero. Null when idle.</summary>
   internal DateTimeOffset? StartedAt { get; private set; }
@@ -516,17 +398,16 @@ internal sealed class RoundPlan
     _ => RoundPlace.Bell, // the pinch and the bell run both live at a bell
   };
 
-  /// <summary>Start a round now (wall clock). The shell's entry point.</summary>
-  internal void Start() => Start(DateTimeOffset.UtcNow);
-
   /// <summary>
-  /// Start a round stamped at an explicit time - the testable seam for the staleness
-  /// clock - and claimed by a banked run. <paramref name="runId"/> defaults to 0 so
+  /// Start a round stamped at <paramref name="startedAt"/> - the staleness clock's
+  /// origin, read off the one clock by the conductor (RoundPlan reads no clock of its
+  /// own) - and claimed by a banked run. <paramref name="runId"/> defaults to 0 so
   /// every pure test of the cursor stays a test of the cursor.
   /// </summary>
-  internal void Start(DateTimeOffset startedAt, long runId = 0)
+  internal void Start(DateTimeOffset startedAt, long runId = 0, RoundMode mode = RoundMode.FullRound)
   {
     Active = true;
+    Mode = mode == RoundMode.RepriceListings ? RoundMode.RepriceListings : RoundMode.FullRound;
     _done.Clear();
     _halt = null;
     StartedAt = startedAt;
@@ -537,6 +418,7 @@ internal sealed class RoundPlan
   internal void Cancel()
   {
     Active = false;
+    Mode = RoundMode.FullRound;
     _done.Clear();
     _halt = null;
     StartedAt = null;
@@ -545,18 +427,9 @@ internal sealed class RoundPlan
   }
 
   /// <summary>
-  /// THE RE-LOOK LATCH, ARMED. Paired with <see cref="ConsumeReLook"/>, and the pair
-  /// is the whole of review ruling S6: <b>the latch is spent by the WORK, not by the
-  /// attempt.</b>
-  ///
-  /// <para>Recon has four ways to refuse before it reads anything - another run is
-  /// still working, every sell list is 20/20, the bell addons are mid-summon when the
-  /// spine reads them, and the sell view could not be reached at all. Each of those
-  /// ends in a reported death with no board touched. Clearing the latch at the fire
-  /// site meant all four spent it anyway: the player's Resume then re-derived an
-  /// ordinary recon, found every decision inside the freshness window, walked zero
-  /// items, and the rail checked the stage off. The press did nothing and the deck
-  /// could not say why.</para>
+  /// Arms the Re-Look latch. Paired with <see cref="ConsumeReLook"/> so the latch is
+  /// consumed only when board reading begins, not when entry guards (busy queue, full
+  /// 20/20 retainers, grace timeout, unreachable sell view) refuse the attempt.
   /// </summary>
   internal void ArmReLook() => ReLookArmed = true;
 
@@ -594,29 +467,24 @@ internal sealed class RoundPlan
   /// <summary>
   /// Clears the halt and re-offers the halted stage as current. The stage was
   /// un-marked by <see cref="Halt"/>, so the very next <see cref="Next"/> returns
-  /// it (its executor rescans at fire time) - never a replay from the top, never
+  /// it (its executor rescans when launched) - never a replay from the top, never
   /// a re-fire of a completed stage. If the rescan finds no work, the cursor
   /// skips it forward like any empty stage.
   /// </summary>
   internal void Resume() => _halt = null;
 
   /// <summary>
-  /// FAIL-CLOSED RESTORE (2026-07-26, the zombie round). A round rehydrated from
-  /// config arrives HOLDING: the flow auto-fires stages by design, so a restore
-  /// that lands live is a reload acting without a press - the resurrected 6:26 PM
-  /// round ran the pinch over tonight's board on its own. The hold sits on the
-  /// first unfinished stage and clears only through the ONE resume door.
+  /// Holds a restored round on its first unfinished stage until the player explicitly
+  /// presses Resume, preventing auto-fire on reload.
   ///
-  /// <para>Set directly rather than via <see cref="Halt"/>: a hold is a
-  /// precaution, not a death, and must not revert any stage's completion mark. A
-  /// real halt carried in the restored state outranks it (the corpse's message is
-  /// the one the player needs). A fully-done restore is left unhalted for the
-  /// flow's errand-over rule to retire on its first tick.</para>
+  /// <para>Assigns the hold directly rather than calling <see cref="Halt"/> so prior
+  /// completion marks stay intact and any existing failure halt takes precedence. A
+  /// fully completed restore remains unhalted so flow retirement closes it on first tick.</para>
   /// </summary>
   internal void HoldForRestore(string message)
   {
     if (!Active || _halt != null) return;
-    foreach (var stage in Order)
+    foreach (var stage in ActiveOrder)
     {
       if (_done.Contains(stage)) continue;
       _halt = new RoundHalt(stage, message);
@@ -637,36 +505,17 @@ internal sealed class RoundPlan
   internal RoundStage? Next(Func<RoundStage, bool> hasWork)
   {
     if (_halt != null) return null;
-    foreach (var stage in Order)
+    foreach (var stage in ActiveOrder)
       if (!_done.Contains(stage) && hasWork(stage))
         return stage;
     return null;
   }
 
   /// <summary>
-  /// THE LOCATION-AWARE CURSOR (WALK unit 6, from the 07-24 lap). <see cref="Next"/>
-  /// is strictly linear, and on 07-24 that cost a lap: Drift walked to the GC counter
-  /// for the turn-in - the round's own next stage - and mid-walk the board crossed
-  /// the re-pinch floor, so the pinch re-armed upstream and the cursor snapped back
-  /// to it. The deck then told a player standing at Expert Delivery, with
-  /// "[you are here]" rendered on the same frame, to go walk to a retainer bell.
-  ///
-  /// <para>That violated the spine's own ruling: a stage is ready when its
-  /// predecessor is done AND the player is standing where the stage needs them. So
-  /// the cursor now asks the second half of that sentence too. If the linear next
-  /// stage needs a walk but some other ARMED stage (has work, not done) is already
-  /// where the player is standing, the deck offers THAT one. A re-arming upstream
-  /// stage can no longer block a downstream stage whose place the player already
-  /// reached.</para>
-  ///
-  /// <para>Precedence is deliberate and dumb: the linear cursor WINS whenever its
-  /// own place is satisfied, so ordinary flow is untouched and the opportunistic
-  /// path only ever opens when the strict answer would have been "go walk". When
-  /// nothing armed is reachable, the linear stage is offered anyway - the deck
-  /// still needs a stage to name the walk for.</para>
-  ///
-  /// <para>OFFER, NEVER FIRE. This returns what the button should say; the human
-  /// still presses it. Nothing about standing somewhere starts a run.</para>
+  /// Location-aware stage offer: returns the linear <see cref="Next"/> stage when its
+  /// place is satisfied; otherwise offers an unfinished armed stage whose place is already
+  /// satisfied at the player's location (opportunistic), or falls back to the linear stage
+  /// to prompt travel. Always offers rather than firing automatically.
   /// </summary>
   internal RoundOffer? Offer(Func<RoundStage, bool> hasWork, Func<RoundStage, bool> locationSatisfied)
   {
@@ -676,7 +525,7 @@ internal sealed class RoundPlan
 
     if (locationSatisfied(cursor)) return new RoundOffer(cursor, Opportunistic: false);
 
-    foreach (var stage in Order)
+    foreach (var stage in ActiveOrder)
     {
       if (stage == cursor) continue;
       if (_done.Contains(stage) || !hasWork(stage)) continue;
@@ -690,6 +539,7 @@ internal sealed class RoundPlan
   internal RoundState Export() => new()
   {
     Active = Active,
+    Mode = Mode,
     Done = _done.ToList(),
     HaltStage = _halt?.Stage,
     HaltMessage = _halt?.Message,
@@ -699,43 +549,29 @@ internal sealed class RoundPlan
   };
 
   /// <summary>
-  /// Rehydrate the held place from a persisted snapshot - the deck shows the same
-  /// stages done / current / halted as before the reload. The caller is
-  /// responsible for the staleness check (<see cref="IsStale"/>) BEFORE restoring;
-  /// a stale round is retired, not restored.
-  ///
-  /// <para>MIGRATION (07-25): a mark for a stage this build no longer runs - the
-  /// retired Reprice, or anything a future edit drops - is DISCARDED rather than
-  /// carried. A restored round from the old shape therefore re-derives: the cursor
-  /// asks the current stage list what still has work, and the reprice rows the old
-  /// mark stood for are simply part of the bell now. Keeping the mark would have
-  /// meant a done-flag no stage can ever clear; crashing on it would have meant a
-  /// reload eating a live round, which is the bug the persistence exists to fix.</para>
+  /// Rehydrates the held cursor from persisted state after the caller performs
+  /// <see cref="IsStale"/>. Marks or halts belonging to stages outside
+  /// <see cref="ActiveOrder"/> are discarded so obsolete stage values cannot stall a round.
   /// </summary>
   internal void Restore(RoundState state)
   {
     Active = state.Active;
+    Mode = state.Mode == RoundMode.RepriceListings ? RoundMode.RepriceListings : RoundMode.FullRound;
+    var order = ActiveOrder;
     _done.Clear();
     foreach (var stage in state.Done)
-      if (Array.IndexOf(Order, stage) >= 0)
+      if (Array.IndexOf(order, stage) >= 0)
         _done.Add(stage);
-    // A halt held over a retired stage is dropped with it - the corpse belongs to
-    // a stage that no longer exists, and a halt nothing can resume past would
-    // freeze the round forever.
-    _halt = state.HaltStage is RoundStage hs && Array.IndexOf(Order, hs) >= 0
+    // Discard halts on obsolete stage IDs so they cannot stall a restored round.
+    _halt = state.HaltStage is RoundStage hs && Array.IndexOf(order, hs) >= 0
       ? new RoundHalt(hs, state.HaltMessage ?? "")
       : null;
     StartedAt = state.StartedAtUnix > 0
       ? DateTimeOffset.FromUnixTimeSeconds(state.StartedAtUnix)
       : null;
-    // The lineage rides the restore whole. A restored round that lost its run id
-    // would go on writing transcript lines and cache rows under a DIFFERENT identity
-    // from the ones it wrote before the reload, which is the exact failure this
-    // column exists to make impossible.
+    // Preserve round_runs identity across reload so transcript and cache rows keep one lineage.
     RunId = state.RunId;
-    // The owed Re-Look rides the restore whole (S6). The reload is precisely what a
-    // press-then-walk-to-the-bell has to survive, and a latch dropped here would send
-    // the resumed stage back to the freshness window the verb exists to overrule.
+    // Preserve pending Re-Look across reload so walking to the bell does not drop it.
     ReLookArmed = state.ReLookPending;
   }
 

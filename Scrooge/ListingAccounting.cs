@@ -2,46 +2,24 @@ namespace Scrooge;
 
 /// <summary>
 /// Run-summary accounting: what one processed listing contributes to the
-/// "gil on market" total. Pure — linked into Scrooge.Tests.
+/// "gil on market" total. Pure - linked into Scrooge.Tests.
 ///
-/// The rule: a HELD reprice (cap block, upward hold, below floor...) keeps
-/// the OLD price on the market board, so the item counts at its current
-/// listing price. Counting the rejected FinalPrice books a troll wall's
-/// asking price as if it were ours (the 58M summary bug). Only an applied
-/// price counts as FinalPrice.
+/// A held reprice (below floor, lane held, no data, banned) keeps the current
+/// listing price on the market, so only an applied or newly listed price replaces it.
 ///
-/// <para><see cref="StandingAsk"/> lives here too, because it is the same fact one
-/// step earlier: this file already knows the sell panel opens PRE-FILLED, and the
-/// operand that trap poisons is the very one <see cref="ListedUnitValue"/> counts.
-/// Splitting the rule from its accounting is how one of them drifts.</para>
+/// <para><see cref="StandingAsk"/> lives beside <see cref="ListedUnitValue"/> so panel
+/// pre-fill suppression and market-value accounting share the same rule.</para>
 /// </summary>
 internal static class ListingAccounting
 {
   /// <summary>
-  /// THE PANEL'S PRE-FILL IS NOT AN ASK (SF-P6, live shake 2026-08-15). RetainerSell
-  /// opens with a number already in the price box, and what that number MEANS depends
-  /// entirely on which pass opened it. On a pinch it is the item's real standing ask -
-  /// the thing being repriced. On a hawk the panel was opened over a BAG slot: the
-  /// number is the game's suggestion for an item that has never been listed, so there
-  /// is no prior ask and no prior seat behind it.
-  ///
-  /// <para>Adopting it anyway is how the run log came to say "Reprice: From 7 to 395,
-  /// dropping you to 2nd" about a listing nobody had ever posted - a verb, a
-  /// transition and a move, all off an operand that never existed. Null is the whole
-  /// fix, because every surface downstream already knows what an item with no standing
-  /// ask looks like: <see cref="RunLogVoice.Priced"/> says "List: Posted at...",
-  /// <see cref="RunLogVoice.Skip"/> says "Nothing posted", the lane counts no prior
-  /// seat, and <see cref="ListedUnitValue"/> books no gil on a market the item is not
-  /// on.</para>
-  ///
-  /// <para>The math loses nothing real. The cut and cap guards that price AGAINST a
-  /// standing ask are the pinch's alone, and they read the panel directly; the hawk
-  /// path writes its lane price and never consults an old one.</para>
+  /// Returns the item's existing standing ask, or <c>null</c> when listing from bags.
+  /// RetainerSell opens with a pre-filled price box: on Pinch reprices that number is the
+  /// standing ask, whereas on bag listings (Hawk or Recon) it is the game's suggested
+  /// placeholder with no standing listing behind it.
   /// </summary>
   /// <param name="listingFromBags">
-  /// This pass is PUTTING UP a listing (a hawk), not repricing one that is already
-  /// standing. The caller knows which pass it ran; this refuses to guess from the
-  /// numbers - a suggestion of 7 and a real ask of 7 are the same integer.
+  /// True when opening the panel from a bag slot rather than an existing listing.
   /// </param>
   internal static int? StandingAsk(int panelAsk, bool listingFromBags)
     => listingFromBags || panelAsk <= 0 ? null : panelAsk;
@@ -51,17 +29,8 @@ internal static class ListingAccounting
   /// 0 = nothing listed (skipped, vendored, or no known price).
   /// </summary>
   /// <param name="postedNothing">
-  /// THE PASS PUT NOTHING ON THE BOARD, whatever its operands say (review ruling S7,
-  /// 2026-08-12 - "don't log fake data"). Two passes reach this method having listed
-  /// nothing at all: a recon item (read, banked, cancelled) and a REFUSED cached post
-  /// (the banked plan met a panel it was not built for). Both arrive with operands
-  /// that look perfectly ordinary, and that is the trap - the sell panel opens
-  /// PRE-FILLED with the game's suggested ask, so <paramref name="currentListingPrice"/>
-  /// is a real number for an item that has never been on the market. A refusal lands on
-  /// <see cref="PricingResult.NoData"/>, which is a HELD result, and held results book
-  /// the current listing price: the run summary would report gil on market that nobody
-  /// can buy and the receipt true-up would correct a record to a listing that does not
-  /// exist. The caller knows which pass it ran; this refuses to guess from the numbers.
+  /// True for Recon passes and refused cached posts where nothing was listed on the board
+  /// despite a pre-filled sell panel price, ensuring listing accounting returns <c>0</c>.
   /// </param>
   internal static int ListedUnitValue(
     PricingResult result, int? finalPrice, int? currentListingPrice, bool postedNothing = false)
@@ -80,7 +49,13 @@ internal static class ListingAccounting
   }
 
   /// <summary>
-  /// Results where the run did NOT apply a new price — the listing stays on
+  /// Total stack value in 64-bit gil so high-value stacks cannot overflow 32-bit multiplication.
+  /// </summary>
+  internal static long ListedStackValue(int unitPrice, int quantity)
+    => unitPrice > 0 && quantity > 0 ? (long)unitPrice * quantity : 0L;
+
+  /// <summary>
+  /// Results where the run did not apply a new price - the listing stays on
   /// the market at its old price. Mirrors RunData.IsStandingResult plus Banned
   /// (observed, never repriced).
   /// </summary>
@@ -95,23 +70,56 @@ internal static class ListingAccounting
   };
 
   /// <summary>
-  /// DID THIS PASS ACTUALLY EVALUATE THE ITEM? (review ruling S7, 2026-08-12.)
+  /// Whether this pass genuinely evaluated the item and may self-heal open standing flags
+  /// whose rules did not re-fire.
   ///
-  /// <para>The pricing pass ends by self-healing the item's open standing flags - a
-  /// flag whose rule did not re-fire this time round has resolved, so close it. That
-  /// is only true of an item the pass looked at. Two results were already excluded on
-  /// exactly this reasoning (a Skipped mannequin/bound row and a Banned one are
-  /// observed, never judged), and a REFUSED cached post belongs with them: it asked no
-  /// board, ran no spine, and reached no verdict about anything. Closing a flag off it
-  /// would say "we checked, the problem is gone" about an item nobody checked - the
-  /// same fabricated-evidence shape as booking its pre-filled ask as gil on market.</para>
-  ///
-  /// <para>Note what is NOT here: a lane hold, a below-floor rejection, a cap block.
-  /// Those are verdicts - the pass read a board and decided against acting - and a
-  /// verdict is precisely what heals a flag.</para>
+  /// <para><see cref="PricingResult.Skipped"/>, <see cref="PricingResult.Banned"/>, refused
+  /// cached posts, and passes that threw (<paramref name="crashed"/>) never completed an
+  /// evaluation and therefore close no flags. Evaluated holds and rejections
+  /// (<see cref="PricingResult.LaneHeld"/>, <see cref="PricingResult.BelowFloor"/>,
+  /// <see cref="PricingResult.CapBlocked"/>) count as evaluated.</para>
   /// </summary>
-  internal static bool Evaluated(PricingResult result, bool cachedPostRefused)
-    => !cachedPostRefused
+  /// <param name="crashed">True if the pass threw.</param>
+  internal static bool Evaluated(PricingResult result, bool cachedPostRefused, bool crashed)
+    => !crashed
+       && !cachedPostRefused
        && result != PricingResult.Skipped
        && result != PricingResult.Banned;
+
+  /// <summary>Which leg owns the single processed-item count for one item step.</summary>
+  internal enum ProcessedStepKind
+  {
+    /// <summary>Pinch, Recon, Hawk listing/hold, or Standing reprice - ran through <c>PricingPassEnding</c>.</summary>
+    PricingPass,
+    /// <summary>Hawk pricing pass that fell back to vendor sell - handed off to the vendor path.</summary>
+    HawkVendorFallback,
+    /// <summary>Direct vendor sell (AlwaysVendor, routed vendor, or standing vendor).</summary>
+    VendorSale,
+    /// <summary>Standing pull to inventory.</summary>
+    StandingPull,
+  }
+
+  /// <summary>
+  /// Whether <c>PricingPassEnding</c> owns the processed-item increment for
+  /// <paramref name="result"/>. Every outcome except <see cref="PricingResult.VendorSell"/>
+  /// counts once in the pass ending; Hawk <c>VendorSell</c> cedes its count to the
+  /// vendor-sale leg, and standing reprices add no second increment in
+  /// <c>StandingOrchestrator</c>.
+  /// </summary>
+  internal static bool EndingOwnsProcessedIncrement(PricingResult result)
+    => result != PricingResult.VendorSell;
+
+  /// <summary>
+  /// Returns the <c>(Ending, Executor)</c> processed-item increments emitted for one step.
+  /// </summary>
+  internal static (int Ending, int Executor) ProcessedIncrements(
+    ProcessedStepKind step, PricingResult passResult = PricingResult.Applied)
+    => step switch
+    {
+      ProcessedStepKind.PricingPass => EndingOwnsProcessedIncrement(passResult) ? (1, 0) : (0, 1),
+      ProcessedStepKind.HawkVendorFallback => (EndingOwnsProcessedIncrement(PricingResult.VendorSell) ? 1 : 0, 1),
+      ProcessedStepKind.VendorSale => (0, 1),
+      ProcessedStepKind.StandingPull => (0, 1),
+      _ => (0, 0),
+    };
 }

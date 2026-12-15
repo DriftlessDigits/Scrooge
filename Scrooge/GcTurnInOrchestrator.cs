@@ -1,38 +1,23 @@
-using Dalamud.Plugin.Services;
 using ECommons;
 using ECommons.Automation.LegacyTaskManager;
 using ECommons.DalamudServices;
-using ECommons.UIHelpers.AddonMasterImplementations;
 using Scrooge.Windows;
 using FFXIVClientStructs.FFXIV.Client.UI.Agent;
-using FFXIVClientStructs.FFXIV.Component.GUI;
 using System.Collections.Generic;
-using System.Runtime.InteropServices;
 
 namespace Scrooge;
 
 /// <summary>
-/// The fifth executor: GC Expert Delivery turn-in. Consumes the routing
-/// window's Turn In pile while the player stands at their GC's personnel
-/// officer with the Expert Delivery tab open.
+/// GC Expert Delivery turn-in executor. Consumes the approved Turn In checklist while
+/// standing at the GC personnel officer with the Expert Delivery tab open.
 ///
-/// Model: WALK THE DISPLAYED LIST, not a private queue (Drift's call,
-/// 2026-07-12, after the queue-order model lost two rounds to list
-/// rebuilds). The approved pile is a checklist; each pass scans the
-/// displayed rows top-down and turns in the first row still on the
-/// checklist - rows the router said keep are walked past. Click-what-
-/// you-see makes list reshuffles and reload windows harmless by
-/// construction. Every step still fails closed: reward dialog must name
-/// the clicked item; wallet must grow; unapproved HQ twins get No; a
-/// full scan with no checklist rows ends the run, reporting any items
-/// that never appeared. The batch confirm in the routing window is the
-/// safety rail (BP4 Q4) - this just executes.
+/// <para>Walks the displayed list top-down rather than following a fixed queue order so
+/// in-flight list rebuilds and reload frames cannot mis-click rows. Every delivery fails
+/// closed: the reward dialog must name the clicked item, the seal wallet must increase,
+/// unapproved HQ offers select No, and finishing a scan reports any missing approved items.</para>
 /// </summary>
 internal sealed class GcTurnInOrchestrator
 {
-  /// <summary>One confirmed turn-in-pile item. SealReward from the sheet at queue time.</summary>
-  internal sealed record GcTurnInItem(uint ItemId, bool IsHq, string Name, int SealReward);
-
   private readonly TaskManager _taskManager;
   private readonly System.Random _random = new();
 
@@ -48,33 +33,18 @@ internal sealed class GcTurnInOrchestrator
   private int _itemsUntilLongPause;
 
   /// <summary>
-  /// The turn-in's declared expected state (spine): the player must be at their
-  /// GC's Expert Delivery window. The best rung available for this gap is
-  /// Port-on-click ("port me as close as you can", spec 2026-07-23), built in WALK
-  /// unit 7 - the deck and the stage rail offer the teleport beside the walk line
-  /// (see <see cref="PortPlan"/>).
-  ///
-  /// <para>The rung is what the ADVISOR can offer, not what this entry point does.
-  /// StartRun still refuses outright when the window is shut, and it must: a port
-  /// lands you at the aetheryte, and the last yards to the counter are the
-  /// player's. Arrival is what clears this expectation - by ARRIVING, not by
-  /// clicking - which is why no arrival machinery was added anywhere. This sensor
-  /// was already the whole mechanism.</para>
+  /// Declared expected state (spine): player must have the GC Expert Delivery window open.
+  /// Rounds offer <see cref="PortPlan"/> teleports on click, while <see cref="StartRun"/>
+  /// refuses until the player reaches the counter and opens the window.
   /// </summary>
   internal static readonly ExpectedState TurnInExpected = new("turn in",
     new SpineExpectation(Spine.Facet.Place, "to be at your GC's Expert Delivery", Spine.Rung.PortOnClick));
 
   /// <summary>
-  /// The turn-in's refusal, said once - the caller's instant path and the grace
-  /// window's expiry both end here.
-  ///
-  /// <para>A REFUSAL IS A RUN THAT ENDED (07-26), the same lesson the bell run learned
-  /// in WALK unit 9 and the same shape its RefuseList uses. When the FLOW fired this
-  /// stage, the round has already marked TurnIn done; a refusal nobody reported left it
-  /// walking on to a finished errand with no run behind it and no halt - a silent skip,
-  /// which is the exact failure the completion hub exists to make impossible.
-  /// <see cref="GracePlan.ShouldReport"/> owns which refusals carry that weight: a
-  /// human's own press still gets only the chat error it always got.</para>
+  /// Reports turn-in door refusals. Flow-fired auto-starts must report
+  /// <see cref="RunFlow.ReportDied"/> via <see cref="GracePlan.ShouldReport"/> so an
+  /// unsatisfied expectation halts the Round rather than skipping silently; direct manual
+  /// starts print the chat error only.
   /// </summary>
   private static void RefuseTurnIn(SpineEvaluation eval, bool playerPressed)
   {
@@ -89,10 +59,7 @@ internal sealed class GcTurnInOrchestrator
   };
 
   /// <summary>
-  /// The shared run-host lifecycle: state, progress (done/total), value (seals),
-  /// self-calibrating ETA, and the stall terminal. This orchestrator was the
-  /// accidental prototype of the contract (the 0129f13 Progress tuple); it now
-  /// drives the generalized core instead of hand-rolling its own bookkeeping.
+  /// Shared run-host lifecycle tracking state, item progress, seal totals, ETA, and stall timeout.
   /// </summary>
   private readonly RunLifecycle _run = new(System.TimeSpan.FromSeconds(30));
 
@@ -149,7 +116,7 @@ internal sealed class GcTurnInOrchestrator
   {
     _approved = null;
     _passedOver.Clear();
-    var now = System.DateTime.UtcNow;
+    var now = Plugin.Clock.UtcDateTime();
     var justEnded = _run.IsRunning
       && (outcome == RunState.Complete ? _run.Complete(now)
           : outcome == RunState.Stalled ? _run.Stall(now)
@@ -158,20 +125,25 @@ internal sealed class GcTurnInOrchestrator
     {
       _wedge.Disarm();
       if (outcome != RunState.Complete)
-        CloseRewardDialog();
+        LiveActor.CloseRewardDialog();
 
-      // Close out the run window (ruling 9). Only when CurrentRun is OUR GC run -
-      // never touch a live pinch/hawk run's log. The chat summary is preserved as
-      // it was; the run window gets the seals total as its summary line.
-      // Held past the teardown so the completion below can carry what the churn did
-      // (RunFacts). Scoped to OUR run for the same reason the teardown is: a live
-      // pinch's counts are not this stage's tally.
+      // Close out the run log only when CurrentRun is our GC run, preserving any
+      // concurrent pinch/hawk run log; capture churn before clearing for RunFacts.
       RunData? churn = null;
       if (Plugin.CurrentRun?.Mode == RunMode.Gc)
       {
         churn = Plugin.CurrentRun;
-        Plugin.CurrentRun.AddRunEntry(RunEvent.Summary, $"{_run.Value:N0} seals earned");
-        Plugin.Ledger.EndRun();
+        if (outcome == RunState.Complete)
+        {
+          churn.AddRunEntry(RunEvent.Summary, $"{_run.Value:N0} seals earned");
+          RunCoordinator.Complete(churn);
+        }
+        else
+        {
+          if (_run.Value > 0)
+            churn.AddRunEntry(RunEvent.Summary, $"{_run.Value:N0} seals earned");
+          RunCoordinator.Cancel(churn);
+        }
         Plugin.CurrentRun = null;
       }
 
@@ -182,21 +154,12 @@ internal sealed class GcTurnInOrchestrator
       Svc.Chat.Print($"[Scrooge] Turn-in run {how}: {_run.Done} items, {_run.Value:N0} seals.{beatThePlan}");
       _plannedFits = null;
 
-      // The churn ate bag gear and paid in seals - the Ledger's Churn pile and the
-      // seal wallet both moved. A non-complete outcome carries the orchestrator's
-      // own words ("how") as the named gap, so the halt banner says what died.
+      // A non-complete outcome passes the orchestrator's failure reason to the halt banner.
       if (outcome == RunState.Complete)
         RunFlow.ReportDone(RunKind.TurnIn, churn);
       else
         RunFlow.ReportDied(RunKind.TurnIn, how, churn);
     }
-  }
-
-  private static unsafe void CloseRewardDialog()
-  {
-    if (GenericHelpers.TryGetAddonByName<AtkUnitBase>("GrandCompanySupplyReward", out var addon)
-        && GenericHelpers.IsAddonReady(addon))
-      addon->Close(true);
   }
 
   /// <summary>
@@ -208,10 +171,8 @@ internal sealed class GcTurnInOrchestrator
     if (_taskManager.IsBusy || IsRunning || items.Count == 0)
       return;
 
-    // The plan's wallet-fit count, carried so the completion line can explain
-    // itself when the run beats it (strings pass, 08-02): "fit ~27, did 65"
-    // with no sentence between them read as a bug on the 08-02 round - the
-    // truth was Drift spending seals mid-run, and the tape should say so.
+    // Retained so the completion line can explain when mid-run seal spending allowed more
+    // deliveries than the initial wallet fit estimate.
     _plannedFits = plannedFits;
 
     // Read ONCE, up top: the same fact decides whether the refusal waits, and whether
@@ -222,11 +183,8 @@ internal sealed class GcTurnInOrchestrator
     var eval = SpineEvaluator.Evaluate(TurnInExpected, ReadTurnInState());
     if (!eval.CanFire)
     {
-      // The stage-boundary grace (2026-07-26): inside a live round this refusal is as
-      // likely to be the PREVIOUS stage still tearing down as it is a player standing
-      // in the wrong place, and the flow advances on the completion event - which can
-      // land before the game has finished closing anything. Wait the window out; the
-      // refusal is unchanged, only later and only if it is still true.
+      // Stage-boundary grace: during an active Round, wait briefly for a closing prior
+      // stage before reporting a location refusal.
       if (GracePlan.ShouldWaitOut(eval, playerPressed)
           && SpineGrace.Hold("the Expert Delivery window", GracePlan.AutoFireGraceMs,
                met: () => SpineEvaluator.Evaluate(TurnInExpected, ReadTurnInState()).CanFire,
@@ -238,7 +196,7 @@ internal sealed class GcTurnInOrchestrator
       return;
     }
 
-    if (GameSafe.CompanySeals() is not { } seals)
+    if (Plugin.Game.CompanySeals() is not { } seals)
     {
       // The same hole one line further down: an auto-fired stage that cannot read the
       // wallet is a stage that did nothing, and the round had already marked it done.
@@ -258,16 +216,13 @@ internal sealed class GcTurnInOrchestrator
     _remaining = items.Count;
     _passedOver.Clear();
     _itemsUntilLongPause = _random.Next(8, 16);
-    _run.Start(items.Count, RunValueUnit.Seals, System.DateTime.UtcNow, $"Turn in {items.Count} items");
+    _run.Start(items.Count, RunValueUnit.Seals, Plugin.Clock.UtcDateTime(), $"Turn in {items.Count} items");
     _wedge.Arm();
 
-    // Ruling 9: GC joins the one run window. The run log carries the full view
-    // (start / per-item / summary); the orchestrator's own RunLifecycle (_run)
-    // stays the authority on seals/value/ETA/stall for the inline Ledger glance.
-    Plugin.CurrentRun = new RunData { Mode = RunMode.Gc };
-    Plugin.Ledger.StartNewRun();
-    Plugin.Ledger.SetCurrentRetainer("Grand Company");
-    Plugin.Ledger.SetTotalItems(items.Count);
+    // Run log records per-item deliveries and summary; RunLifecycle owns seal/ETA/stall state.
+    RunCoordinator.Begin(new RunData { Mode = RunMode.Gc });
+    Plugin.RunLog.SetCurrentRetainer("Grand Company");
+    Plugin.RunLog.SetTotalItems(items.Count);
 
     Svc.Chat.Print($"[Scrooge] Turning in {items.Count} items ({seals.Current:N0}/{seals.Max:N0} seals).");
     _taskManager.Enqueue(ProcessNext, "GcProcessNext");
@@ -289,40 +244,19 @@ internal sealed class GcTurnInOrchestrator
       return true;
     }
 
-    if (!GenericHelpers.TryGetAddonByName<AtkUnitBase>("GrandCompanySupplyList", out var addon)
-        || !GenericHelpers.IsAddonReady(addon))
+    if (!LiveGame.TryGetReadyWindow("GrandCompanySupplyList", out var addon))
       return false; // false = keep polling until timeout (null would signal ABORT)
 
-    // The displayed list REBUILDS after every delivery. While it reloads,
-    // this pass is not-ready - poll, never conclude (live receipt
-    // 2026-07-12: treating "loading" as "absent" burned queue items into
-    // 'not in the delivery list' skips during each reload window).
-    if (addon->AtkValues[0].UInt != 2)
-      return false;
-    var entries = *(DisplayEntry**)((nint)addon + 648);
-    if (entries == null)
+    // The displayed list rebuilds after each delivery; keep polling while reloading so
+    // transient loading frames never read as missing items.
+    if (!LiveGame.TryReadSupplyList(addon, out var entries))
       return false;
 
-    // Walk the displayed rows - the callback's index space - and take the
-    // first one still on the checklist. Rows the router said keep (and ids
-    // passed over for HQ mismatch) are walked past.
-    var count = (int)addon->AtkValues[6].UInt;
-    var index = -1;
-    GcTurnInItem? item = null;
-    for (var i = 0; i < count; i++)
-    {
-      var id = entries[i].ItemId;
-      if (_passedOver.Contains(id)) continue;
-      if (_approved.TryGetValue(id, out var list) && list.Count > 0)
-      {
-        index = i;
-        // NQ-preferred candidate: an un-confirmed delivery is an NQ trade,
-        // so tick NQ entries first and let the HQ confirm identify HQ rows.
-        item = list.Find(e => !e.IsHq) ?? list[0];
-        break;
-      }
-    }
-    if (index < 0 || item == null)
+    var displayedIds = new uint[entries.Length];
+    for (var i = 0; i < entries.Length; i++)
+      displayedIds[i] = entries[i].ItemId;
+
+    if (!GcTurnInSelection.HasApprovedRow(displayedIds, _approved, _passedOver))
     {
       // Loaded list, no checklist rows left - done. Anything unticked never
       // appeared (filtered out, already gone, or ineligible) - say so.
@@ -332,13 +266,16 @@ internal sealed class GcTurnInOrchestrator
       return true;
     }
 
-    // Wallet room - stop before the game starts eating the overflow.
-    if (GameSafe.CompanySeals() is not { } seals)
+    // Read the seal wallet before scanning rows so heavier overflowing items can be
+    // walked past in favor of smaller approved items that still fit under the cap.
+    if (Plugin.Game.CompanySeals() is not { } seals)
     {
       FinishState(RunState.Cancelled, "aborted (seal wallet unreadable mid-run)");
       return true;
     }
-    if (seals.Current + (uint)item.SealReward > seals.Max)
+
+    var pick = GcTurnInSelection.PickNextFitting(displayedIds, _approved, _passedOver, seals.Current, seals.Max);
+    if (pick.Item == null)
     {
       // WalletHalt.Marker is the phrase that makes this halt RECOGNIZABLE to the flow,
       // which re-offers the stage once the wallet has room again. Composed from the
@@ -346,12 +283,15 @@ internal sealed class GcTurnInOrchestrator
       FinishState(RunState.Cancelled, $"stopped - {WalletHalt.Marker} ({seals.Current:N0}/{seals.Max:N0}), {_remaining} items left");
       return true;
     }
+
+    var index = pick.Index;
+    var item = pick.Item;
     _sealsBefore = seals.Current;
     _pendingHqDelivery = false;
 
     // Select the display row -> pops the reward dialog. The trailing zero
     // AtkValue matches the event signature the game expects.
-    ECommons.Automation.Callback.Fire(addon, true, 1, index, ECommons.Automation.Callback.ZeroAtkValue);
+    LiveActor.SelectSupplyRow(addon, index);
 
     _taskManager.Enqueue(() => ConfirmReward(item), $"GcConfirm_{item.Name}");
     _taskManager.DelayNext(Jitter(350, 150));
@@ -373,46 +313,39 @@ internal sealed class GcTurnInOrchestrator
   /// <summary>Base +- uniform jitter, floored at 1ms (the shared pacing helper).</summary>
   private int Jitter(int baseMs, int band) => Pacing.Jitter(_random, baseMs, band);
 
-  /// <summary>
-  /// One row of the supply list's DISPLAYED item array, which hangs off the
-  /// addon at +648 in display order - sorted and filtered exactly as the
-  /// player sees it, and the index space the row-select callback expects.
-  /// Layout per AutoRetainer's GCExpectEntry (production-proven).
-  /// </summary>
-  [StructLayout(LayoutKind.Explicit, Size = 152)]
-  private struct DisplayEntry
-  {
-    [FieldOffset(120)] public uint Seals;
-    [FieldOffset(132)] public uint ItemId;
-  }
-
   /// <summary>Outcome of an HQ-confirm check: no dialog, answered Yes, or refused.</summary>
   private enum HqAnswer { None, AnsweredYes, PassedOver }
 
   /// <summary>
-  /// Answers the "really trade a high-quality item?" confirm wherever it
-  /// appears in the flow. Live receipt 2026-07-12: for HQ rows it pops on
-  /// ROW-SELECT, before the reward dialog opens (it blocked ConfirmReward's
-  /// poll into a timeout twice) - so both ConfirmReward and VerifyAndAdvance
-  /// call this. HQ approval on the checklist -> Yes and the HQ entry gets
-  /// ticked on delivery. No HQ approval -> No, and the id is walked past
-  /// for the rest of the run rather than donate the wrong variant.
+  /// Answers the HQ confirmation dialog wherever it surfaces in the flow (row-select can
+  /// open it modally before the reward dialog). Approves only if an HQ copy is on the
+  /// checklist; otherwise declines and passes over that item ID for the rest of the run.
   /// </summary>
   private unsafe HqAnswer AnswerHqConfirm(GcTurnInItem item)
   {
-    if (!GenericHelpers.TryGetAddonByName<AtkUnitBase>("SelectYesno", out var yesno)
-        || !GenericHelpers.IsAddonReady(yesno))
+    if (!LiveGame.TryGetReadyWindow("SelectYesno", out var yesno))
       return HqAnswer.None;
 
-    if (_approved?.GetValueOrDefault(item.ItemId)?.Exists(e => e.IsHq) == true)
+    var approvedHq = _approved?.GetValueOrDefault(item.ItemId)?.Find(e => e.IsHq);
+    if (approvedHq != null)
     {
-      _pendingHqDelivery = true;
-      new AddonMaster.SelectYesno((nint)yesno).Yes();
-      return HqAnswer.AnsweredYes;
+      if (Plugin.Game.CompanySeals() is { } seals
+          && GcTurnInSelection.FitsHqConfirm(approvedHq, seals.Current, seals.Max))
+      {
+        _pendingHqDelivery = true;
+        LiveActor.AnswerYesno(yesno, yes: true);
+        return HqAnswer.AnsweredYes;
+      }
+
+      LiveActor.AnswerYesno(yesno, yes: false);
+      LiveActor.CloseRewardDialog();
+      _passedOver.Add(item.ItemId);
+      Svc.Chat.Print($"[Scrooge] Passed over {item.Name} HQ - its {approvedHq.SealReward:N0} seals would overflow your seal wallet.");
+      return HqAnswer.PassedOver;
     }
 
-    new AddonMaster.SelectYesno((nint)yesno).No();
-    CloseRewardDialog();
+    LiveActor.AnswerYesno(yesno, yes: false);
+    LiveActor.CloseRewardDialog();
     _passedOver.Add(item.ItemId);
     Svc.Chat.Print($"[Scrooge] Passed over {item.Name} - the list offered the HQ copy but only the NQ one was approved.");
     return HqAnswer.PassedOver;
@@ -433,54 +366,31 @@ internal sealed class GcTurnInOrchestrator
     if (AnswerHqConfirm(item) == HqAnswer.PassedOver)
       return true; // skipped; the queued ProcessNext moves on
 
-    if (!GenericHelpers.TryGetAddonByName<AtkUnitBase>("GrandCompanySupplyReward", out var addon)
-        || !GenericHelpers.IsAddonReady(addon))
+    if (!LiveGame.TryGetReadyWindow("GrandCompanySupplyReward", out var addon))
       return false; // false = keep polling until timeout (null would signal ABORT)
 
-    if (!RewardDialogShows(addon, item.Name))
+    if (!LiveGame.RewardDialogShows(addon, item.Name))
     {
       // Evidence before the abort: what DID the dialog say? Settles whether
       // the wrong row was clicked (different item's strings) or the dialog
       // doesn't carry names in AtkValues at all (RetainerTaskResult disease).
-      DumpAddonStrings("GrandCompanySupplyReward", addon);
-      addon->Close(true);
+      DumpAddonStrings("GrandCompanySupplyReward", LiveGame.AddonStrings(addon));
+      LiveActor.CloseWindow(addon);
       FinishState(RunState.Cancelled, $"ABORTED - reward dialog didn't show {item.Name}. Nothing delivered for it");
       return true;
     }
 
-    new AddonMaster.GrandCompanySupplyReward((nint)addon).Deliver();
+    LiveActor.Deliver(addon);
     return true;
   }
 
-  /// <summary>Dumps every non-empty string AtkValue of an addon (mismatch evidence).</summary>
-  private static unsafe void DumpAddonStrings(string name, AtkUnitBase* addon)
+  /// <summary>Dumps every non-empty string AtkValue of an addon (mismatch evidence), as the Viewer read them.</summary>
+  private static void DumpAddonStrings(string name, List<(int Index, string Text)> strings)
   {
     var sb = new System.Text.StringBuilder($"[GcTurnIn] {name} strings: ");
-    for (var i = 0; i < addon->AtkValuesCount; i++)
-    {
-      var text = addon->AtkValues[i].GetValueAsString();
-      if (!string.IsNullOrEmpty(text))
-        sb.Append($"[{i}]={text} ");
-    }
+    foreach (var (i, text) in strings)
+      sb.Append($"[{i}]={text} ");
     Svc.Log.Info(sb.ToString());
-  }
-
-  /// <summary>
-  /// Scans the reward dialog's string AtkValues for the expected item name.
-  /// Layout is unverified in this codebase, so the check is a containment
-  /// scan over every string value - broad on purpose. If the name genuinely
-  /// isn't anywhere in the dialog, we have the wrong dialog.
-  /// </summary>
-  private static unsafe bool RewardDialogShows(AtkUnitBase* addon, string itemName)
-  {
-    for (var i = 0; i < addon->AtkValuesCount; i++)
-    {
-      var text = addon->AtkValues[i].GetValueAsString();
-      if (!string.IsNullOrEmpty(text)
-          && text.Contains(itemName, System.StringComparison.OrdinalIgnoreCase))
-        return true;
-    }
-    return false;
   }
 
   /// <summary>
@@ -498,7 +408,7 @@ internal sealed class GcTurnInOrchestrator
     if (AnswerHqConfirm(item) == HqAnswer.PassedOver)
       return true;
 
-    if (GameSafe.CompanySeals() is not { } seals)
+    if (Plugin.Game.CompanySeals() is not { } seals)
     {
       FinishState(RunState.Cancelled, "aborted (seal wallet unreadable mid-run)");
       return true;
@@ -510,42 +420,39 @@ internal sealed class GcTurnInOrchestrator
     // One delivery landed: advance done + accrue the seal delta, resetting the
     // stall watchdog. The lifecycle owns the progress/value/ETA bookkeeping now.
     var sealDelta = seals.Current - _sealsBefore;
-    _run.RecordProgress(1, sealDelta, System.DateTime.UtcNow);
+    _run.RecordProgress(1, sealDelta, Plugin.Clock.UtcDateTime());
 
-    // Mirror the delivery into the one run window (ruling 9).
-    Plugin.Ledger.AddEntry(ItemOutcome.TurnedIn, item.Name, $"turned in for {sealDelta:N0} seals");
-    Plugin.Ledger.IncrementProcessed();
+    // Mirror the delivery into the run log.
+    Plugin.RunLog.AddEntry(ItemOutcome.TurnedIn, item.Name, $"turned in for {sealDelta:N0} seals");
+    Plugin.RunLog.IncrementProcessed();
 
     // V20: stamp the standing routing receipt - the item's Gc exit executed.
     RoutingReceiptStamp.Executed(item.ItemId, item.IsHq, "TurnedIn");
 
-    TickOff(item.ItemId);
+    var delivered = TickOff(item.ItemId);
+    var deliveredIsHq = delivered?.IsHq ?? (_pendingHqDelivery || item.IsHq);
+    try { GilStorage.ConsumePullIntent(item.ItemId, deliveredIsHq, nameof(StandingAction.Gc)); }
+    catch (System.Exception ex) { Svc.Log.Warning($"[GcTurnIn] Pull intent not consumed for {item.ItemId}: {ex.Message}"); }
     return true;
   }
 
   /// <summary>
-  /// Removes one checklist entry for a delivered id - the HQ entry when the
+  /// Removes and returns one checklist entry for a delivered id - the HQ entry when the
   /// HQ confirm fired, otherwise an NQ entry first (an unconfirmed delivery
   /// is an NQ trade).
   /// </summary>
-  private void TickOff(uint itemId)
+  private GcTurnInItem? TickOff(uint itemId)
   {
     if (_approved?.GetValueOrDefault(itemId) is not { Count: > 0 } list)
-      return;
+      return null;
     var entry = _pendingHqDelivery
       ? list.Find(e => e.IsHq) ?? list[0]
       : list.Find(e => !e.IsHq) ?? list[0];
     list.Remove(entry);
     _remaining--;
+    return entry;
   }
 
-  internal static unsafe bool AtExpertDelivery()
-  {
-    if (!GenericHelpers.TryGetAddonByName<AtkUnitBase>("GrandCompanySupplyList", out var addon)
-        || !GenericHelpers.IsAddonReady(addon))
-      return false;
-    var agent = AgentGrandCompanySupply.Instance();
-    // Tab 2 = Expert Delivery (0 supply, 1 provisioning).
-    return agent != null && agent->SelectedTab == 2;
-  }
+  /// <summary>The supply window open and ready on its Expert Delivery tab (<see cref="Rounds.RoundLocation.AtExpertDelivery"/>, over the live Viewer).</summary>
+  internal static bool AtExpertDelivery() => Rounds.RoundLocation.AtExpertDelivery(Plugin.Game);
 }

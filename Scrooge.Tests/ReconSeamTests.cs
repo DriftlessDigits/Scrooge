@@ -69,7 +69,7 @@ public class ReconSeamTests
     // 60 again.
     var halt = FlowPlan.HaltFor(RoundStage.Recon, "the market board stopped answering, aborted at 12/40");
     Assert.Equal(RoundStage.Recon, halt.Stage);
-    Assert.Contains("Recon halted", halt.Message);
+    Assert.Contains("Bag Scan halted", halt.Message);
     Assert.Contains("aborted at 12/40", halt.Message);
     Assert.Contains("re-derives its work set", halt.Message);
   }

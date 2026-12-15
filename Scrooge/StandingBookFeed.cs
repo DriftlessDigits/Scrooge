@@ -5,33 +5,18 @@ using ECommons.DalamudServices;
 namespace Scrooge;
 
 /// <summary>
-/// The write-side feed for <see cref="StandingBook"/> - the shell half. Executors
-/// call the record methods as they place, pull, and reprice listings; the rows
-/// buffer in memory and FLUSH ON RUN COMPLETION, because "a finished run is a flow
-/// event" is the whole shape of unit 6: the run is the unit of truth, not the
-/// individual click.
+/// Write-side feed for <see cref="StandingBook"/>. Executors buffer listing, removal,
+/// and reprice events in memory and flush on run completion (including aborted runs
+/// that listed or removed items before stopping).
 ///
-/// <para>An ABORTED run flushes too, and must. It listed real items before it
-/// died - every retainer full, a cancel, a watchdog - and those listings are on
-/// the board whether the run finished or not. Dropping the buffer on abort would
-/// reintroduce exactly the blind spot this exists to close.</para>
-///
-/// <para>Everything here is best-effort: the standing book is a READOUT, and a
-/// storage hiccup may make the header hedge, but it must never take down the run
-/// that was doing the real work.</para>
-///
-/// <para><b>Best-effort is not silent.</b> The first cut of this was quiet on
-/// failure, and on 07-25 that quiet cost a whole day of the book: a bug two layers
-/// down committed every flush as an empty transaction, and the only symptom
-/// anywhere was a Listed header that looked plausible. Swallowing the run is the
-/// contract; swallowing the FACT is how that shipped. Every flush now says what it
-/// banked, a short bank warns, and an exception is logged with its stack.</para>
+/// <para><b>Best-effort, never silent.</b> Storage failures never fail the parent run,
+/// while every flush logs its banked row count and warns on partial writes or exceptions.</para>
 /// </summary>
 internal static class StandingBookFeed
 {
   private static readonly List<OwnWrite> _pending = [];
 
-  private static long Now => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+  private static long Now => Plugin.Clock.UnixSeconds();
 
   /// <summary>A Hawk run put this listing on the board at this ask.</summary>
   internal static void Listed(uint itemId, bool isHq, string retainer, long unitPrice, int quantity)
@@ -87,9 +72,7 @@ internal static class StandingBookFeed
       if (banked == batch.Count)
         Svc.Log.Debug($"[Book] Banked {banked} own write(s) from a {completion.Kind} run");
       else
-        // The 07-25 shape exactly: rows handed over, none (or not all) landed, and
-        // nothing threw. The book will read short until the next pinch re-reads the
-        // board, so SAY SO rather than letting the header quietly lie.
+        // Warn on short writes so missing rows surface immediately rather than skewing totals silently.
         Svc.Log.Warning($"[Book] Banked only {banked} of {batch.Count} own write(s) from a {completion.Kind} run - the board's value will read short until the next full scan");
     }
     catch (Exception ex)
@@ -110,8 +93,8 @@ internal static class StandingBookFeed
     {
       var writes = GilStorage.GetOwnWritesSince(lastFullScanAt);
       var sales = GilStorage.GetRetainerSalesGilSince(lastFullScanAt);
-      // "Today" is local midnight - the day Drift is having, not a UTC boundary.
-      var midnight = new DateTimeOffset(DateTime.Today).ToUnixTimeSeconds();
+      // "Today" is local midnight - the day the player is having, not a UTC boundary.
+      var midnight = TodayNet.MidnightOf(Plugin.Clock.UtcNow.ToLocalTime());
       // Put-up spans the DAY, which can reach back past the last scan, so it reads
       // its own window rather than reusing the book's.
       var today = GilStorage.GetOwnWritesSince(Math.Min(midnight, lastFullScanAt));

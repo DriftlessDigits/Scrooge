@@ -6,19 +6,13 @@ using Dalamud.Bindings.ImGui;
 namespace Scrooge.Windows;
 
 /// <summary>
-/// The one reader of ImGui's sort state, and the one ordering it drives. Every
-/// sortable table in the plugin asked the same two questions - which column is
-/// the header arrow on, and which way - and each window had answered them in its
-/// own copy of the same eight lines.
+/// Shared helper for reading ImGui table sort specifications and ordering row collections.
 /// </summary>
 internal static class TableSort
 {
   /// <summary>
-  /// The raw sort spec ImGui is holding for whichever table is open. Deliberately
-  /// an INDEX rather than a named column: the tables that read this have their own
-  /// columns, and only a caller that HAS board columns can name one (see
-  /// <see cref="BoardLayout.ColumnAt"/>). Unsorted tables read as (0, ascending),
-  /// which is the default-sort column every setup marks.
+  /// The raw sort spec ImGui holds for whichever table is open.
+  /// Unsorted tables read as (0, ascending), matching the default-sort column.
   /// </summary>
   internal static (int Column, bool Ascending) Spec()
   {
@@ -38,4 +32,13 @@ internal static class TableSort
         ? list.OrderBy(keySelector).ToList()
         : list.OrderByDescending(keySelector).ToList();
   }
+
+  /// <summary>Orders nullable integers with nulls always last, breaking ties by secondary name.</summary>
+  internal static List<T> NullsLast<T>(
+    IEnumerable<T> rows, Func<T, int?> value, Func<T, string> name, bool ascending)
+    => ascending
+      ? rows.OrderBy(r => value(r) is null ? 1 : 0).ThenBy(r => value(r) ?? 0)
+            .ThenBy(name, StringComparer.OrdinalIgnoreCase).ToList()
+      : rows.OrderBy(r => value(r) is null ? 1 : 0).ThenByDescending(r => value(r) ?? 0)
+            .ThenBy(name, StringComparer.OrdinalIgnoreCase).ToList();
 }

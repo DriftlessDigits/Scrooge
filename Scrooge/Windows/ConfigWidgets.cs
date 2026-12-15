@@ -1,21 +1,17 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Game.ClientState.Keys;
 
 namespace Scrooge.Windows;
 
 /// <summary>
-/// The config window's repeated furniture, drawn once instead of fifty times: the
-/// '(?)' hint, the label-and-widget row, and the enum dropdown. Hand copies of these
-/// drift - the hint copies had grown a tooltip nested inside a tooltip, which
-/// <see cref="ImGui.SetTooltip(string)"/> never wanted.
+/// Shared configuration row, hint, enum dropdown, and hotkey selector widgets for <see cref="ConfigWindow"/>.
 /// </summary>
 internal static class ConfigWidgets
 {
-  /// <summary>
-  /// Enum option lists, built once per type. Every combo below rebuilt its own list
-  /// every frame it drew; the names cannot change while the game is running.
-  /// </summary>
+  /// <summary>Caches raw and spaced enum names once per enum type.</summary>
   private static class EnumNames<T> where T : struct, Enum
   {
     internal static readonly string[] Raw = Enum.GetNames<T>();
@@ -47,8 +43,78 @@ internal static class ConfigWidgets
   {
     ImGui.SameLine();
     ImGui.TextDisabled("(?)");
-    if (ImGui.IsItemHovered())
-      ImGui.SetTooltip(text);
+    CountingHouseUi.WrappedTooltipIfHovered(text);
+  }
+
+  /// <summary>
+  /// Computes the shared label column offset for one or more form rows so aligned
+  /// widgets never overlap long labels under wider fonts.
+  /// </summary>
+  /// <param name="minLabelWidth">Minimum label column width in pixels.</param>
+  /// <param name="labels">The row labels sharing the column.</param>
+  /// <returns>The widest required label offset including item spacing.</returns>
+  internal static float LabelColumnWidth(float minLabelWidth, params ReadOnlySpan<string> labels)
+  {
+    var spacing = ImGui.GetStyle().ItemSpacing.X;
+    var width = minLabelWidth;
+    for (int i = 0; i < labels.Length; i++)
+    {
+      if (!string.IsNullOrEmpty(labels[i]))
+        width = Math.Max(width, ImGui.CalcTextSize(labels[i]).X + spacing);
+    }
+    return width;
+  }
+
+  /// <summary>
+  /// Computes a widget width that fits inside <paramref name="availWidth"/> without
+  /// pushing trailing unit suffixes or <c>(?)</c> hint markers past the card edge.
+  /// </summary>
+  /// <param name="availWidth">Available horizontal content width in pixels.</param>
+  /// <param name="labelColumnWidth">Reserved label column width in pixels.</param>
+  /// <param name="widestSuffix">Widest trailing unit label on the row or card, if any.</param>
+  /// <param name="hasHint">Whether a trailing <c>(?)</c> marker follows the row.</param>
+  /// <param name="minWidth">Minimum usable widget width in pixels.</param>
+  /// <param name="maxWidth">Maximum desired widget width in pixels.</param>
+  /// <returns>The clamped widget width in pixels.</returns>
+  internal static float FitWidgetWidth(
+    float availWidth,
+    float labelColumnWidth,
+    string? widestSuffix = null,
+    bool hasHint = true,
+    float minWidth = 64f,
+    float maxWidth = 150f)
+  {
+    var spacing = ImGui.GetStyle().ItemSpacing.X;
+    var suffixW = string.IsNullOrEmpty(widestSuffix) ? 0f : spacing + ImGui.CalcTextSize(widestSuffix).X;
+    var hintW = hasHint ? spacing + ImGui.CalcTextSize("(?)").X : 0f;
+    var remaining = availWidth - labelColumnWidth - suffixW - hintW - 2f;
+    return Math.Max(minWidth, Math.Min(maxWidth, remaining));
+  }
+
+  private static void BeginLabeledRow(string label, float width, float labelWidth)
+  {
+    ImGui.BeginGroup();
+    ImGui.Text(label);
+    if (labelWidth > 0f)
+    {
+      var safeWidth = Math.Max(labelWidth, ImGui.CalcTextSize(label).X + ImGui.GetStyle().ItemSpacing.X);
+      ImGui.SameLine(safeWidth);
+    }
+    else
+    {
+      ImGui.SameLine();
+    }
+    ImGui.SetNextItemWidth(width);
+  }
+
+  private static void EndLabeledRow(string? suffix)
+  {
+    if (suffix != null)
+    {
+      ImGui.SameLine();
+      ImGui.Text(suffix);
+    }
+    ImGui.EndGroup();
   }
 
   /// <summary>
@@ -62,21 +128,14 @@ internal static class ConfigWidgets
   /// <param name="step">Amount the -/+ buttons move the value.</param>
   /// <param name="stepFast">Amount the -/+ buttons move the value when held with ctrl.</param>
   /// <param name="suffix">Unit word drawn after the widget, if any.</param>
+  /// <param name="labelWidth">Optional fixed label column width so multiple rows align their widgets.</param>
   /// <returns>True when the value changed this frame.</returns>
   internal static bool LabeledInt(string label, string id, ref int value, float width,
-                                  int step = 1, int stepFast = 100, string? suffix = null)
+                                  int step = 1, int stepFast = 100, string? suffix = null, float labelWidth = 0f)
   {
-    ImGui.BeginGroup();
-    ImGui.Text(label);
-    ImGui.SameLine();
-    ImGui.SetNextItemWidth(width);
+    BeginLabeledRow(label, width, labelWidth);
     var changed = ImGui.InputInt(id, ref value, step, stepFast);
-    if (suffix != null)
-    {
-      ImGui.SameLine();
-      ImGui.Text(suffix);
-    }
-    ImGui.EndGroup();
+    EndLabeledRow(suffix);
     return changed;
   }
 
@@ -89,21 +148,14 @@ internal static class ConfigWidgets
   /// <param name="width">Widget width in pixels.</param>
   /// <param name="format">printf format for the number drawn inside the slider.</param>
   /// <param name="suffix">Unit word drawn after the widget, if any.</param>
+  /// <param name="labelWidth">Optional fixed label column width so multiple rows align their widgets.</param>
   /// <returns>True when the value changed this frame.</returns>
   internal static bool LabeledSlider(string label, string id, ref int value, int min, int max, float width,
-                                     string format = "%d", string? suffix = null)
+                                     string format = "%d", string? suffix = null, float labelWidth = 0f)
   {
-    ImGui.BeginGroup();
-    ImGui.Text(label);
-    ImGui.SameLine();
-    ImGui.SetNextItemWidth(width);
+    BeginLabeledRow(label, width, labelWidth);
     var changed = ImGui.SliderInt(id, ref value, min, max, format);
-    if (suffix != null)
-    {
-      ImGui.SameLine();
-      ImGui.Text(suffix);
-    }
-    ImGui.EndGroup();
+    EndLabeledRow(suffix);
     return changed;
   }
 
@@ -116,21 +168,14 @@ internal static class ConfigWidgets
   /// <param name="width">Widget width in pixels.</param>
   /// <param name="format">printf format for the number drawn inside the slider.</param>
   /// <param name="suffix">Unit word drawn after the widget, if any.</param>
+  /// <param name="labelWidth">Optional fixed label column width so multiple rows align their widgets.</param>
   /// <returns>True when the value changed this frame.</returns>
   internal static bool LabeledFloat(string label, string id, ref float value, float min, float max, float width,
-                                    string format = "%.3f", string? suffix = null)
+                                    string format = "%.3f", string? suffix = null, float labelWidth = 0f)
   {
-    ImGui.BeginGroup();
-    ImGui.Text(label);
-    ImGui.SameLine();
-    ImGui.SetNextItemWidth(width);
+    BeginLabeledRow(label, width, labelWidth);
     var changed = ImGui.SliderFloat(id, ref value, min, max, format);
-    if (suffix != null)
-    {
-      ImGui.SameLine();
-      ImGui.Text(suffix);
-    }
-    ImGui.EndGroup();
+    EndLabeledRow(suffix);
     return changed;
   }
 
@@ -161,54 +206,62 @@ internal static class ConfigWidgets
   }
 
   /// <summary>
-  /// THE CURATED KEY LIST for the hotkey combos (3.1 sweep): the raw VirtualKey
-  /// enum is ~190 members deep in mouse buttons, IME codes and OEM keys nobody
-  /// binds a pinch to. Modifiers lead (the natural hold-keys), then the keys a
-  /// hand actually reaches: letters, digits, F-keys, space.
+  /// Curated hotkey choices for the settings combos: modifiers first, then letters, digits,
+  /// F-keys, and space, excluding irrelevant mouse, IME, and OEM virtual keys.
   /// </summary>
-  private static readonly Dalamud.Game.ClientState.Keys.VirtualKey[] HotkeyChoices = BuildHotkeyChoices();
+  private static readonly VirtualKey[] HotkeyChoices = BuildHotkeyChoices();
 
-  private static Dalamud.Game.ClientState.Keys.VirtualKey[] BuildHotkeyChoices()
+  private static readonly string[] HotkeyDisplayNames = Array.ConvertAll(HotkeyChoices, KeyDisplay);
+  private static readonly Dictionary<VirtualKey, (VirtualKey[] Choices, string[] Display)> CustomHotkeyCache = new();
+
+  private static VirtualKey[] BuildHotkeyChoices()
   {
-    var keys = new System.Collections.Generic.List<Dalamud.Game.ClientState.Keys.VirtualKey>
+    var keys = new List<VirtualKey>
     {
-      Dalamud.Game.ClientState.Keys.VirtualKey.SHIFT,
-      Dalamud.Game.ClientState.Keys.VirtualKey.CONTROL,
-      Dalamud.Game.ClientState.Keys.VirtualKey.MENU,
-      Dalamud.Game.ClientState.Keys.VirtualKey.SPACE,
+      VirtualKey.SHIFT,
+      VirtualKey.CONTROL,
+      VirtualKey.MENU,
+      VirtualKey.SPACE,
     };
-    for (var k = Dalamud.Game.ClientState.Keys.VirtualKey.A; k <= Dalamud.Game.ClientState.Keys.VirtualKey.Z; k++)
+    for (var k = VirtualKey.A; k <= VirtualKey.Z; k++)
       keys.Add(k);
-    for (var k = Dalamud.Game.ClientState.Keys.VirtualKey.KEY_0; k <= Dalamud.Game.ClientState.Keys.VirtualKey.KEY_9; k++)
+    for (var k = VirtualKey.KEY_0; k <= VirtualKey.KEY_9; k++)
       keys.Add(k);
-    for (var k = Dalamud.Game.ClientState.Keys.VirtualKey.F1; k <= Dalamud.Game.ClientState.Keys.VirtualKey.F12; k++)
+    for (var k = VirtualKey.F1; k <= VirtualKey.F12; k++)
       keys.Add(k);
     return [.. keys];
   }
 
-  /// <summary>"MENU" means nothing at a keyboard; "KEY_3" is house style for nobody.</summary>
-  private static string KeyDisplay(Dalamud.Game.ClientState.Keys.VirtualKey key) => key switch
+  /// <summary>Formats <see cref="VirtualKey"/> names into concise keyboard labels (e.g. MENU -> ALT, KEY_3 -> 3).</summary>
+  internal static string KeyDisplay(VirtualKey key) => key switch
   {
-    Dalamud.Game.ClientState.Keys.VirtualKey.MENU => "ALT",
-    Dalamud.Game.ClientState.Keys.VirtualKey.SPACE => "SPACE",
+    VirtualKey.MENU => "ALT",
+    VirtualKey.SPACE => "SPACE",
     var k => k.ToString().Replace("KEY_", ""),
   };
 
   /// <summary>
-  /// A dropdown over the curated hotkey list. A stored value OUTSIDE the list is
-  /// prepended rather than hidden - curating the choices must never eat a saved
-  /// binding (the config would still hold it; the combo would just lie).
+  /// Dropdown over curated hotkeys; prepends any non-curated stored binding so existing configs
+  /// stay visible and selectable.
   /// </summary>
-  internal static bool KeyCombo(string label, ref Dalamud.Game.ClientState.Keys.VirtualKey value)
+  internal static bool KeyCombo(string label, ref VirtualKey value)
   {
     var choices = HotkeyChoices;
+    var display = HotkeyDisplayNames;
     var index = Array.IndexOf(choices, value);
     if (index < 0)
     {
-      choices = [value, .. HotkeyChoices];
+      if (!CustomHotkeyCache.TryGetValue(value, out var cached))
+      {
+        if (CustomHotkeyCache.Count >= 16)
+          CustomHotkeyCache.Clear();
+        cached = ([value, .. HotkeyChoices], [KeyDisplay(value), .. HotkeyDisplayNames]);
+        CustomHotkeyCache[value] = cached;
+      }
+      choices = cached.Choices;
+      display = cached.Display;
       index = 0;
     }
-    var display = Array.ConvertAll(choices, KeyDisplay);
 
     if (!ImGui.Combo(label, ref index, display, display.Length))
       return false;

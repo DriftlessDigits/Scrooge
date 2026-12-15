@@ -4,40 +4,27 @@ using System.Collections.Generic;
 namespace Scrooge;
 
 /// <summary>
-/// The advisor's spine, in the vocabulary Drift ruled 2026-07-22:
-/// <i>"the advisor really needs to understand current state vs. expected state
-/// and to manage the transitions."</i>
+/// Declarative expected-state precondition model and transition-ladder evaluator.
 ///
-/// This file is the PURE half - the declarative expected-state model plus the
-/// transition-ladder decision logic. It reads no game state (that is
-/// <see cref="SpineSensors"/>, Dalamud-side); it is handed a
-/// <see cref="FacetReading"/> per expectation and decides which rung of the
-/// ladder the gap sits on. Kept Dalamud-free on purpose so it links into the
-/// test project - a game/config static leaking in here breaks that compile.
-///
-/// Every 07-22 bug was one action ASSUMING state (desynth assumed un-occupied,
-/// Hawk Go assumed the sell view, the deck assumed "anywhere"). The spine names
-/// the assumption up front and forces every fire through one evaluation.
+/// This file is the pure half: it reads no game state directly (that lives in
+/// <see cref="SpineSensors"/>, Dalamud-side), instead evaluating a
+/// <see cref="FacetReading"/> per expectation and selecting a ladder rung. Kept
+/// Dalamud-free so it links into Scrooge.Tests.
 /// </summary>
 internal static class Spine
 {
   /// <summary>
-  /// The transition ladder (spec 2026-07-23), in order of preference. When an
-  /// expectation is unmet, the advisor tries the highest rung the expectation
-  /// declares it can reach:
+  /// Transition ladder, in order of preference. When an expectation is unmet,
+  /// the advisor selects the highest rung the expectation declares:
   /// <list type="number">
   ///   <item><see cref="SelfNavigate"/> - the advisor closes the gap itself
-  ///     (NavigateAndStartHawkRun is the model).</item>
-  ///   <item><see cref="PortOnClick"/> - move the player across the world, but
-  ///     only by an offered click, never a surprise. Built in WALK unit 7 (see
-  ///     PortPlan): the turn-in declares this rung, and the deck and the stage
-  ///     rail offer the teleport beside the walk line. It never fires itself.</item>
-  ///   <item><see cref="WalkThere"/> - name the place and let the player walk;
-  ///     cleared by ARRIVING, not clicking. Arrival is the ordinary place sensor
-  ///     coming true - there is no arrival machinery, and unit 7 added none: a
-  ///     port only shortens the walk, it does not end it.</item>
-  ///   <item><see cref="Refuse"/> - no transition is possible; say exactly which
-  ///     expectation failed and what would clear it.</item>
+  ///     (e.g. navigating from the retainer roster into a sell view).</item>
+  ///   <item><see cref="PortOnClick"/> - offer a player-clicked teleport via
+  ///     <see cref="PortPlan"/> on the deck and stage rail without auto-casting.</item>
+  ///   <item><see cref="WalkThere"/> - name the destination and let the player
+  ///     walk; cleared when the place sensor turns true on arrival.</item>
+  ///   <item><see cref="Refuse"/> - no transition is possible; state which
+  ///     expectation failed and what clears it.</item>
   /// </list>
   /// <see cref="Fire"/> is the "all expectations met" outcome - not a rung.
   /// </summary>
@@ -51,44 +38,28 @@ internal static class Spine
   }
 
   /// <summary>
-  /// HOW LONG AN ABSENCE MEANS ANYTHING (2026-07-26). Two refusals in one evening,
-  /// both honest, both wrong: the bell run halted because a retainer was mid-summon,
-  /// and the turn-in's port refused because the game was still busy closing the
-  /// retainer UI the stage before it had used. Neither was a state the player needed
-  /// to do anything about - both cleared themselves in under a second.
-  ///
-  /// <para>The round hits these BY CONSTRUCTION. Stage N's cleanup is exactly what
-  /// makes stage N+1's precondition transiently false, and the flow advances the
-  /// instant stage N reports done. So an auto-advancing round reads gaps a human
-  /// never would, and believing them on the first read is the bug class.</para>
-  ///
-  /// <para>The classification is the fix: an expectation says whether a few seconds
-  /// could plausibly change its answer. That is the ONE axis that separates "wait a
-  /// beat" from "tell the player now", and it is a property of the expectation, not
-  /// of the moment - so it is declared next to the expectation, once.</para>
+  /// Whether an unmet expectation can clear transiently in a few seconds (for example,
+  /// while a prior stage finishes closing UI addons) or represents a persistent blocker.
+  /// Declared alongside each expectation so grace logic applies uniformly.
   /// </summary>
   internal enum Persistence
   {
     /// <summary>
-    /// A few seconds can flip this on its own: an addon mid-swap, an occupancy flag
-    /// that has not cleared yet, an action the game says is busy right now. The
-    /// DEFAULT, because every expectation this codebase declares is one of these -
-    /// they are all addon-ready or occupancy reads.
+    /// Brief transitions that can flip within seconds (an addon mid-swap, a draining
+    /// occupancy flag, or transient action busy state). Default class.
     /// </summary>
     Transient,
     /// <summary>
-    /// Waiting changes nothing: the wrong city, no Grand Company, no retainers, an
-    /// item that is not in the bags. These refuse instantly and always - a grace
-    /// window over one of them is just a delayed refusal, which is strictly worse
-    /// than a prompt one.
+    /// Persistent blockers where waiting changes nothing (wrong city, missing GC
+    /// membership, no retainers, item absent from bags); refuse immediately.
     /// </summary>
     Stable,
   }
 
-  /// <summary>The three facets of game state an executor can expect (spec).</summary>
+  /// <summary>The three facets of game state an executor can expect.</summary>
   internal enum Facet
   {
-    /// <summary>Un-occupied / a specific addon open (v2.20's occupied pre-flight).</summary>
+    /// <summary>Un-occupied / no conflicting modal UI open.</summary>
     Occupancy,
     /// <summary>Which addon/agent must be open and ready (sell view, salvage, Expert Delivery).</summary>
     View,
@@ -167,9 +138,8 @@ internal static class SpineEvaluator
 
     int worstIndex = -1;
     int worstSeverity = -1;
-    // EVERY unmet expectation, not just the worst one: a gap that seconds cannot fix
-    // makes the whole refusal un-waitable, however waitable its neighbours are. One
-    // stable blocker in the set is enough to say "tell him now".
+    // Check all unmet expectations: one Stable blocker makes the gap un-waitable
+    // immediately even if companion expectations are Transient.
     var allTransient = true;
 
     for (var i = 0; i < readings.Count; i++)
@@ -206,24 +176,13 @@ internal enum GraceVerdict
 }
 
 /// <summary>
-/// THE TRANSIENT-ABSENCE GRACE (2026-07-26). A sensor that reads game state through
-/// ADDONS and ACTION STATUS cannot tell "you walked away" from "the window you were
-/// looking at is being swapped for the next one", nor "you can't teleport here" from
-/// "the game is still busy for another 300ms". Both read absent, and in one evening
-/// that cost two stages: the bell run halted with <i>"expected to be at a retainer
-/// bell, but you're not at a retainer bell"</i> while Drift stood at the bell
-/// (AutoRetainer had summoned a retainer, and mid-summon neither bell addon is ready),
-/// and the turn-in's port refused with <i>"the game won't let you cast Teleport right
-/// now (it answered 579)"</i> because the retainer UI from the stage before was still
-/// closing.
+/// Repeated-check grace timer for transient precondition absences. Addon and
+/// occupancy sensors cannot distinguish a brief UI transition (such as a retainer
+/// summon or closing the previous stage's UI) from a real blocker on a single read;
+/// requiring an absence to hold continuously across a grace window separates them
+/// cleanly.
 ///
-/// <para>The fix is not a better sensor - it is REPEATED asking. An absence must
-/// PERSIST before it is believed. A UI transition cannot hold "absent" for seconds; a
-/// player who genuinely walked off, or genuinely cannot teleport, holds it forever. So
-/// the window separates them on the one axis they actually differ on: duration.</para>
-///
-/// <para>Pure and clock-injected (the caller passes <c>nowMs</c>), so the persistence
-/// decision links into the test project while the sensors stay Dalamud-bound.</para>
+/// <para>Pure and clock-injected (linked into Scrooge.Tests).</para>
 /// </summary>
 internal sealed class TransientGrace
 {
@@ -269,15 +228,9 @@ internal static class GracePlan
   /// The grace over a PLACE facet that goes absent while a run is being started, in
   /// milliseconds.
   ///
-  /// <para>2.5 seconds. The number it has to clear is a retainer SUMMON: the Talk
-  /// dialog, the SelectString menu and the sell view's own load, which together run
-  /// well under a second even when AutoRetainer is driving them faster than a human
-  /// could. The number it must stay under is a WALK - a player who left the bell is
-  /// gone for as long as it takes him to come back, which is never 2.5 seconds. The
-  /// gap between those two is enormous, so the constant sits in the middle of it and
-  /// is not worth tuning: anywhere from 1.5s to 5s separates the same two cases.
-  /// Erring long is cheap (a halt that arrives 2.5s later is the same halt); erring
-  /// short is what this exists to stop.</para>
+  /// <para>2.5 seconds: comfortably exceeds a retainer summon UI transition (Talk /
+  /// SelectString / sell view, typically well under 1s) while remaining well below
+  /// the time it takes a player to walk away from and back to a bell.</para>
   /// </summary>
   internal const int PlaceGraceMs = 2500;
 
@@ -285,15 +238,10 @@ internal static class GracePlan
   /// The grace a stage the FLOW fired gets before its refusal is believed, in
   /// milliseconds.
   ///
-  /// <para>5 seconds - twice the place window, deliberately. A stage boundary is the
-  /// worst moment in the whole round to take a reading: the previous stage's windows
-  /// are closing, its occupancy flag is draining, and the game's action system is
-  /// still refusing everything for a beat afterwards. Those settle in well under a
-  /// second, but the round advances on the completion EVENT, which can land before any
-  /// of it has finished. The wider window buys the whole teardown rather than just the
-  /// part we happened to measure. It is still short enough that a genuine blocker
-  /// (wrong city, no seals) reaches the player while he is still watching the stage he
-  /// was watching - and stable-class gaps skip the window entirely anyway.</para>
+  /// <para>5 seconds: accommodates full teardown of a preceding stage (closing windows,
+  /// clearing occupancy, resetting action readiness) when the flow advances on completion
+  /// before UI cleanup finishes, while staying fast enough to report real blockers
+  /// promptly. Stable-class gaps bypass the grace window entirely.</para>
   /// </summary>
   internal const int AutoFireGraceMs = 5000;
 
@@ -310,26 +258,12 @@ internal static class GracePlan
     => !eval.CanFire && !playerPressed && eval.AllGapsTransient;
 
   /// <summary>
-  /// Does a SURFACED refusal owe the flow a report?
+  /// Whether a surfaced refusal should be reported to the round flow.
   ///
-  /// <para><see cref="ShouldWaitOut"/>'s twin, and deliberately the same operand. The
-  /// fact that earns a refusal patience is the fact that makes it worth reporting: if
-  /// nobody pressed a button, then something FIRED this stage, and a fired stage that
-  /// refuses is a run that ended. Before this existed, the turn-in and the pinch could
-  /// both refuse without reporting - the round marked the stage done at fire time and
-  /// walked on to the next stop with no run behind it and no halt. A silent skip, and
-  /// the one failure mode the whole completion hub was built to make impossible.</para>
-  ///
-  /// <para><b>Why it is safe to report now, and was not before.</b> Transient grace
-  /// (07-26) means an auto-fired refusal only reaches here after the gap has held
-  /// still for the whole window. A refusal that survives that is a genuine one, not
-  /// the previous stage putting its toys away - so halting on it names a real gap
-  /// rather than flapping on a blink.</para>
-  ///
-  /// <para>A player-pressed refusal reports NOTHING. He is looking at the button he
-  /// pressed; the chat error is the answer, and there may be no round to halt. (Where
-  /// there IS a live round, FlowPlan.Reaction still refuses to halt a stage the round
-  /// did not fire - two independent guards on the same mistake.)</para>
+  /// <para>Auto-fired stage refusals reach here only after transient grace expires,
+  /// so reporting them halts the round on genuine blockers without flapping on UI
+  /// transitions. Player-pressed refusals report directly in chat and do not halt
+  /// the round (also guarded by <c>FlowPlan.Reaction</c>).</para>
   /// </summary>
   internal static bool ShouldReport(bool playerPressed) => !playerPressed;
 }

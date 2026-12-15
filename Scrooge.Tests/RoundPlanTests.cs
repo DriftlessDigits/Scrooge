@@ -13,6 +13,9 @@ namespace Scrooge.Tests;
 /// </summary>
 public class RoundPlanTests
 {
+  /// <summary>A start time for the tests that pin the cursor, not the staleness clock - RoundPlan reads no clock of its own.</summary>
+  private static readonly DateTimeOffset AnyStart = DateTimeOffset.FromUnixTimeSeconds(1_700_000_000);
+
   private static bool All(RoundStage _) => true;
 
   /// <summary>
@@ -85,7 +88,7 @@ public class RoundPlanTests
     // un-marking Recon and Triage is enough, because Next already stops at the first
     // unfinished stage with work. This asserts the shape the window relies on.
     var plan = new RoundPlan();
-    plan.Start();
+    plan.Start(AnyStart);
     plan.MarkDone(RoundStage.Pinch);
     plan.MarkDone(RoundStage.Recon);
     plan.MarkDone(RoundStage.Triage);   // the human pressed Continue
@@ -114,7 +117,7 @@ public class RoundPlanTests
     // Pre-commit the extra un-mark is a no-op: Triage was never marked, so the cursor
     // lands where it always did. The ruling widened the verb without changing it.
     var plan = new RoundPlan();
-    plan.Start();
+    plan.Start(AnyStart);
     plan.MarkDone(RoundStage.Pinch);
     plan.MarkDone(RoundStage.Recon);
 
@@ -164,7 +167,7 @@ public class RoundPlanTests
   public void Next_WalksTheOrderAsStagesComplete()
   {
     var plan = new RoundPlan();
-    plan.Start();
+    plan.Start(AnyStart);
     Assert.Equal(RoundStage.Pinch, plan.Next(All));
     plan.MarkDone(RoundStage.Pinch);
     Assert.Equal(RoundStage.Recon, plan.Next(All));
@@ -190,7 +193,7 @@ public class RoundPlanTests
     // itself is a wall. No act stage can be offered around it, however much work
     // the act half is holding and however long the player stares at the page.
     var plan = new RoundPlan();
-    plan.Start();
+    plan.Start(AnyStart);
     plan.MarkDone(RoundStage.Pinch);
     plan.MarkDone(RoundStage.Recon);
 
@@ -221,7 +224,7 @@ public class RoundPlanTests
     // satisfied and the loop is never entered while Triage stands. That is the
     // structural reason, and this is the receipt for it.
     var plan = new RoundPlan();
-    plan.Start();
+    plan.Start(AnyStart);
     plan.MarkDone(RoundStage.Pinch);
     plan.MarkDone(RoundStage.Recon);
 
@@ -241,7 +244,7 @@ public class RoundPlanTests
     // is Empty, and an empty stage is walked past in silence and NOT marked done -
     // so a round that grows work later still stops at the hinge on its way through.
     var plan = new RoundPlan();
-    plan.Start();
+    plan.Start(AnyStart);
     plan.MarkDone(RoundStage.Pinch);
 
     Assert.Equal(RoundStage.Desynth, plan.Next(Built));
@@ -252,7 +255,7 @@ public class RoundPlanTests
   public void Next_SkipsEmptyStages()
   {
     var plan = new RoundPlan();
-    plan.Start();
+    plan.Start(AnyStart);
     plan.MarkDone(RoundStage.Pinch);
     // Nothing to melt - the cursor lands on the bell.
     Assert.Equal(RoundStage.BellRun,
@@ -265,7 +268,7 @@ public class RoundPlanTests
     // A melt yields listable mats AFTER the cursor skipped past an empty bell:
     // skipped-empty is not marked done, so the stage is picked up in order.
     var plan = new RoundPlan();
-    plan.Start();
+    plan.Start(AnyStart);
     plan.MarkDone(RoundStage.Pinch);
     Assert.Equal(RoundStage.TurnIn, plan.Next(s => s == RoundStage.TurnIn));
     Assert.Equal(RoundStage.BellRun,
@@ -279,7 +282,7 @@ public class RoundPlanTests
     // over an open bell, and the deck kept claiming the melt was done. Unmark
     // reverts the fire-time promise so the cursor offers the stage again.
     var plan = new RoundPlan();
-    plan.Start();
+    plan.Start(AnyStart);
     plan.MarkDone(RoundStage.Pinch);
     plan.MarkDone(RoundStage.Desynth);
     Assert.Equal(RoundStage.TurnIn,
@@ -293,7 +296,7 @@ public class RoundPlanTests
   public void Unmark_OfAnUnmarkedStage_IsANoOp()
   {
     var plan = new RoundPlan();
-    plan.Start();
+    plan.Start(AnyStart);
     plan.Unmark(RoundStage.Desynth);
     Assert.False(plan.IsDone(RoundStage.Desynth));
     Assert.Equal(RoundStage.Pinch, plan.Next(All));
@@ -303,7 +306,7 @@ public class RoundPlanTests
   public void Next_NullWhenEverythingLeftIsDoneOrEmpty()
   {
     var plan = new RoundPlan();
-    plan.Start();
+    plan.Start(AnyStart);
     plan.MarkDone(RoundStage.Pinch);
     plan.MarkDone(RoundStage.Desynth);
     Assert.Null(plan.Next(s => s is RoundStage.Pinch or RoundStage.Desynth));
@@ -314,11 +317,11 @@ public class RoundPlanTests
   {
     var plan = new RoundPlan();
     Assert.False(plan.Active);
-    plan.Start();
+    plan.Start(AnyStart);
     plan.MarkDone(RoundStage.Pinch);
     plan.Cancel();
     Assert.False(plan.Active);
-    plan.Start();
+    plan.Start(AnyStart);
     // A fresh round forgets the last one's progress.
     Assert.Equal(RoundStage.Pinch, plan.Next(All));
   }
@@ -332,7 +335,7 @@ public class RoundPlanTests
     // place: the completed pinch stays done, but the deck must NOT offer the next
     // stage past the corpse - Next returns null while halted.
     var plan = new RoundPlan();
-    plan.Start();
+    plan.Start(AnyStart);
     plan.MarkDone(RoundStage.Pinch);
     plan.MarkDone(RoundStage.Desynth);
     plan.Halt(RoundHalt.Plainly(RoundStage.Desynth, "Melt", "the run stopped", "Resume."));
@@ -351,7 +354,7 @@ public class RoundPlanTests
     // current again, and the completed pinch is NEVER re-offered (a re-running
     // pinch is the market-pressure shape the cadence gate exists to prevent).
     var plan = new RoundPlan();
-    plan.Start();
+    plan.Start(AnyStart);
     plan.MarkDone(RoundStage.Pinch);
     plan.MarkDone(RoundStage.BellRun);
     plan.MarkDone(RoundStage.Desynth);
@@ -374,7 +377,7 @@ public class RoundPlanTests
     // The melt's own rescan (fire-time work list) is now empty - Resume must not
     // wedge on an empty stage; the cursor skips it forward like any empty stage.
     var plan = new RoundPlan();
-    plan.Start();
+    plan.Start(AnyStart);
     plan.MarkDone(RoundStage.Pinch);
     plan.MarkDone(RoundStage.Desynth);
     plan.Halt(RoundHalt.Plainly(RoundStage.Desynth, "Melt", "the run stopped", "Resume."));
@@ -389,7 +392,7 @@ public class RoundPlanTests
   {
     // Unmark: quiet revert - stage straight back onto the cursor, no halt.
     var quiet = new RoundPlan();
-    quiet.Start();
+    quiet.Start(AnyStart);
     quiet.MarkDone(RoundStage.Pinch);
     quiet.MarkDone(RoundStage.BellRun);
     quiet.MarkDone(RoundStage.Desynth);
@@ -399,7 +402,7 @@ public class RoundPlanTests
 
     // Halt: loud stop - same un-mark of the stage, but Next is blocked until Resume.
     var loud = new RoundPlan();
-    loud.Start();
+    loud.Start(AnyStart);
     loud.MarkDone(RoundStage.Pinch);
     loud.MarkDone(RoundStage.BellRun);
     loud.MarkDone(RoundStage.Desynth);
@@ -700,7 +703,7 @@ public class RoundPlanTests
   public void Offer_TheLinearCursorWinsWhenItsPlaceIsSatisfied()
   {
     var plan = new RoundPlan();
-    plan.Start();
+    plan.Start(AnyStart);
 
     // Standing at the bell with everything armed: ordinary flow, untouched.
     var offer = plan.Offer(All, At(RoundStage.Pinch, RoundStage.TurnIn));
@@ -715,7 +718,7 @@ public class RoundPlanTests
     // to the GC counter for the turn-in; mid-walk the board crossed the re-pinch
     // floor and the pinch re-armed. The strict cursor snaps back to the pinch.
     var plan = new RoundPlan();
-    plan.Start();
+    plan.Start(AnyStart);
     plan.MarkDone(RoundStage.BellRun);
     plan.MarkDone(RoundStage.Desynth);
 
@@ -733,7 +736,7 @@ public class RoundPlanTests
     // Standing at the GC counter with nothing to turn in: the turn-in has no
     // work, so it is not a candidate and the deck still names the pinch's walk.
     var plan = new RoundPlan();
-    plan.Start();
+    plan.Start(AnyStart);
     bool HasWork(RoundStage s) => s != RoundStage.TurnIn;
 
     var offer = plan.Offer(HasWork, At(RoundStage.TurnIn));
@@ -746,7 +749,7 @@ public class RoundPlanTests
   {
     // Standing where a finished stage happened does not re-fire it.
     var plan = new RoundPlan();
-    plan.Start();
+    plan.Start(AnyStart);
     plan.MarkDone(RoundStage.TurnIn);
 
     var offer = plan.Offer(All, At(RoundStage.TurnIn));
@@ -759,7 +762,7 @@ public class RoundPlanTests
   {
     // The deck needs a stage to render "walk to X" against.
     var plan = new RoundPlan();
-    plan.Start();
+    plan.Start(AnyStart);
 
     var offer = plan.Offer(All, Nowhere);
     Assert.Equal(RoundStage.Pinch, offer!.Value.Stage);
@@ -772,7 +775,7 @@ public class RoundPlanTests
     // The halt rule outranks the location rule: standing at the GC counter does
     // not let the round flow past a stage that died.
     var plan = new RoundPlan();
-    plan.Start();
+    plan.Start(AnyStart);
     plan.MarkDone(RoundStage.Desynth);
     plan.Halt(RoundHalt.Plainly(RoundStage.Desynth, "Melt", "it died", "Resume it."));
 
@@ -783,7 +786,7 @@ public class RoundPlanTests
   public void Offer_ACompleteRoundOffersNothing()
   {
     var plan = new RoundPlan();
-    plan.Start();
+    plan.Start(AnyStart);
     Assert.Null(plan.Offer(_ => false, At(RoundStage.TurnIn)));
   }
 
@@ -793,7 +796,7 @@ public class RoundPlanTests
   public void HoldForRestore_ParksTheCursorOnTheFirstUnfinishedStage()
   {
     var plan = new RoundPlan();
-    plan.Start();
+    plan.Start(AnyStart);
     plan.MarkDone(RoundStage.Pinch);
     plan.HoldForRestore("restored");
 
@@ -811,7 +814,7 @@ public class RoundPlanTests
   public void HoldForRestore_ARealHaltOutranksThePrecaution()
   {
     var plan = new RoundPlan();
-    plan.Start();
+    plan.Start(AnyStart);
     plan.Halt(RoundHalt.Plainly(RoundStage.Desynth, "Melt", "it died", "Resume it."));
     plan.HoldForRestore("restored");
 
@@ -824,7 +827,7 @@ public class RoundPlanTests
     // Halt() un-marks its stage (a death means "did not finish"); the restore hold
     // is a precaution, not a death, and must leave every mark standing.
     var plan = new RoundPlan();
-    plan.Start();
+    plan.Start(AnyStart);
     plan.MarkDone(RoundStage.Pinch);
     plan.HoldForRestore("restored");
 
@@ -835,7 +838,7 @@ public class RoundPlanTests
   public void HoldForRestore_AFullyDoneRoundIsLeftForTheErrandOverRule()
   {
     var plan = new RoundPlan();
-    plan.Start();
+    plan.Start(AnyStart);
     foreach (var s in RoundPlan.Order) plan.MarkDone(s);
     plan.HoldForRestore("restored");
 
@@ -846,7 +849,7 @@ public class RoundPlanTests
   public void HoldForRestore_ResumeIsTheOneDoorOut()
   {
     var plan = new RoundPlan();
-    plan.Start();
+    plan.Start(AnyStart);
     plan.HoldForRestore("restored");
     plan.Resume();
 
@@ -880,7 +883,7 @@ public class RoundPlanTests
   public void RunId_ZeroIsAWorkingRound()
   {
     var plan = new RoundPlan();
-    plan.Start();
+    plan.Start(AnyStart);
 
     Assert.Equal(0, plan.RunId);
     Assert.True(plan.Active);
@@ -938,5 +941,118 @@ public class RoundPlanTests
 
     Assert.True(migrated);
     Assert.Equal(0, round!.RunId);
+  }
+
+  // ==========================================================================
+  // Two-mode Round engine & plain-English stage names (Slice 6)
+  // ==========================================================================
+
+  [Fact]
+  public void RoundMode_PreservesOrdinalValues()
+  {
+    Assert.Equal(0, (int)RoundMode.FullRound);
+    Assert.Equal(1, (int)RoundMode.RepriceListings);
+  }
+
+  [Fact]
+  public void RepriceOrder_WalksListingsReviewRetainersOnly()
+  {
+    Assert.Equal(
+      new[] { RoundStage.Pinch, RoundStage.Triage, RoundStage.BellRun },
+      RoundPlan.RepriceOrder);
+  }
+
+  [Fact]
+  public void Start_DefaultsToFullRound_AndRepriceModeSwitchesActiveOrder()
+  {
+    var plan = new RoundPlan();
+    plan.Start(AnyStart);
+    Assert.Equal(RoundMode.FullRound, plan.Mode);
+    Assert.Equal(RoundPlan.Order, plan.ActiveOrder);
+
+    plan.Start(AnyStart, runId: 9, mode: RoundMode.RepriceListings);
+    Assert.Equal(RoundMode.RepriceListings, plan.Mode);
+    Assert.Equal(RoundPlan.RepriceOrder, plan.ActiveOrder);
+
+    plan.Cancel();
+    Assert.Equal(RoundMode.FullRound, plan.Mode);
+  }
+
+  [Fact]
+  public void Next_InRepriceListings_SkipsBagScanDesynthAndTurnInEvenWhenHasWorkIsTrue()
+  {
+    var plan = new RoundPlan();
+    plan.Start(AnyStart, runId: 5, mode: RoundMode.RepriceListings);
+
+    var visited = new List<RoundStage>();
+    while (plan.Next(All) is { } next)
+    {
+      visited.Add(next);
+      plan.MarkDone(next);
+    }
+
+    Assert.Equal(
+      new[] { RoundStage.Pinch, RoundStage.Triage, RoundStage.BellRun },
+      visited);
+  }
+
+  [Fact]
+  public void Offer_InRepriceListings_NeverOpportunisticallyOffersFullRoundStages()
+  {
+    var full = new RoundPlan();
+    full.Start(AnyStart, mode: RoundMode.FullRound);
+    Assert.Equal(
+      new RoundOffer(RoundStage.TurnIn, Opportunistic: true),
+      full.Offer(All, At(RoundStage.TurnIn)));
+
+    var reprice = new RoundPlan();
+    reprice.Start(AnyStart, mode: RoundMode.RepriceListings);
+    // Standing at the GC Desk does not opportunistically fire TurnIn during RepriceListings.
+    Assert.Equal(
+      new RoundOffer(RoundStage.Pinch, Opportunistic: false),
+      reprice.Offer(All, At(RoundStage.TurnIn)));
+    // Standing at the bell offers Pinch (first stage in RepriceOrder).
+    Assert.Equal(
+      new RoundOffer(RoundStage.Pinch, Opportunistic: false),
+      reprice.Offer(All, At(RoundStage.Pinch)));
+  }
+
+  [Fact]
+  public void HoldForRestore_InRepriceListings_ParksOnNextRepriceStage()
+  {
+    var plan = new RoundPlan();
+    plan.Start(AnyStart, mode: RoundMode.RepriceListings);
+    plan.MarkDone(RoundStage.Pinch);
+    plan.HoldForRestore("restored");
+
+    Assert.True(plan.Halted);
+    Assert.Equal(RoundStage.Triage, plan.HaltStage);
+  }
+
+  [Fact]
+  public void Mode_RoundTripsThroughExportAndRestore()
+  {
+    var plan = new RoundPlan();
+    plan.Start(AnyStart, runId: 42, mode: RoundMode.RepriceListings);
+    plan.MarkDone(RoundStage.Pinch);
+
+    var restored = new RoundPlan();
+    restored.Restore(plan.Export());
+
+    Assert.Equal(RoundMode.RepriceListings, restored.Mode);
+    Assert.Equal(RoundPlan.RepriceOrder, restored.ActiveOrder);
+    Assert.Equal(RoundStage.Triage, restored.Next(All));
+  }
+
+  [Theory]
+  [InlineData(RoundStage.Pinch, "Listings")]
+  [InlineData(RoundStage.Recon, "Bag Scan")]
+  [InlineData(RoundStage.Triage, "Review")]
+  [InlineData(RoundStage.Desynth, "Desynth")]
+  [InlineData(RoundStage.BellRun, "Retainers")]
+  [InlineData(RoundStage.TurnIn, "GC Turn-in")]
+  public void StageName_ReturnsPlainEnglishLabel(RoundStage stage, string expected)
+  {
+    Assert.Equal(expected, RoundPlan.StageName(stage));
   }
 }

@@ -3,10 +3,8 @@ using System;
 namespace Scrooge;
 
 /// <summary>
-/// Which executor just finished. One value per RUN SHAPE, not per orchestrator
-/// class: the reprice stage and the header's Go button are the same triage
-/// executor and report the same kind, because the flow cares what the world
-/// looks like afterwards, not which button started it.
+/// Identifies which executor just completed, keyed by run shape rather than orchestrator
+/// class so callers react to resulting world state regardless of which entry point started it.
 /// </summary>
 internal enum RunKind
 {
@@ -15,12 +13,9 @@ internal enum RunKind
   /// <summary>The Hawk run - the one-door bell.</summary>
   Bell,
   /// <summary>
-  /// The STANDING-LISTING executor: reprices, pulls, vendors (the bell's first leg
-  /// OR the header Go). Named for the rows it works - the ones already on the
-  /// market - since the Rounds re-seating (unit 5). It was called Triage, which
-  /// was the same word <see cref="RoundStage.Triage"/> uses for the human hinge, and
-  /// one word meaning two things in one wiring table is how a stage gets mapped to
-  /// the wrong executor by somebody reading carefully.
+  /// Standing-listing executor: reprices, pulls, and vendors listings already on the market
+  /// (the bell stage's standing leg or the manual Go button). Distinct from
+  /// <see cref="RoundStage.Triage"/>, which is the human Review step.
   /// </summary>
   Standing,
   /// <summary>The desynthesis melt.</summary>
@@ -30,68 +25,132 @@ internal enum RunKind
   /// <summary>The Venture Coffer rider - a bag-unlock pass ahead of the bell.</summary>
   Coffer,
   /// <summary>
-  /// The recon pass (Rounds unit 2): the hawk's per-item loop run to the spine and
-  /// then CANCELLED instead of priced. A separate kind from <see cref="Bell"/>
-  /// despite walking the same navigation, because the flow's question is what the
-  /// world looks like afterwards - and afterwards, recon has changed nothing about
-  /// the world except what we know about it. Reported by
-  /// <see cref="ReconRunOrchestrator"/> since unit 2 (recon-run).
+  /// Bag-scan recon pass (<see cref="ReconRunOrchestrator"/>): walks listable bags through
+  /// the pricing spine and cancels without posting, banking decisions without modifying listings.
   /// </summary>
   Recon,
 }
 
-/// <summary>How a run ended. Two values, because the flow only ever asks one question.</summary>
+/// <summary>How a run ended.</summary>
 internal enum RunOutcome
 {
   /// <summary>It finished its work.</summary>
   Complete,
-  /// <summary>It died - cancelled, timed out, watchdogged, refused mid-flight.</summary>
+  /// <summary>It aborted - cancelled, timed out, watchdogged, or refused mid-flight.</summary>
   Aborted,
+  /// <summary>
+  /// Stage skipped intentionally with a transcript note (for example, recon when every
+  /// retainer sell list is full). Marks the stage done like <see cref="Complete"/> and
+  /// never halts, while skipping consequences gated on <see cref="Complete"/> (Look
+  /// checkpoint, step tally). <see cref="RunCompletion.Reason"/> carries the transcript note.
+  /// </summary>
+  Omitted,
 }
 
 /// <summary>
-/// WHAT THE RUN DID, carried by the completion that announces it (review ruling
-/// S1/S2, 2026-08-10).
+/// Run summary snapshot carried directly on <see cref="RunCompletion"/>.
 ///
-/// <para>THE BUG THIS SHAPE EXISTS TO MAKE UNWRITABLE. A completion only ENQUEUES;
-/// the handler runs a tick later, on the framework pump. Every executor tears its
-/// run down as it ends - <c>Plugin.CurrentRun = null</c> - so by the time the
-/// handler asks the live run what it processed, there is no live run to ask. Two
-/// subscribers were written against that null and both were dead code the day they
-/// shipped: the rail's per-step tallies never rendered, and the melt's run id never
-/// joined the set the bell admits yields from, which quietly re-created the exact
-/// "arrived after the hinge" refusal the one-door bell was built to end.</para>
+/// <para>Because completions enqueue asynchronously and run a tick later after executors
+/// have already cleared <c>Plugin.CurrentRun</c>, progress counts and desynth run IDs are
+/// snapshotted while the run is still alive so flow reactions and bell yield admission
+/// never read null run state.</para>
 ///
-/// <para>So the facts travel WITH the completion, snapshotted by the executor while
-/// its run is still alive. A handler that reads these can be wrong about the world -
-/// it cannot be reading a run that no longer exists.</para>
-///
-/// <para><see cref="None"/> is a completion with no run behind it: a refusal on the
-/// road, a stage that never got a queue. It is not "we don't know" - it is zero
-/// items processed and no melt, which is exactly what happened.</para>
+/// <para><see cref="None"/> represents a completion with no backing run (e.g., a door
+/// refusal or a run-less omission): zero items processed and no melt run ID.</para>
 /// </summary>
 internal readonly record struct RunFacts(long? DesynthRunId, int ItemsProcessed)
 {
-  /// <summary>A completion with no run behind it - a refusal, not a silence.</summary>
+  /// <summary>A completion with no backing run (zero processed, no melt run ID).</summary>
   internal static RunFacts None => default;
 }
 
 /// <summary>
-/// ONE run completion. Every executor reports exactly this when it ends, and
-/// every consequence of "a run ended" hangs off it (see <see cref="FlowPlan"/>).
-/// <paramref name="Reason"/> is the executor's own words for an abort, verbatim -
-/// it becomes the named gap on the halt banner, so it must say what died, never
-/// a category. <paramref name="Facts"/> is what the run DID, stamped at report
-/// time - see <see cref="RunFacts"/> for why it cannot be read off the live run.
+/// Completion payload reported by every executor when a run finishes or aborts
+/// (see <see cref="FlowPlan"/>). <paramref name="Reason"/> carries the verbatim abort
+/// reason for the halt banner or the transcript note for an omission / run-less
+/// completion; <paramref name="Facts"/> holds the snapshotted <see cref="RunFacts"/>.
 /// </summary>
 internal readonly record struct RunCompletion(
   RunKind Kind, RunOutcome Outcome, string? Reason = null, RunFacts Facts = default)
 {
-  internal static RunCompletion Done(RunKind kind, RunFacts facts = default)
-    => new(kind, RunOutcome.Complete, null, facts);
+  /// <summary>
+  /// Normal completion. <paramref name="note"/> is used only for run-less completions that
+  /// owe the Round transcript a line (such as a full fleet at the bell door).
+  /// </summary>
+  internal static RunCompletion Done(RunKind kind, RunFacts facts = default, string? note = null)
+    => new(kind, RunOutcome.Complete, note, facts);
 
   internal static RunCompletion Died(RunKind kind, string reason, RunFacts facts = default)
     => new(kind, RunOutcome.Aborted, reason, facts);
+
+  /// <summary>Stage omitted with reason (<see cref="RunOutcome.Omitted"/>); no backing run.</summary>
+  internal static RunCompletion Omitted(RunKind kind, string note)
+    => new(kind, RunOutcome.Omitted, note, RunFacts.None);
+}
+
+/// <summary>
+/// Recon roster outcomes. Recon borrows a retainer sell panel to read the board, which
+/// cannot open when every sell list is 20/20. Because neither bell nor turn-in requires
+/// recon (free slots fall back through <see cref="CachedPostGate.Decide"/>), an all-full
+/// roster yields <see cref="RunOutcome.Omitted"/> so the Round continues; unreadable
+/// rosters still abort.
+/// </summary>
+internal static class ReconOmission
+{
+  /// <summary>Transcript note recorded when every retainer sell list is full.</summary>
+  internal const string FullFleetNote = "price check omitted, every sell list is full (20/20)";
+
+  /// <summary>Omitted completion reported when every retainer sell list is full.</summary>
+  internal static RunCompletion FullFleet => RunCompletion.Omitted(RunKind.Recon, FullFleetNote);
+
+  /// <summary>Abort reason when the bag-scan roster hop cannot read the retainer roster.</summary>
+  internal const string NoRosterReason = "bag scan could not read the retainer roster";
+
+  /// <summary>
+  /// Maps a <see cref="SellViewRoad"/> result to a recon completion: null when queued
+  /// (executor reports on finish), <see cref="FullFleet"/> when all lists are full, or
+  /// an abort when the roster is unreadable.
+  /// </summary>
+  internal static RunCompletion? Ending(SellViewRoad road) => road switch
+  {
+    SellViewRoad.Enqueued => null,
+    SellViewRoad.AllFull => FullFleet,
+    _ => RunCompletion.Died(RunKind.Recon, NoRosterReason),
+  };
+}
+
+/// <summary>
+/// Bell roster outcomes (parallel to <see cref="ReconOmission.Ending"/>). When every
+/// retainer sell list is full, the bell stage finishes cleanly as a run-less completion
+/// carrying <paramref name="fleetFullNote"/>; unreadable rosters abort the Round.
+/// </summary>
+internal static class BellRoad
+{
+  /// <summary>Abort reason when the bell roster hop cannot read the retainer roster.</summary>
+  internal const string NoRosterReason = "the bell could not read the retainer roster";
+
+  /// <summary>
+  /// Maps a <see cref="SellViewRoad"/> result to a bell completion: null when queued,
+  /// a run-less <see cref="RunOutcome.Complete"/> carrying <paramref name="fleetFullNote"/>
+  /// when all lists are full, or an abort when the roster is unreadable.
+  /// </summary>
+  internal static RunCompletion? Ending(SellViewRoad road, string? fleetFullNote) => road switch
+  {
+    SellViewRoad.Enqueued => null,
+    SellViewRoad.AllFull => RunCompletion.Done(RunKind.Bell, RunFacts.None, fleetFullNote),
+    _ => RunCompletion.Died(RunKind.Bell, NoRosterReason),
+  };
+}
+
+/// <summary>What the roster hop to a retainer's sell view answered (<c>RetainerSellNav.EnqueueToSellView</c>, the live side; this enum is test-linked).</summary>
+internal enum SellViewRoad
+{
+  /// <summary>The hop is queued; the caller's arrival runs at the sell view.</summary>
+  Enqueued,
+  /// <summary>The roster was not open, still loading, or listed no retainers - nothing to hop from.</summary>
+  NoRoster,
+  /// <summary>Every retainer's sell list is full (20/20) - the game opens no sell panel on any of them.</summary>
+  AllFull,
 }
 
 /// <summary>What a completion does to a live round's held place.</summary>
@@ -99,7 +158,7 @@ internal enum FlowReaction
 {
   /// <summary>Nothing - no round, no matching stage, or the stage already settled.</summary>
   None,
-  /// <summary>HALT the round over the dead stage and name the gap.</summary>
+  /// <summary>HALT the round over the aborted stage and name the gap.</summary>
   Halt,
 }
 
@@ -116,51 +175,25 @@ internal enum FlowAdvance
 }
 
 /// <summary>
-/// RUN COMPLETION IS A FLOW EVENT (WALK unit 6, from the 07-24 lap). One root
-/// cause wore four faces that night, and every one of them was the same sentence:
-/// <i>an executor finished and the world stayed on pre-run data until a human
-/// intervened.</i> The window sat on a 4.6h-stale header after a pinch and
-/// proposed a RE-PINCH off it; a Go run cleared three sections invisibly; a melt
-/// that died while the Ledger was closed came back reading "done" after a reload;
-/// and the standing book waited for the next pinch to re-learn our own listings.
+/// Pure Round flow state machine (stage mapping, completion reactions, advance decisions,
+/// and halt formatting), Dalamud-free and linked into <c>Scrooge.Tests</c>.
 ///
-/// The fix is ONE mechanism, not four timers: every executor reports a
-/// <see cref="RunCompletion"/> when its run ends - complete OR aborted - and the
-/// consequences subscribe. This file is the pure half: the stage map and the
-/// reaction rule, Dalamud-free so it links into the test project. The wiring half
-/// (the event hub, the pump, the subscribers) is RunFlow.
-///
-/// <para>THE FIRST LAW HOLDS HERE, STRUCTURALLY - and moved one level up on 07-25.
-/// A completion still only narrates, re-reads and persists: <see cref="Reaction"/>
-/// has no value meaning "fire". Firing lives in <see cref="Advance"/>, whose every
-/// path is Nothing unless a round the human PRESSED is live and un-halted. The
-/// boundary did not soften; it is now stated in one rule with one operand
-/// (roundActive) instead of being spread across every button in the deck.
-/// We EARN what we make.</para>
+/// <para>Every executor reports a <see cref="RunCompletion"/> through <c>RunFlow</c> when
+/// a run finishes or aborts. <see cref="Reaction"/> only narrates, re-reads, and persists
+/// (never fires stages); stage firing lives exclusively in <see cref="Advance"/>, gated
+/// structurally on an active, un-halted player-initiated Round.</para>
 /// </summary>
 internal static class FlowPlan
 {
   /// <summary>
-  /// The round stage a run kind IS, or null when the run is not a stage. The
-  /// coffer rider is the null: it fires at the FRONT of the melt stage and hands
-  /// off whether it opened many, none, or died, so the melt's own run is what marks
-  /// the stage done - a dead coffer loop must never halt the round over a stage
-  /// that then proceeds anyway (CofferOrchestrator's standing ruling).
+  /// Maps a <see cref="RunKind"/> to its <see cref="RoundStage"/>, or null for runs that
+  /// do not own a stage (<see cref="RunKind.Coffer"/> rides at the front of the melt stage
+  /// and hands off unconditionally so an aborted coffer loop never halts melt).
   ///
-  /// <para>TWO KINDS MAP TO THE BELL (07-25). The bell stage is a chain of runs -
-  /// the standing-listing leg (Standing: reprices and pulls) and then the listing leg
-  /// (Bell: the Hawk run) - and either one dying is the bell dying. They report
-  /// separately because they ARE separate executors; they answer to one stage
-  /// because they are one errand at one stop.</para>
-  ///
-  /// <para>THE TWO TRIAGES ARE ONE TRIAGE NOW (Rounds unit 5, 08-10). This table used
-  /// to carry a warning: <c>RunKind.Triage</c> was the standing-listing executor and
-  /// mapped to <see cref="RoundStage.BellRun"/>, while <see cref="RoundStage.Triage"/>
-  /// was the human hinge - one word, two meanings, in the one file where confusing
-  /// them is a wiring bug. The executor is <see cref="RunKind.Standing"/> now, so the
-  /// warning is retired and the fact it was guarding still holds: the hinge has no run
-  /// kind at all and never will. Its executor is Drift pressing Continue, and a press is
-  /// not a run that reports a completion.</para>
+  /// <para><see cref="RunKind.Standing"/> and <see cref="RunKind.Bell"/> both belong to
+  /// <see cref="RoundStage.BellRun"/> (standing reprices/pulls run first, then listing).
+  /// <see cref="RoundStage.Triage"/> (Review) has no <see cref="RunKind"/> because it is a
+  /// manual confirmation step rather than an executor run.</para>
   /// </summary>
   internal static RoundStage? StageOf(RunKind kind) => kind switch
   {
@@ -174,28 +207,14 @@ internal static class FlowPlan
   };
 
   /// <summary>
-  /// What the round does about this completion. The rule that matters is the
-  /// negative one: a completion NEVER advances the cursor and never fires
-  /// anything (the cursor moves because <see cref="MarksStageDone"/> marked the
-  /// stage and the next flow tick reads the moved cursor); this event exists to
-  /// catch the case where the fired run died.
+  /// Computes the Round flow reaction to a completion. Completions never advance the cursor
+  /// or start runs directly (the next flow tick reads any stage marked done by
+  /// <see cref="MarksStageDone"/>); this exists to halt the Round when a fired stage aborts.
   ///
-  /// <para>Halt when, and only when: a round is live, it is not already halted
-  /// over some other corpse, this run maps to a round stage, the round is the
-  /// thing that FIRED it (a stray manual run is ignored), and the run aborted.
-  /// "Fired" means the stage is IN FLIGHT (SF2 - stages mark done at completion,
-  /// so a dead run's stage is never Done while the round's own run is live) or the
-  /// staged melt (contract B, 07-26: staged at fire, marked at completion) - a
-  /// melt dying under the player's own Run Desynth press is still the round's
-  /// stage dying. A death over a stage that IS Done can only be a stray manual
-  /// run, and the predicate answers false for it.</para>
-  ///
-  /// <para>This is deliberately evaluated at EVENT time rather than at draw time.
-  /// The old abort-epoch draw-poll had a reload hole: a melt that died while the
-  /// Ledger window was closed, followed by a plugin reload before the next deck
-  /// draw, restored a round whose Desynth stage still read done. The persisted
-  /// state is now written when the run dies, so there is no window in which the
-  /// truth exists only in a counter nobody has read yet.</para>
+  /// <para>Halts only when a Round is active and not already halted, the run maps to a Round
+  /// stage, the Round fired it (stage is currently in flight, or melt was staged for manual
+  /// start and marks upon completion), and the run aborted. Evaluated and persisted at
+  /// completion event time so reloads never lose an abort.</para>
   /// </summary>
   internal static FlowReaction Reaction(
     RunCompletion completion, bool roundActive, bool roundHalted, Func<RoundStage, bool> firedByRound)
@@ -207,59 +226,44 @@ internal static class FlowPlan
   }
 
   /// <summary>
-  /// THE COMPLETION MARK (shake finding SF2, 2026-08-13): whether this completion is
-  /// the moment its round stage becomes DONE. Stages used to mark at fire time, and
-  /// the mark lied for the length of the run - the 08-12 pinch died 3 items into 102
-  /// with "x pinch" already on the rail, and the round offered the hinge over an
-  /// unpinched board. A stage is done when its run says Complete, exactly as contract
-  /// B always held for the melt.
+  /// True when <paramref name="completion"/> marks <paramref name="stageInFlight"/> as Done.
+  /// Stages mark done only upon completion (never when fired), so an aborted run leaves its
+  /// stage unfinished and halts the Round.
   ///
-  /// <para>Three refusals, each its own reason: an ABORT never marks (the halt
-  /// machinery owns deaths); a run whose stage is not the one in flight never marks
-  /// (a manual run outside the round's claim is not the round's stage finishing);
-  /// and the bell's STANDING leg never marks even in flight - it is the first leg of
-  /// a chain, and the chain's own settle logic (the listing leg's completion, or the
-  /// honest decline when there is nothing to list) decides when that stage is over.
-  /// The melt needs no arm here because contract B's fire site never sets it in
-  /// flight - its own completion block marks it.</para>
+  /// <para>Both <see cref="RunOutcome.Complete"/> and <see cref="RunOutcome.Omitted"/> mark
+  /// the stage done (omissions skip completion side effects such as tallies and Look stamps).
+  /// Aborts never mark done, stray runs outside <paramref name="stageInFlight"/> never mark
+  /// done, and <see cref="RunKind.Standing"/> never marks done because it is only the first
+  /// leg of <see cref="RoundStage.BellRun"/> (handled by the listing leg or full-fleet
+  /// check). Melt marks done directly in its own completion handler.</para>
   /// </summary>
   internal static bool MarksStageDone(RunCompletion completion, RoundStage? stageInFlight)
-    => completion.Outcome == RunOutcome.Complete
+    => completion.Outcome is RunOutcome.Complete or RunOutcome.Omitted
        && completion.Kind != RunKind.Standing
        && StageOf(completion.Kind) is RoundStage stage
        && stage == stageInFlight;
 
   /// <summary>
-  /// THE ADVANCE RULE (WALK unit 9, Drift 07-25): <i>"stages fire automatically when
-  /// the predecessor completes and the player is standing where the stage needs
-  /// them. Prompts exist only for the port and for loud failures."</i>
+  /// True when this completion may stamp the Look checkpoint: only Look-half runs that
+  /// finished with <see cref="RunOutcome.Complete"/> (aborted or omitted Look runs never
+  /// stamp). Whether the full Look is done is checked via <see cref="RoundResume.LookComplete"/>.
+  /// </summary>
+  internal static bool MayStampLook(RunCompletion completion)
+    => completion.Outcome == RunOutcome.Complete
+       && StageOf(completion.Kind) is RoundStage stage
+       && RoundResume.IsLookStage(stage);
+
+  /// <summary>
+  /// Per-tick Round advance decision: stages fire automatically once the predecessor
+  /// completes and the player is at the stage's location; prompts exist only for
+  /// teleports and halts.
   ///
-  /// <para>The 07-24 lap wanted a press per stage, and every one of those presses
-  /// was the player telling the advisor something the advisor already knew. So the
-  /// rule is exactly the sentence above, and nothing more: given a live round and
-  /// the stage the cursor offers, fire it or name the walk.</para>
-  ///
-  /// <para><b>THE FIRST LAW, STRUCTURALLY.</b> Every path out of here is Nothing
-  /// unless <paramref name="roundActive"/> - and a round is Active only after the
-  /// human pressed Start. There is no operand that could be true on an idle deck,
-  /// no timer that ages into a fire, and no "we noticed you're at a bell" branch
-  /// outside a round. Halted is Nothing too: the round froze over a corpse and the
-  /// human's Resume is the press that unfreezes it. We EARN what we make.</para>
-  ///
-  /// <para><b>Why it is polled rather than raised by the completion.</b> This is
-  /// asked on the framework tick, not (only) when a run reports done - because the
-  /// ruling has two triggers, "the predecessor completed" and "the player arrived",
-  /// and arrival is not an event anything raises. One rule asked repeatedly covers
-  /// both; a completion-only path plus a separate arrival path would be two rules
-  /// that can disagree about the same stage on the same frame, which is precisely
-  /// the class of bug unit 6 was spent on. The completion's job is to refresh what
-  /// the cursor is reading; this decides what happens next.</para>
-  ///
-  /// <para><paramref name="offered"/> is the cursor's own answer (RoundPlan.Offer),
-  /// so "has work" and "which stage" arrive already decided - null means the round
-  /// is complete or holds nothing, and nothing is what an empty round does.
-  /// <paramref name="runBusy"/> is the flow's one concession to the world: a stage
-  /// whose predecessor is still in flight has not had a predecessor complete.</para>
+  /// <para><b>Structural gate:</b> returns <see cref="FlowAdvance.Nothing"/> unless
+  /// <paramref name="roundActive"/> is true and <paramref name="roundHalted"/> is false
+  /// (requiring a player-started Round and an explicit Resume after any halt). Evaluated
+  /// repeatedly on framework tick so completion and player arrival use one unified check.
+  /// <paramref name="offered"/> comes from <c>RoundPlan.Offer</c>; <paramref name="runBusy"/>
+  /// holds while any run is in flight.</para>
   /// </summary>
   internal static FlowAdvance Advance(
     bool roundActive, bool roundHalted, bool runBusy,
@@ -272,49 +276,38 @@ internal static class FlowPlan
   }
 
   /// <summary>
-  /// THE ROUND ENDS ITSELF (2026-07-26, the zombie round). A round with nothing
-  /// left to offer and nothing in flight is FINISHED - and must say so in its own
-  /// persisted state, not wait for a human to click a banner. The old shape kept
-  /// Active=true after the last stage, so a completed round sat armed in config;
-  /// a reload inside the staleness ceiling then restored it as live, and the flow
-  /// picked up a three-hour-old errand over tonight's fresh rows without a press.
+  /// True when an active Round has finished all offered stages and should end itself in
+  /// persisted state so a finished Round cannot restore as live on reload.
   ///
-  /// <para>Not while halted (a corpse is not a finish line) and not while a run is
-  /// busy (the last stage marks done at FIRE time - ending under its own live run
-  /// would cancel the errand out from under it).</para>
+  /// <para>False while halted or while any run is busy (stages mark done upon completion,
+  /// so ending while a run is still in flight would cancel an active errand prematurely).</para>
   /// </summary>
   internal static bool ErrandOver(bool roundActive, bool roundHalted, bool runBusy, bool hasOffer)
     => roundActive && !roundHalted && !runBusy && !hasOffer;
 
   /// <summary>
-  /// The halt this completion holds, in the HALT-NAME-RESUME vocabulary: what
-  /// died, the executor's own reason, and what would clear it. Each stage names
-  /// its own clearing action honestly - every one of these executors RESCANS at
-  /// fire time, so "Resume" always means "look again from where the world is
-  /// now", never "replay what it was about to do".
+  /// Formats a halt record naming the stage, the failure reason, and the recovery action.
+  /// Every executor rescans live state on start, so Resume always re-evaluates from the
+  /// current world state rather than replaying stale steps.
   /// </summary>
   internal static RoundHalt HaltFor(RoundStage stage, string? reason)
   {
     var said = string.IsNullOrWhiteSpace(reason) ? "the run stopped" : reason!;
     var (what, wouldClear) = stage switch
     {
-      RoundStage.Pinch => ("Pinch",
-        "Clear it and Resume - the pinch re-reads the board from the roster."),
-      RoundStage.BellRun => ("Bell run",
-        "Clear it and Resume - the bell re-reads each retainer's standing listings and recomposes its rows."),
-      RoundStage.Desynth => ("Melt",
-        "Clear it and Resume - the melt rescans the bags from where they are now."),
-      RoundStage.TurnIn => ("Turn-in",
-        "Clear it and Resume - the turn-in re-reads the delivery list at the counter."),
-      RoundStage.Recon => ("Recon",
-        "Clear it and Resume - recon re-derives its work set, so anything it already banked is skipped and only the stale half is walked again."),
-      // The hinge can only halt on something OUTSIDE itself dying while it stood
-      // open (there is no recon-the-hinge to abort). It still owes a sentence:
-      // a stage with no halt line falls to "The stage", which is the advisor
-      // shrugging at the one stage the player was standing in front of.
-      RoundStage.Triage => ("Triage",
-        "Clear it and Resume - the hinge re-reads the decisions from where they are now; nothing you ruled is lost."),
-      _ => ("The stage", "Clear it and Resume."),
+      RoundStage.Pinch => (RoundPlan.StageName(RoundStage.Pinch),
+        "Clear it and Resume - Listings re-reads the board from the roster."),
+      RoundStage.BellRun => (RoundPlan.StageName(RoundStage.BellRun),
+        "Clear it and Resume - Retainers re-reads each retainer's standing listings and recomposes its rows."),
+      RoundStage.Desynth => (RoundPlan.StageName(RoundStage.Desynth),
+        "Clear it and Resume - Desynth rescans the bags from where they are now."),
+      RoundStage.TurnIn => (RoundPlan.StageName(RoundStage.TurnIn),
+        "Clear it and Resume - GC Turn-in re-reads the delivery list at the counter."),
+      RoundStage.Recon => (RoundPlan.StageName(RoundStage.Recon),
+        "Clear it and Resume - Bag Scan re-derives its work set, so anything already banked is skipped and only stale items are scanned again."),
+      RoundStage.Triage => (RoundPlan.StageName(RoundStage.Triage),
+        "Clear it and Resume - Review re-reads the decisions from where they are now; nothing you ruled is lost."),
+      _ => ("This step", "Clear it and Resume."),
     };
     return RoundHalt.Plainly(stage, what, said, wouldClear);
   }

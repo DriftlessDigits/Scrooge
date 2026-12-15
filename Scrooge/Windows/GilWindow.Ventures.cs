@@ -13,10 +13,17 @@ internal sealed partial class GilWindow
   private int _venturesPage;
   private const int VenturesPageSize = 25;
 
+  /// <summary>Precomputed venture return row rendered without database or sheet lookups during draw.</summary>
+  private readonly record struct VentureReturnRow(
+    long CapturedAt,
+    string Retainer,
+    string DisplayName,
+    int Quantity,
+    long EstimatedValue);
+
   /// <summary>The window's returns plus the two token-flow reads they are judged against.</summary>
   private readonly record struct VenturesView(
-    List<(long CapturedAt, string Retainer, uint ItemId, int Quantity, bool IsHq,
-      uint? VentureId, int? VentureCost, string? VentureCategory)> Rows,
+    List<VentureReturnRow> Rows,
     int? WeeklySpend,
     double? Drift);
 
@@ -28,17 +35,13 @@ internal sealed partial class GilWindow
   private void DrawVenturesTab()
   {
     // Headline row
-    var stock = GameSafe.VentureTokenCount();
+    var stock = Plugin.Game.VentureTokens;
     var cfg = Plugin.Configuration;
     if (stock is int tokens)
     {
-      // THE PAINT DERIVES FROM THE CURVE (ruled 2026-08-23): orange below half
-      // the seal curve's midpoint, red below a quarter - so the warning colors
-      // move when the curve moves, and the two paint-only band knobs
-      // (VentureBandLow/Panic) died with their fossil hover. Green/amber still
-      // split at the tilt band, the one that changes a decision.
+      // Derive token-stock warning color directly from the seal curve bounds.
       var curveMid = (cfg.SealCurveFullBelow + cfg.SealCurveZeroAbove) / 2;
-      var color = tokens >= cfg.VentureBandFull ? ScroogeColors.Earned
+      var color = tokens >= cfg.SealCurveFullBelow ? ScroogeColors.Earned
         : tokens >= curveMid / 2 ? ScroogeColors.Amber
         : tokens >= curveMid / 4 ? ScroogeColors.Warning
         : ScroogeColors.Spent;
@@ -64,11 +67,7 @@ internal sealed partial class GilWindow
         ImGui.TextDisabled("|");
         ImGui.SameLine();
         ImGui.TextColored(ScroogeColors.Earned, $"{rate} gil/seal (measured)");
-        // V16: THE VERDICT AND ITS TWO LIVE NUMBERS. Four sentences of curve
-        // mechanism used to live here - full-value anchor, zero anchor, "sliding
-        // between", and a note about where the reason says so. Those anchors are
-        // the SealCurve knobs' own recital; what belongs at the rate is what the
-        // rate IS and what this round's stock did to it.
+        // Tooltip reports the measured seal rate and whether current token stock discounts it.
         if (ImGui.IsItemHovered())
         {
           // Same curve, same knobs, same measured rate the router scores with -
@@ -89,17 +88,7 @@ internal sealed partial class GilWindow
 
     var view = _ventures.Get();
     if (view.Drift is double drift)
-    {
-      // TWO instruments, both named (Drift, 08-23: "how are we only acquiring 1.7
-      // tokens/day?"). The old line said "Acquiring" off the stock's NET drift -
-      // first snapshot vs last - which reads as a gross rate and is not one. The
-      // gross spend is the sitrep's own weekly burn; "after purchases" carries the
-      // how without reciting it (reworded on Drift's redline, same day).
-      var driftText = $"stock {(drift >= 0 ? "+" : "")}{drift:F1}/day";
-      ImGui.TextDisabled(view.WeeklySpend is int wk
-        ? $"Spending ~{wk / 7.0:F0} tokens/day; {driftText} after purchases."
-        : $"Stock {(drift >= 0 ? "+" : "")}{drift:F1} tokens/day (weekly spend unmeasured).");
-    }
+      ImGui.TextDisabled(CountingHouse.FormatTokenDrift(drift, view.WeeklySpend));
 
     ImGui.Spacing();
     ImGui.Separator();
@@ -108,9 +97,7 @@ internal sealed partial class GilWindow
     var rows = view.Rows;
     if (rows.Count == 0)
     {
-      // V18: the player's own act, not the packet we listen for. "RetainerTaskResult
-      // capture" named an internal seam on an empty-state line whose whole job is to
-      // tell him what fills it.
+      // Empty state describes the in-game bell action rather than internal capture details.
       ImGui.TextDisabled("Returns land here as you collect them at the bell.");
       return;
     }
@@ -128,8 +115,7 @@ internal sealed partial class GilWindow
       ImGui.TableSetupColumn("Est. value", ImGuiTableColumnFlags.WidthFixed, 80);
       ImGui.TableHeadersRow();
 
-      var sheet = ECommons.DalamudServices.Svc.Data.GetExcelSheet<Lumina.Excel.Sheets.Item>();
-      var nowS = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+      var nowS = Plugin.Clock.UnixSeconds();
       // The window's rows are all in memory, so the page is a slice - nothing to
       // invalidate when it turns. Clamp survives the cache refreshing shorter.
       var pages = Math.Max(1, (rows.Count + VenturesPageSize - 1) / VenturesPageSize);
@@ -140,11 +126,9 @@ internal sealed partial class GilWindow
         ImGui.TableNextColumn();
         ImGui.TextDisabled(OnMarket.RelativeAt(r.CapturedAt, nowS));
         ImGui.TableNextColumn(); ImGui.Text(r.Retainer);
-        ImGui.TableNextColumn(); ImGui.Text(Format.Hq(GilTracker.GetItemName(r.ItemId), r.IsHq));
+        ImGui.TableNextColumn(); ImGui.Text(r.DisplayName);
         ImGui.TableNextColumn(); ImGui.Text(r.Quantity.ToString());
-        ImGui.TableNextColumn();
-        var value = (long)VentureReturns.ValuePerUnit(r.ItemId, r.IsHq, sheet) * r.Quantity;
-        ImGui.Text($"{value:N0}");
+        ImGui.TableNextColumn(); ImGui.Text($"{r.EstimatedValue:N0}");
       }
       ImGui.EndTable();
     }

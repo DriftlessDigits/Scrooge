@@ -37,8 +37,8 @@ public class RunLogVoiceTests
     Assert.StartsWith("Reprice: ", RunLogVoice.Priced(680, 441, Census(), 0, null, null, null).Line);
     Assert.StartsWith("List: ", RunLogVoice.Priced(null, 441, Census(), 0, null, null, null).Line);
     Assert.StartsWith("Skip: ", RunLogVoice.Skip(75, "Below your minimum.").Line);
-    Assert.StartsWith("Recon: ", RunLogVoice.Recon(13_989, Census(), "", null).Line);
-    Assert.StartsWith("Vendor: ", RunLogVoice.Vendor(14, 7_000, "The line sits under what the vendor pays.").Line);
+    Assert.StartsWith("Bag Scan: ", RunLogVoice.Recon(13_989, Census(), "", null).Line);
+    Assert.StartsWith("Vendor: ", RunLogVoice.Vendor(14, 7_000, RunLogVoice.Reasons.NoBetterExit).Line);
   }
 
   [Fact]
@@ -63,9 +63,10 @@ public class RunLogVoiceTests
     // rule telling the reader whether anyone acted.
     Assert.Equal("Held: 999 stands.", RunLogVoice.Priced(999, 999, Census(), 0, null, null, null).Line);
     Assert.Equal("List: Posted at 17,787.", RunLogVoice.Priced(null, 17_787, Census(), 0, null, null, null).Line);
-    Assert.Equal("Skip: Left at 75. No legal ask - honest price 44/ea sits under your 75 minimum. "
-      + "List sits out; the other exits compete.",
+    Assert.Equal("Skip: Left at 75. Market price (44g) is below your 75g minimum.",
       RunLogVoice.Skip(75, RunLogVoice.Reasons.BelowFloor(MinimumFloor(75), 44)).Line);
+    Assert.Equal("Skip: Left at 85. Market price (29g) is below your 75g minimum.",
+      RunLogVoice.Skip(85, RunLogVoice.Reasons.BelowFloor(MinimumFloor(75), 29)).Line);
   }
 
   [Fact]
@@ -73,10 +74,10 @@ public class RunLogVoiceTests
   {
     // "Reprice happened so should speak in those terms. Recon is what could happen."
     var priced = RunLogVoice.Recon(13_989, Census(sellers: 34, seat: 1), "", null).Line;
-    Assert.Equal("Recon: Would ask 13,989. You'd be 1st in line - 34 sellers behind you.", priced);
+    Assert.Equal("Bag Scan: Would ask 13,989. You'd be 1st in line - 34 sellers behind you.", priced);
 
     var held = RunLogVoice.Recon(null, Census(), RunLogVoice.Reasons.NothingWorthStandingBehind, null).Line;
-    Assert.Equal("Recon: Hold. The board makes no sense right now - nothing worth standing behind.", held);
+    Assert.Equal("Bag Scan: Hold. The board makes no sense right now - nothing worth standing behind.", held);
   }
 
   [Fact]
@@ -239,21 +240,30 @@ public class RunLogVoiceTests
     // own operand - drag it to 2.5 and the line says 2.5x, never a fossilized 3x.
     var voice = RunLogVoice.Priced(
       680, 441,
-      Census(sellers: 10, aboveCeiling: 6) with { CeilingMult = 2.5 },
+      Census(sellers: 10, aboveCeiling: 6) with { DreamerMult = 2.5 },
       lowBalls: 0, lowBallFloor: null, lowBallCeiling: null, evidence: null);
     Assert.Contains("6 asking past 2.5x the going rate", voice.Hover);
   }
 
   [Fact]
-  public void TheOldFullGrammarProseReLayersUnderTheCensus()
+  public void Hover_WithCensusLine_EmitsConciseSummaryWithoutDuplicatingProseEssay()
   {
-    // Nothing was deleted when the line got short - it moved.
-    var voice = RunLogVoice.Priced(680, 441, Census(sellers: 53, seat: 3, priorSeat: 54),
-      0, null, null, "undercut the cheapest cluster on the board - 3 sellers from 442 to 460. Sells 825-2,895, 41 sales, they disagree.");
+    const string essay =
+      "undercut the cheapest cluster on the board - 3 sellers from 442 to 460. Sells 825-2,895, 41 sales, they disagree. Selling about 6/day here.";
 
-    Assert.StartsWith("53 sellers", voice.Hover);
-    Assert.Contains("\n", voice.Hover);
-    Assert.EndsWith("41 sales, they disagree.", voice.Hover);
+    var partial = RunLogVoice.Priced(680, 441, Census(sellers: 53, seat: 3, priorSeat: 54),
+      0, null, null, essay);
+    Assert.Equal("53 sellers", partial.Hover);
+    Assert.DoesNotContain("\n", partial.Hover);
+    Assert.DoesNotContain("41 sales", partial.Hover);
+
+    var full = RunLogVoice.Priced(
+      680, 441,
+      Census(sellers: 53, seat: 3, priorSeat: 54, competitors: 32, floor: 442, ceiling: 1_500,
+             aboveCeiling: 6, bandLow: 825, bandHigh: 2_895, perDay: 6),
+      2, 150, 150, essay);
+    Assert.Equal("53 sellers; 32 from 442-1,500; 6 asking past 3x the going rate; sells 825-2,895; ~6/day", full.Hover);
+    Assert.DoesNotContain("\n", full.Hover);
   }
 
   [Fact]
@@ -311,12 +321,10 @@ public class RunLogVoiceTests
     // Ruled 08-16 stop 4: the comparand is the price the round wanted to write, and
     // "The vendor pays more" against a shown ask read as the vendor beating it. The one
     // floor law (08-21) keeps that discipline and adds the binding floor by name.
-    Assert.Equal("Skip: Nothing posted. No legal ask - honest price 900/ea sits under "
-      + "the vendor's 1,159. List sits out; the other exits compete.",
+    Assert.Equal("Skip: Nothing posted. Market price (900g) is below vendor (1,159g).",
       RunLogVoice.Skip(null, RunLogVoice.Reasons.BelowFloor(
         PriceFloor.Effective(PriceFloorMode.Vendor, 1_159, 0), 900)).Line);
-    Assert.Equal("Skip: Nothing posted. No legal ask - honest price 900/ea sits under "
-      + "the Enclave's 2,318. List sits out; the other exits compete.",
+    Assert.Equal("Skip: Nothing posted. Market price (900g) is below Doman Enclave (2,318g).",
       RunLogVoice.Skip(0, RunLogVoice.Reasons.BelowFloor(
         PriceFloor.Effective(PriceFloorMode.DomanEnclave, 1_159, 0), 900)).Line);
   }
@@ -324,14 +332,16 @@ public class RunLogVoiceTests
   [Fact]
   public void TheVendorLineSaysWhatLeftAndWhatItFetched()
   {
-    Assert.Equal("Vendor: Sold 14 for 7,000. The line sits under what the vendor pays.",
-      RunLogVoice.Vendor(14, 7_000, RunLogVoice.Reasons.BelowWhatTheBoardPays).Line);
+    Assert.Equal("Vendor: Sold 14 for 7,000. Best exit.",
+      RunLogVoice.Vendor(14, 7_000, RunLogVoice.Reasons.NoBetterExit).Line);
+    Assert.Equal("Vendor: Sold 14 for 7,000. Pulled & vendored from Review.",
+      RunLogVoice.Vendor(14, 7_000, RunLogVoice.Reasons.PulledAndVendoredFromReview).Line);
   }
 
   [Fact]
   public void ThePostedFromReconLineNamesItsProvenance()
   {
-    Assert.Equal("List: Posted at 17,787, 1st in line. Priced from your Look, 23 minutes old.",
+    Assert.Equal("List: Posted at 17,787, 1st in line. Priced from your bag scan, 23 minutes old.",
       RunLogVoice.Posted(17_787, seat: 1, RunLogVoice.Reasons.FromTheLook(RunLogVoice.Age(23 * 60))).Line);
   }
 
@@ -487,7 +497,7 @@ public class LaneCensusTests
     var d = LanePricing.Decide(L.Board(1_200, 1_300, 55_000_000, 55_000_001),
       L.Banded(900, 1_000, 1_100, 12), null, L.Cfg(), currentPrice: 2_000);
 
-    Assert.Equal(2, d.Census.AboveCeiling);
+    Assert.Equal(2, d.Census.Dreamers);
     Assert.Equal(4, d.Census.Sellers);
     Assert.Equal(1, d.Census.Seat);
     // The competitor span is the reachable line from our seat up, never the dreams.
@@ -507,10 +517,11 @@ public class LaneCensusTests
   [Fact]
   public void AnAbsolutePriceTakesTheSeatItBuys_NotAutomaticallyTheFront()
   {
-    // Every row on the board was a lone lowball, so the tape prices it - but the
-    // stepped-over rows are still standing, and the band top sits behind them.
+    // Every row on the board was a lone lowball, so the tape names the price (a
+    // step, not an empty board) - but the stepped-over rows are still standing,
+    // and the band top sits behind them.
     var d = LanePricing.Decide(L.Board(3), L.Banded(900, 1_400, 1_995, 12), null, L.Cfg());
-    Assert.Equal(LaneOutcome.EmptyBoard, d.Outcome);
+    Assert.Equal(LaneOutcome.CrazySkipped, d.Outcome);
     Assert.Equal(2, d.Census.Seat);
   }
 
@@ -561,18 +572,18 @@ public class HoverProseAgreementTests
   // ==========================================================================
 
   [Fact]
-  public void OneListingAboveTheCeiling_Sits()
+  public void OneListingAboveTheFlagLine_Asks()
   {
     var d = LanePricing.Decide(L.Board(900, 5_000), Lane, null, L.Cfg());
-    Assert.Contains("1 listing at 5,000+ sits above the 3x ceiling and cannot be cut in front of", d.Evidence);
+    Assert.Contains("1 listing at 5,000+ asks past 3x what it sells for lately", d.Evidence);
   }
 
   [Fact]
-  public void TwoListingsAboveTheCeiling_StillSit()
+  public void TwoListingsAboveTheFlagLine_StillAsk()
   {
     // The plural was never wrong - only the singular borrowed its verb.
     var d = LanePricing.Decide(L.Board(900, 5_000, 6_000), Lane, null, L.Cfg());
-    Assert.Contains("2 listings at 5,000+ sit above the 3x ceiling and cannot be cut in front of", d.Evidence);
+    Assert.Contains("2 listings at 5,000+ ask past 3x what it sells for lately", d.Evidence);
   }
 
   // ==========================================================================
@@ -634,34 +645,42 @@ public class HoverProseAgreementTests
   private static LaneCensus At444 =>
     Census(sellers: 3, seat: 1, priorSeat: 1, competitors: 3, floor: 444, ceiling: 900);
 
+  private static LaneCensus FloorOnly444 =>
+    Census(floor: 444);
+
   [Fact]
   public void AnAskLevelWithTheCheapestCompetitor_MatchedIt_AndSaysSo()
   {
-    // The shake's row: Held at 444 with the cheapest competitor at 444, hovering
-    // "undercut the cheapest competitor (444)". Gentleman's Match copies the
-    // price exactly, and a copy is not a cut.
-    var voice = RunLogVoice.Priced(444, 444, At444, 0, null, null, TheWalksProse);
-    Assert.Equal("Held: 444 stands, still 1st in line.", voice.Line);
-    Assert.EndsWith("matched the cheapest competitor (444). Sells 400-600, 12 sales, they agree.", voice.Hover);
-    Assert.DoesNotContain("undercut", voice.Hover);
+    // With a populated census, Hover emits only the concise census line (no duplicated essay).
+    var withCensus = RunLogVoice.Priced(444, 444, At444, 0, null, null, TheWalksProse);
+    Assert.Equal("Held: 444 stands, still 1st in line.", withCensus.Line);
+    Assert.Equal("3 sellers; 3 from 444-900", withCensus.Hover);
+    Assert.DoesNotContain("undercut", withCensus.Hover);
+
+    // When census has no summary line, prose falls back cleanly and still fixes "undercut" -> "matched".
+    var proseOnly = RunLogVoice.Priced(444, 444, FloorOnly444, 0, null, null, TheWalksProse);
+    Assert.Equal("matched the cheapest competitor (444). Sells 400-600, 12 sales, they agree.", proseOnly.Hover);
+    Assert.DoesNotContain("undercut", proseOnly.Hover);
   }
 
   [Fact]
   public void AnAskStrictlyBelowTheCheapestCompetitor_ReallyDidUndercutIt()
   {
-    var voice = RunLogVoice.Priced(680, 443, At444, 0, null, null, TheWalksProse);
-    Assert.EndsWith("undercut the cheapest competitor (444). Sells 400-600, 12 sales, they agree.", voice.Hover);
+    var withCensus = RunLogVoice.Priced(680, 443, At444, 0, null, null, TheWalksProse);
+    Assert.Equal("3 sellers; 3 from 444-900", withCensus.Hover);
+
+    var proseOnly = RunLogVoice.Priced(680, 443, FloorOnly444, 0, null, null, TheWalksProse);
+    Assert.Equal("undercut the cheapest competitor (444). Sells 400-600, 12 sales, they agree.", proseOnly.Hover);
   }
 
   [Fact]
   public void ReconsWouldAsk_IsHeldToTheSameVerb()
   {
-    // Recon writes nothing, but the ask it names is the one that would go on the
-    // board - so the verb has to be true of THAT number.
-    var voice = RunLogVoice.Recon(444, At444, "", TheWalksProse);
-    Assert.Contains("matched the cheapest competitor (444)", voice.Hover);
+    Assert.Equal("3 sellers; 3 from 444-900", RunLogVoice.Recon(444, At444, "", TheWalksProse).Hover);
+    Assert.Contains("matched the cheapest competitor (444)",
+      RunLogVoice.Recon(444, FloorOnly444, "", TheWalksProse).Hover);
     Assert.Contains("undercut the cheapest competitor (444)",
-      RunLogVoice.Recon(443, At444, "", TheWalksProse).Hover);
+      RunLogVoice.Recon(443, FloorOnly444, "", TheWalksProse).Hover);
   }
 
   // ==========================================================================
@@ -696,7 +715,7 @@ public class RunLogHoverBankingTests
   {
     var entry = new LogEntry(ItemOutcome.CrazySkipped, "Bender", "Tea Brick HQ",
       "Reprice: From 680 to 441, moving you from the back of the line to 3rd.")
-      { Hover = "53 sellers; 6 above the 3x ceiling\nundercut the cheapest competitors." };
+      { WrittenAt = DateTimeOffset.FromUnixTimeSeconds(1_700_000_000), Hover = "53 sellers; 6 above the 3x ceiling\nundercut the cheapest competitors." };
 
     var flat = RoundLogEntry.Flatten(entry, "Pinch");
     var restored = Assert.IsType<LogEntry>(RoundLogEntry.Restore(flat!.Value));
@@ -710,7 +729,8 @@ public class RunLogHoverBankingTests
   public void ARowWithNoEvidenceBanksNoSeparator()
   {
     var flat = RoundLogEntry.Flatten(
-      new LogEntry(ItemOutcome.VendorSold, "Bender", "Tea Brick", "Vendor: Sold 14 for 7,000."), "Bell");
+      new LogEntry(ItemOutcome.VendorSold, "Bender", "Tea Brick", "Vendor: Sold 14 for 7,000.")
+      { WrittenAt = DateTimeOffset.FromUnixTimeSeconds(1_700_000_000) }, "Bell");
     Assert.DoesNotContain(RoundLogEntry.HoverSeparator, flat!.Value.Detail);
   }
 
@@ -744,13 +764,13 @@ public class RunLogHoverBankingTests
   [Fact]
   public void TheFloorClause_NamesTheRuleThatActuallyBound()
   {
-    Assert.Equal("your 75 minimum", RunLogVoice.Reasons.FloorClause(MinimumFloor(75)));
-    Assert.Equal("the vendor's 1,159",
+    Assert.Equal("your 75g minimum", RunLogVoice.Reasons.FloorClause(MinimumFloor(75)));
+    Assert.Equal("vendor (1,159g)",
       RunLogVoice.Reasons.FloorClause(PriceFloor.Effective(PriceFloorMode.Vendor, 1_159, 0)));
-    Assert.Equal("the Enclave's 2,318",
+    Assert.Equal("Doman Enclave (2,318g)",
       RunLogVoice.Reasons.FloorClause(PriceFloor.Effective(PriceFloorMode.DomanEnclave, 1_159, 0)));
     // The higher of the two rules binds, and it is the one the sentence names.
-    Assert.Equal("your 5,000 minimum",
+    Assert.Equal("your 5,000g minimum",
       RunLogVoice.Reasons.FloorClause(PriceFloor.Effective(PriceFloorMode.Vendor, 1_159, 5_000)));
   }
 
@@ -764,20 +784,22 @@ public class RunLogHoverBankingTests
     // why nothing but a test would notice it folding.
     var none = PriceFloor.Effective(PriceFloorMode.Vendor, vendorPrice: null, minimumListingPrice: 0);
     Assert.Equal(FloorBinding.None, none.Binding);
-    Assert.Equal("the floor", RunLogVoice.Reasons.FloorClause(none));
+    Assert.Equal("your price floor", RunLogVoice.Reasons.FloorClause(none));
     Assert.DoesNotContain("vendor", RunLogVoice.Reasons.FloorClause(none));
     Assert.DoesNotContain("Enclave", RunLogVoice.Reasons.FloorClause(none));
+    Assert.Equal("Market price (900g) is below your price floor.", RunLogVoice.Reasons.BelowFloor(none, 900));
   }
 
   [Fact]
-  public void TheFloorVerdictSaysListSitsOut_NotThatTheItemWasPricedUp()
+  public void BelowFloor_NamesMarketPriceAndBindingFloor_InPlainEnglish()
   {
     var line = RunLogVoice.Reasons.BelowFloor(MinimumFloor(75), 44);
-    Assert.Contains("No legal ask", line);
-    Assert.Contains("44/ea", line);
-    Assert.Contains("List sits out; the other exits compete.", line);
+    Assert.Equal("Market price (44g) is below your 75g minimum.", line);
+    Assert.DoesNotContain("No legal ask", line);
+    Assert.DoesNotContain("List sits out", line);
     // Nothing here may suggest the ask was raised to reach the floor.
     Assert.DoesNotContain("75/ea", line);
+    Assert.DoesNotContain("44/ea", line);
   }
 
   // The crasher-guard voice tests died with the guard (3.1 sweep).
@@ -785,8 +807,28 @@ public class RunLogHoverBankingTests
   [Fact]
   public void TheVendorFallbackNamesTheFloorItSoldUnder()
   {
-    Assert.Equal("The ask sits under your 75 minimum.",
+    Assert.Equal("Market price is below your 75g minimum.",
       RunLogVoice.Reasons.SoldUnderFloor(MinimumFloor(75)));
+    Assert.Equal("Market price is below vendor (1,159g).",
+      RunLogVoice.Reasons.SoldUnderFloor(PriceFloor.Effective(PriceFloorMode.Vendor, 1_159, 0)));
+    Assert.Equal("Market price is below Doman Enclave (2,318g).",
+      RunLogVoice.Reasons.SoldUnderFloor(PriceFloor.Effective(PriceFloorMode.DomanEnclave, 1_159, 0)));
+    Assert.Equal("Market price is below your price floor.",
+      RunLogVoice.Reasons.SoldUnderFloor(PriceFloor.Effective(PriceFloorMode.Vendor, null, 0)));
+  }
+
+  [Fact]
+  public void ListingSummaries_DistinguishPinchFromHawk()
+  {
+    Assert.Null(RunLogVoice.EmptyBoardSummary(isHawkRun: false, count: 0));
+    Assert.Null(RunLogVoice.EmptyBoardSummary(isHawkRun: true, count: 0));
+    Assert.Equal("1 empty board repriced", RunLogVoice.EmptyBoardSummary(isHawkRun: false, count: 1));
+    Assert.Equal("2 empty boards repriced", RunLogVoice.EmptyBoardSummary(isHawkRun: false, count: 2));
+    Assert.Equal("1 empty board listed", RunLogVoice.EmptyBoardSummary(isHawkRun: true, count: 1));
+    Assert.Equal("3 empty boards listed", RunLogVoice.EmptyBoardSummary(isHawkRun: true, count: 3));
+
+    Assert.Equal("1,254,773 gil on market (checked)", RunLogVoice.ListingTotalSummary(isHawkRun: false, 1_254_773));
+    Assert.Equal("206,823 gil put on market this run", RunLogVoice.ListingTotalSummary(isHawkRun: true, 206_823));
   }
 
   // ========================================================================
@@ -886,7 +928,7 @@ public class RunLogHoverBankingTests
     Assert.NotNull(line);
     Assert.Contains("Housing", line);
     Assert.Contains("3 more", line);
-    Assert.Contains("melt pile", line);
+    Assert.Contains("desynth queue", line);
   }
 
   [Fact]

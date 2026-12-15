@@ -4,12 +4,7 @@ using Dalamud.Bindings.ImGui;
 namespace Scrooge.Windows;
 
 /// <summary>
-/// The ONE progress readout for every run-host executor - the standard rendering
-/// that replaces the per-executor hand-rolled lines (Ledger design Section 5:
-/// "if the system is automatically doing something in a run format, we should have
-/// a standard UI and process for it"). This is the generalization of the GC stopgap
-/// one-liner (0129f13) that read the Progress tuple inline; executors now drive a
-/// <see cref="RunLifecycle"/> and this draws it the same way for all of them.
+/// Shared progress and completion-summary renderer for <see cref="RunLifecycle"/> executors.
 /// </summary>
 internal static class RunHostRender
 {
@@ -30,12 +25,8 @@ internal static class RunHostRender
   {
     if (!run.IsRunning) return;
 
-    var eta = run.Eta(DateTime.UtcNow);
-    var etaText = eta is { } t
-      ? t.TotalMinutes >= 1
-        ? $" - ~{(int)t.TotalMinutes}m {t.Seconds}s left"
-        : $" - ~{t.Seconds}s left"
-      : "";
+    var eta = run.Eta(Plugin.Clock.UtcDateTime());
+    var etaText = eta is { } t ? $" - ~{Durations.Clock(t)} left" : "";
 
     var unit = UnitLabel(run.Unit);
     var valueText = unit.Length > 0 ? $" - {run.Value:N0} {unit}" : "";
@@ -43,24 +34,17 @@ internal static class RunHostRender
   }
 
   /// <summary>
-  /// THE BELL'S TWO-REGISTER LINE (F9, ruled 08-22): "{verb} {done}/{total} -
-  /// {n} listed, ~{asked} asked · {vendored} vendored{eta}". The old line's one
-  /// value slot read "0 gil" across a run that had listed a million - honest
-  /// about the vendor register, silent about which register it was, dead weight
-  /// on runs with no vendor rows. Each clause speaks only when nonzero, and the
-  /// two currencies never sum (a would-earn ask is not earned gil - first law).
+  /// Renders the two-register retainer progress line: "{verb} {done}/{total} - {n} listed,
+  /// ~{asked} asked · {vendored} vendored{eta}". Each currency clause appears only when nonzero
+  /// and projected ask totals are never summed with realized vendor gil.
   /// </summary>
   internal static void ProgressWithRegisters(RunLifecycle run, string verb,
     int listedCount, long gilAsked)
   {
     if (!run.IsRunning) return;
 
-    var eta = run.Eta(DateTime.UtcNow);
-    var etaText = eta is { } t
-      ? t.TotalMinutes >= 1
-        ? $" - ~{(int)t.TotalMinutes}m {t.Seconds}s left"
-        : $" - ~{t.Seconds}s left"
-      : "";
+    var eta = run.Eta(Plugin.Clock.UtcDateTime());
+    var etaText = eta is { } t ? $" - ~{Durations.Clock(t)} left" : "";
 
     var clauses = "";
     if (listedCount > 0)
@@ -80,9 +64,7 @@ internal static class RunHostRender
   {
     var unit = UnitLabel(s.Unit);
     var valueText = unit.Length > 0 ? $", {s.Value:N0} {unit}" : "";
-    var dur = s.Duration.TotalMinutes >= 1
-      ? $"{(int)s.Duration.TotalMinutes}m {s.Duration.Seconds:D2}s"
-      : $"{s.Duration.Seconds}s";
+    var dur = Durations.Clock(s.Duration);
     var outcome = s.Outcome switch
     {
       RunState.Cancelled => "cancelled - ",

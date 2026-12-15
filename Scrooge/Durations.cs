@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 
 namespace Scrooge;
 
@@ -13,30 +14,23 @@ internal enum AgeUnit
 }
 
 /// <summary>
-/// EVERY RELATIVE DURATION THE PLUGIN SPEAKS, in one file (polish pass, 2026-08-16).
-/// The same quantity - seconds, said to a human - was formatted in four places that
-/// could not see each other: the fit check's round estimate, the ripeness sensor's
-/// board age, the On Market tab's timestamps, and the run log's provenance clause.
-/// Nothing made their boundaries move together, so a rung edited in one was a rung
-/// silently disagreed with in three.
+/// Consolidated relative duration formatters across the plugin (fit checks, board ages,
+/// market tables, and run logs).
 ///
-/// <para><b>There are FOUR renderings here and not one, and the count is measured
-/// rather than chosen.</b> The originals genuinely disagree - the minute rung
-/// ends at 90 minutes for the precise pair and at 60 for the coarse one; a span
-/// rounds to the nearest minute where an age floors; the day rung arrives at 24h,
-/// 36h, 48h or never depending on who is asking; and one of them counts in whole
-/// days to begin with. Collapsing them would have rewritten strings a player reads,
-/// so what unifies here is the FILE and the rung constants, not the grammar.
-/// <c>DurationsTests</c> pins each rendering and pins the disagreements
-/// themselves.</para>
-///
-/// <para>Pure and Dalamud-free (linked into the test project).</para>
+/// <para>Four distinct grammars coexist intentionally because callers differ in rounding,
+/// minute/hour cutoffs, and unit granularity (<c>Span</c> rounds to nearest minute while
+/// <c>Elapsed</c> floors; day thresholds sit at 24h, 36h, or 48h). Sharing constants and
+/// <see cref="Coarse"/> keeps shared boundaries aligned without altering caller wording.
+/// Pure and Dalamud-free (linked into <c>Scrooge.Tests</c>).</para>
 /// </summary>
 internal static class Durations
 {
   private const long Minute = 60;
   private const long Hour = 60 * Minute;
   private const long Day = 24 * Hour;
+
+  /// <summary>Seconds in one 24-hour day.</summary>
+  internal const long DaySeconds = Day;
 
   /// <summary>
   /// Where the precise pair stops counting minutes. Past an hour and a half, a
@@ -48,20 +42,17 @@ internal static class Durations
   private const long ElapsedHourRungEnds = 36 * Hour;
 
   /// <summary>
-  /// A duration said the way Drift says it: minutes under 90m, decimal hours past
-  /// that, "&lt;1m" under a minute (never a bare "0m"). This is HOW LONG SOMETHING
-  /// WILL TAKE - a round estimate, a retainer countdown, a rail row's ETA - and it
-  /// has no day rung on purpose: a span that long is a bug, not a week.
+  /// Formats a forward-looking duration (round estimate, retainer countdown, rail ETA):
+  /// "&lt;1m" under a minute, nearest minutes under 90m, and decimal hours above that
+  /// (never uses days).
   /// </summary>
   internal static string Span(long seconds)
   {
     var s = Math.Max(0, seconds);
     if (s < Minute) return "<1m";
-    // NEAREST minute, not floor (ruled 08-15 shake: a 1.9-minute melt read "~1m",
-    // which at small counts is a near-2x understatement wearing a tilde - the tilde
-    // promises "about", and about-2 is not 1).
-    if (s < MinuteRungEnds) return $"{(s + 30) / Minute}m";
-    return $"{s / (double)Hour:0.#}h";
+    // Round to the nearest minute so small durations do not understate by nearly half.
+    if (s < MinuteRungEnds) return string.Create(CultureInfo.InvariantCulture, $"{(s + 30) / Minute}m");
+    return string.Create(CultureInfo.InvariantCulture, $"{s / (double)Hour:0.#}h");
   }
 
   /// <summary>
@@ -78,13 +69,10 @@ internal static class Durations
   internal static string Elapsed(long seconds)
   {
     var s = Math.Max(0, seconds);
-    if (s < MinuteRungEnds) return $"{s / Minute}m";
-    // Floored to the tenth BEFORE formatting: "0.#" rounds to nearest, which let a
-    // 1.96h-old board print "2h" beside a gate that had honestly passed it as
-    // under 2h (Drift, 08-23: "guess we have a rounding disagreement"). The
-    // paragraph above is the law; these two rungs now obey it like the minutes do.
-    if (s < ElapsedHourRungEnds) return $"{Math.Floor(s / (double)Hour * 10) / 10:0.#}h";
-    return $"{Math.Floor(s / (double)Day * 10) / 10:0.#}d";
+    if (s < MinuteRungEnds) return string.Create(CultureInfo.InvariantCulture, $"{s / Minute}m");
+    // Floor to the tenth before formatting so "0.#" never rounds an age such as 1.96h up to "2h".
+    if (s < ElapsedHourRungEnds) return string.Create(CultureInfo.InvariantCulture, $"{Math.Floor(s / (double)Hour * 10) / 10:0.#}h");
+    return string.Create(CultureInfo.InvariantCulture, $"{Math.Floor(s / (double)Day * 10) / 10:0.#}d");
   }
 
   /// <summary>
@@ -104,23 +92,9 @@ internal static class Durations
     };
 
   /// <summary>
-  /// THE SAME GRAMMAR FOR EVIDENCE ALREADY COUNTED IN WHOLE DAYS - a sale book's
-  /// age, a board read's age, an undercut count's age. "today" rather than "0d ago"
-  /// because a day-resolution zero means the day is not over, not that no time has
-  /// passed.
-  ///
-  /// <para>THE FOURTH RENDERING, FOLDED HOME (08-22). It lived on
-  /// <see cref="OnMarket"/> - outside the file whose own doc claims every relative
-  /// duration in the plugin - so the count of renderings this class measures was
-  /// wrong by one and a rung edited here still could not see it. The move is a MOVE:
-  /// the strings are byte-identical, <c>OnMarket.DayAge</c> stays as the name the
-  /// voice layer calls through, exactly as <see cref="OnMarket.Relative"/> and
-  /// <see cref="RipenessSensors.AgeText"/> already delegate here.</para>
-  ///
-  /// <para>It takes DAYS, not seconds, and that is why it is a fourth rendering and
-  /// not a caller of <see cref="Ago"/>: its input is already whole days off a
-  /// counted book, so there is nothing left to bucket and no seam where the two
-  /// could drift.</para>
+  /// Relative age for values already counted in whole days ("today" for 0 or negative,
+  /// otherwise "Nd ago"). Delegated to by <see cref="OnMarket.DayAge"/> alongside
+  /// <see cref="OnMarket.Relative"/> and <see cref="RipenessSensors.AgeText"/>.
   /// </summary>
   internal static string DayAge(int days) => days <= 0 ? "today" : $"{days}d ago";
 
@@ -129,9 +103,8 @@ internal static class Durations
   /// them, with no wording attached. Two callers render these buckets in two
   /// deliberately different voices - the table's abbreviations
   /// (<see cref="Ago"/>) and the run log's spelled-out words
-  /// (<see cref="RunLogVoice.Age"/>, whose anti-abbreviation ruling stands) - and
-  /// splitting the arithmetic from the wording is what stops the boundaries drifting
-  /// apart while the two voices stay apart on purpose.
+  /// (<see cref="RunLogVoice.Age"/>) - and splitting the arithmetic from the wording
+  /// keeps shared boundaries aligned while allowing intentional format differences.
   ///
   /// <para><paramref name="daysBeginAt"/> is where hours give way to days, and it is
   /// a parameter because the two callers really do differ: the table turns over at
@@ -152,4 +125,25 @@ internal static class Durations
 
   /// <summary>Where the run log's hour rung ends - a full two days. See <see cref="Coarse"/>.</summary>
   internal const long RunLogDaysBeginAt = 2 * Day;
+
+  /// <summary>Whole elapsed days in <paramref name="seconds"/>, clamped at zero for negative values.</summary>
+  internal static int WholeDays(long seconds)
+    => seconds <= 0 ? 0 : (int)Math.Min(int.MaxValue, seconds / Day);
+
+  /// <summary>Unix timestamp <paramref name="days"/> whole days before <paramref name="nowUnix"/>.</summary>
+  internal static long DaysAgo(long nowUnix, int days)
+    => nowUnix - (long)days * Day;
+
+  /// <summary>Formats a countdown or elapsed duration as "Nm SSs" or "Ns", clamped at zero.</summary>
+  internal static string Clock(long seconds)
+  {
+    var s = Math.Max(0, seconds);
+    return s >= Minute
+      ? string.Create(CultureInfo.InvariantCulture, $"{s / Minute}m {s % Minute:D2}s")
+      : string.Create(CultureInfo.InvariantCulture, $"{s}s");
+  }
+
+  /// <summary>Formats a <see cref="TimeSpan"/> countdown or elapsed duration as "Nm SSs" or "Ns", clamped at zero.</summary>
+  internal static string Clock(TimeSpan duration)
+    => Clock((long)Math.Max(0, duration.TotalSeconds));
 }

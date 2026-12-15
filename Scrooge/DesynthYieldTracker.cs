@@ -74,7 +74,7 @@ internal sealed class DesynthYieldTracker : IDisposable
       YieldItemId = itemPayload.ItemId,
       YieldQty = quantity,
       YieldIsHq = itemPayload.IsHQ,
-      CapturedAt = DateTimeOffset.UtcNow,
+      CapturedAt = Plugin.Clock.UtcNow,
     };
 
     try

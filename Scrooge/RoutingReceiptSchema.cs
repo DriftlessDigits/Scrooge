@@ -3,39 +3,23 @@ using Microsoft.Data.Sqlite;
 namespace Scrooge;
 
 /// <summary>
-/// The V20 routing-receipt DDL, extracted Dalamud-free so it is linked-source
-/// testable (the migration idempotency contract runs this against a real temp
-/// SQLite DB, no game statics) - the V19/MarketMemorySchema model.
+/// V20 routing-receipt DDL, extracted Dalamud-free for linked-source migration tests.
 ///
-/// routing_receipts is the 4.0 scoreboard's food: one row per routing DECISION
-/// with the ALTERNATIVE scores at decision time (the counterfactual is the
-/// point - "what did churning this leave on the table?"), the seal-rate and
-/// venture context the tilt ran under, and the evidence phase (community vs
-/// world - the finding-5 oscillation tag). executed_action stays null until an
-/// executor fires; player_overrode flips on a ruling. Reads the scoreboard
-/// wants: churn-vs-list gil left on table, verdict stability across phases,
-/// override rate by confidence tier.
+/// <c>routing_receipts</c> records one row per routing decision with the alternative
+/// scores at decision time (counterfactual comparison across exits), the seal-rate and
+/// venture context, and the evidence phase (community vs world). <c>executed_action</c>
+/// stays null until an executor fires; <c>player_overrode</c> flips on a ruling.
 ///
-/// <para>venture_stock is an OPERAND (the seal S-curve reads it); weekly_burn
-/// beside it is CONTEXT - the world the tilt ran under, not an input any score
-/// consulted - and the two are named apart here so a reader never mistakes the
-/// second for the first. melt_grade and skillup_color (V44) are the scoreboard's
-/// other food: its skillup-crossover derivation asks which way a ruling went at
-/// the knob value it was made under, and melt_score alone is a number with no
-/// units.</para>
+/// <para><c>venture_stock</c> is a scoring operand (read by the seal S-curve), whereas
+/// <c>weekly_burn</c> is diagnostic context only. <c>melt_grade</c> and
+/// <c>skillup_color</c> (V44) distinguish measured yield values from band estimates
+/// and skillup overrides.</para>
 ///
-/// Every statement is CREATE ... IF NOT EXISTS, so applying it twice is a no-op
-/// (diffable + idempotent, the V11 model).
+/// Every statement is <c>CREATE ... IF NOT EXISTS</c> so re-applying is idempotent.
 ///
-/// <para>SEAM CLOSED (V22, WALK unit 7). seal_rate was the BASE rate the batch
-/// carried, NOT the rate the GC score was computed at — above the runway line the
-/// router scores seals at base x factor (see <see cref="SealRunway"/>). Nothing
-/// was strictly lost, since venture_stock and weekly_burn sit on the same row, but
-/// reading a receipt back also required knowing the threshold and factor that were
-/// configured that night, and those were never persisted. V22 adds the two columns
-/// the seam asked for. HISTORY IS NOT REWRITTEN: rows written before the bump keep
-/// a zero effective rate and an unset flag, which is honestly "we didn't record
-/// this" rather than a back-filled guess about a config value nobody saved.</para>
+/// <para>V22 adds <c>effective_seal_rate</c> and <c>seal_discounted</c> so discounted
+/// turn-in rates from <see cref="SealRunway"/> are preserved directly rather than
+/// reconstructed from <c>seal_rate</c>; pre-V22 rows keep 0 and 0.</para>
 /// </summary>
 internal static class RoutingReceiptSchema
 {
@@ -96,26 +80,14 @@ internal static class RoutingReceiptSchema
         "seal_discounted INTEGER NOT NULL DEFAULT 0");
 
   /// <summary>
-  /// V44: WHAT THE MELT NUMBER IS, and the skillup standing behind it. The 4.0
-  /// scoreboard's skillup-crossover derivation is the consumer: it has to ask
-  /// "at the value you had the knob set to, which way did you actually rule?",
-  /// and melt_score alone cannot answer it - 100,000 gil in that column reads
-  /// identically whether it came off measured yields, an ilvl band average, or
-  /// the SkillupWorthRed knob outbidding both.
+  /// V44: Persists melt score provenance (<c>melt_grade</c>) and skillup standing
+  /// (<c>skillup_color</c>) so downstream analysis can distinguish measured yields,
+  /// band estimates, and yellow vs. red skillup knob overrides.
   ///
-  /// <para>melt_grade is <see cref="MeltGrade"/>'s name (the fourth score's
-  /// provenance, already carried on <see cref="RoutingScores"/> and previously
-  /// dropped at the insert); skillup_color is the row's skillup standing
-  /// (<see cref="DesynthSkillupColor"/>), which is the peg the crossover is
-  /// about - yellow and red are separate knobs and a derivation that cannot
-  /// tell them apart is deriving one number from two.</para>
-  ///
-  /// <para>THE TWO READ TOGETHER, which is what keeps the NULL honest: a
-  /// recorded row always has a melt_grade (even '' + no scores says the
-  /// pre-value exits ran), so melt_grade non-empty with skillup_color NULL is
-  /// "recorded, not skillup-eligible", and melt_grade '' is "this build did not
-  /// record it". Nothing back-fills; a pre-V44 row is silent on both, and that
-  /// reads as the absence it is.</para>
+  /// <para>A recorded row always carries a non-empty <see cref="MeltGrade"/> (even
+  /// when pre-value exits set <c>None</c>), so non-empty <c>melt_grade</c> with null
+  /// <c>skillup_color</c> means "not skillup-eligible", while empty <c>melt_grade</c>
+  /// marks pre-V44 rows (nothing back-filled).</para>
   /// </summary>
   internal static void ApplyV44(SqliteConnection connection)
     => SchemaGuards.EnsureColumns(connection, "routing_receipts",

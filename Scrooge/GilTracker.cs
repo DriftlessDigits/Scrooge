@@ -1,11 +1,9 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Linq;
-using ECommons;
 using ECommons.DalamudServices;
-using FFXIVClientStructs.FFXIV.Client.Game;
-using FFXIVClientStructs.FFXIV.Component.GUI;
 using Lumina.Excel.Sheets;
+using Scrooge.Capture;
 
 namespace Scrooge;
 
@@ -19,30 +17,37 @@ internal static class GilTracker
   private static readonly Lumina.Excel.ExcelSheet<Item> _items = Svc.Data.GetExcelSheet<Item>();
   private static HashSet<string>? _mappedCategories;
 
+  /// <summary>
+  /// The gil capture seam: the door into the book and the adapters signed in behind it,
+  /// built once on first touch. The listener, the fare tracker and the sale history book
+  /// through their adapter here instead of writing the book themselves. Logout and unload
+  /// reset it, so a stale claim never outlives a character.
+  /// </summary>
+  internal static CaptureSeam Seam { get; } = LiveSeam.Create();
+
   // Run-level State
   private static readonly List<ListingRecord> _runListings = [];
   private static string _runSource = "full";
   private static int _finalItemCount;
   private static long _finalListingValue;
 
-  /// <summary>Current retainer name — set by the pinch executor, read by the hook.</summary>
+  /// <summary>Current retainer name - set by the pinch executor, read by the hook.</summary>
   public static string CurrentRetainerName { get; set; } = String.Empty;
 
   // --- Lumina Helpers ---
 
   public static string GetItemCategory(uint itemID)
   {
-    var category = _items.GetRow(itemID).ItemUICategory.ValueNullable?.Name.ToString() ?? "Unknown";
+    var category = itemID != 0 && _items.TryGetRow(itemID, out var row)
+      ? row.ItemUICategory.ValueNullable?.Name.ToString() ?? "Unknown"
+      : "Unknown";
     _mappedCategories ??= GilStorage.GetMappedCategories();
     if (!_mappedCategories.Contains(category))
       Svc.Log.Warning($"[GilTrack] Unmapped category: \"{category}\" (itemID={itemID}, name={GetItemName(itemID)})");
     return category;
   }
 
-  public static string GetItemName(uint itemID)
-  {
-    return _items.GetRow(itemID).Name.ToString();
-  }
+  public static string GetItemName(uint itemID) => ItemCatalog.GetItemName(itemID);
 
   // --- Pinch Run Integration ---
 
@@ -78,19 +83,22 @@ internal static class GilTracker
   /// <summary>
   /// Snapshot all listings from the RetainerSellList addon.
   /// Called once per retainer, after the sell list is open.
-  /// Reads AtkValues directly: base 10, stride 13, slot index at offset 5.
-  /// See: RetainerSellList Addon - AtkValue Map.md
+  /// The rows are the Viewer's read (<see cref="LiveGame.ReadSellList"/>, the window rule),
+  /// handed to the sell list's recorder as read (<c>Plugin.SellListRecorder</c>);
+  /// nothing is banked when the sell list is not open and ready.
   /// </summary>
-  public static unsafe void SnapshotListings()
+  public static void SnapshotListings()
   {
-    if (!GenericHelpers.TryGetAddonByName<AtkUnitBase>("RetainerSellList", out var addon) || !GenericHelpers.IsAddonReady(addon))
+    var read = LiveGame.ReadSellList();
+    Plugin.SellListRecorder.Seen(CurrentRetainerName, read);
+    if (read is not { } rows)
       return;
 
-    var itemCount = addon->AtkValues[9].Int;
-    var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    var itemCount = rows.Count;
+    var now = Plugin.Clock.UnixSeconds();
 
     // Step 0: Remember when everything PREVIOUSLY listed here was first seen.
-    // Listings that disappear in this snapshot most likely sold — their
+    // Listings that disappear in this snapshot most likely sold - their
     // first_seen feeds sold_after_days when ProcessSaleHistory reconciles
     // the sale moments later (the snapshot delete would otherwise erase it).
     var previousAges = GilStorage.GetRetainerListingAges(CurrentRetainerName);
@@ -98,13 +106,12 @@ internal static class GilTracker
     // Step 1: Read existing first_seen values before we delete
     // (so we can preserve them for items that are still listed)
     var existingFirstSeen = new Dictionary<string, long>();
-    var seenItemIds = new HashSet<uint>(); // for the zombie lane_held round below
+    var seenItemIds = new HashSet<uint>(); // for container-scoped lane_held heal below
     var seenLanes = new HashSet<(uint ItemId, bool IsHq)>(); // for the receipt reconciler below
     for (int i = 0; i < itemCount; i++)
     {
-      var baseIdx = 10 + (i * 13);
-      var slotIndex = addon->AtkValues[baseIdx + 5].Int;
-      var itemName = addon->AtkValues[baseIdx + 1].GetValueAsString();
+      var slotIndex = rows[i].SlotIndex;
+      var itemName = rows[i].RawName;
       var payload = Communicator.RawItemNameToItemPayload(itemName);
       var itemID = payload?.ItemId ?? 0u;
       if (itemID == 0) continue;
@@ -115,11 +122,9 @@ internal static class GilTracker
         existingFirstSeen[$"{slotIndex}|{itemID}"] = fs.Value;
     }
 
-    // Zombie lane_held heal (M4): this pinch just observed the FULL sell-listings
-    // container for this retainer. Any open board-scope lane_held flag whose item is
-    // NOT among the listings has left the board - close it as item_gone. StandingMemory
-    // makes the pick; an inventory-scope flag (Molybdenum-in-inventory) or an unknown
-    // legacy flag is left open - a pinch only proves board absence, never inventory.
+    // Container-scoped lane_held heal: this pinch observed the full sell-listings
+    // container for this retainer. Close open board-scope lane_held flags absent from
+    // listings as item_gone; inventory-scope and unknown-scope flags stay open.
     try
     {
       GilStorage.ZombieRoundLaneHeldFlags(CurrentRetainerName, StandingMemory.FlagScope.Board, seenItemIds);
@@ -138,14 +143,9 @@ internal static class GilTracker
     // Re-insert current items + build in-memory list
     for (int i = 0; i < itemCount; i++)
     {
-      var baseIdx = 10 + (i * 13);
-      var iconId = addon->AtkValues[baseIdx].Int;
-      var itemName = addon->AtkValues[baseIdx + 1].GetValueAsString();
-      var quantity = addon->AtkValues[baseIdx + 2].Int;
-      var priceStr = addon->AtkValues[baseIdx + 3].GetValueAsString();
-      var slotIndex = addon->AtkValues[baseIdx + 5].Int;
+      var (iconId, itemName, quantity, priceStr, slotIndex) = rows[i];
 
-      var isHQ = iconId >= 1000000;
+      var isHQ = ItemVariant.IsHqIcon(iconId);
       var priceDigits = new string(priceStr.Where(char.IsDigit).ToArray());
       if (!int.TryParse(priceDigits, out var pricePerUnit))
         continue;
@@ -186,7 +186,7 @@ internal static class GilTracker
 
     transaction.Commit();
 
-    // Whatever survived in previousAges disappeared from the sell list —
+    // Whatever survived in previousAges disappeared from the sell list -
     // stash for sale reconciliation (sold_after_days). Keyed per retainer;
     // replaced wholesale each snapshot so stale entries never accumulate.
     _recentDelistings[CurrentRetainerName] = previousAges;
@@ -211,7 +211,7 @@ internal static class GilTracker
 
   /// <summary>
   /// Listings that vanished in the latest snapshot per retainer, with their
-  /// first_seen — the sit-time evidence for sales reconciled right after.
+  /// first_seen - the sit-time evidence for sales reconciled right after.
   /// In-memory only: a restart between snapshot and reconcile just means
   /// sold_after_days stays null for that sale (evidence lost, never wrong).
   /// </summary>
@@ -223,22 +223,22 @@ internal static class GilTracker
   /// </summary>
   public static void FinalizeRun()
   {
-    if (GameSafe.PlayerGil() is not long playerGil)
+    if (Plugin.Game.PlayerGil() is not long playerGil)
     {
       Svc.Log.Warning("[GilTrack] InventoryManager unavailable at run end — skipping final snapshot");
       return;
     }
 
-    var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    var now = Plugin.Clock.UnixSeconds();
 
     // Gil snapshot → DB
     var snapshotId = GilStorage.InsertGilSnapshot(now, playerGil, "pinch_run");
-    foreach (var (name, gil) in GameSafe.RetainerBalances())
+    foreach (var (name, gil) in Plugin.Game.RetainerBalances())
       GilStorage.InsertRetainerSnapshot(snapshotId, name, gil);
 
     // Market snapshot → DB (post-adjustment values from RecordFinalPrice)
     var avgAgeDays = _runListings.Count > 0
-        ? _runListings.Average(l => (now - l.FirstSeenTimestamp) / 86400.0)
+        ? _runListings.Average(l => (now - l.FirstSeenTimestamp) / (double)Durations.DaySeconds)
         : 0.0;
     GilStorage.InsertMarketSnapshot(now, _finalItemCount, _finalListingValue, avgAgeDays, _runSource);
 
@@ -256,9 +256,9 @@ internal static class GilTracker
   /// </summary>
   public static void TakeBalanceSnapshot(string source)
   {
-    if (GameSafe.PlayerGil() is not long playerGil) return;
+    if (Plugin.Game.PlayerGil() is not long playerGil) return;
 
-    var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    var now = Plugin.Clock.UnixSeconds();
 
     // Dedup: skip if last snapshot < 60s ago and balance unchanged
     var last = GilStorage.GetLatestPlayerGilAndTimestamp();
@@ -274,7 +274,8 @@ internal static class GilTracker
   // --- Sale History Processing (called from hook) ---
 
   /// <summary>
-  /// Process sale history entries from the RetainerHistory hook.
+  /// Process sale history entries from the RetainerHistory hook, or a recorded hand-off a
+  /// replay hands back at its place (Debug-only: <c>RoundReplayHost.HandOver</c>).
   /// For each entry:
   /// - If already finalized, drop any duplicate pending twin (chat-captured row
   ///   left orphaned by a race or prior bug) and move on.
@@ -283,32 +284,50 @@ internal static class GilTracker
   /// UpsertLastSalePrice runs on the non-skip paths since both produce authoritative
   /// unit_price + timestamp data.
   /// </summary>
-  public static void ProcessSaleHistory(List<RetainerHistoryHook.RetainerHistoryData> entries, string retainerName)
+  public static void ProcessSaleHistory(IReadOnlyList<SaleHistoryEntry> entries, string retainerName)
   {
     var newCount = 0;
     var promotedCount = 0;
     var dedupedCount = 0;
+    // Dedupe is keyed on the sale (item, server second, quantity, gil) and excludes
+    // retainer_name because manual history reads carry a stale or blank name. Within
+    // one list, identical entries count separately so multi-stack buys at the same second book.
+    var seenInBatch = new Dictionary<(uint, uint, uint, long), int>();
+    var witnessRepeat = new Dictionary<(uint, uint, bool, uint, long, string), int>();
+    var receivedAt = Plugin.Clock.UnixSeconds();
+    var witnessed = 0;
 
     foreach (var entry in entries)
     {
-      // UnitPrice from the hook is the TOTAL sale price, not per-unit.
-      var totalGil = (long)entry.UnitPrice;
-      var realUnitPrice = entry.Quantity > 0 ? (int)(entry.UnitPrice / entry.Quantity) : (int)entry.UnitPrice;
+      // The game hands over the stack's TOTAL (its field is named a unit price); per-unit is derived here.
+      var totalGil = (long)entry.TotalGil;
+      var realUnitPrice = entry.Quantity > 0 ? (int)(entry.TotalGil / entry.Quantity) : (int)entry.TotalGil;
 
-      if (GilStorage.TransactionExists(entry.ItemID, entry.UnixTimeSeconds, retainerName))
+      // The raw feed FIRST, verbatim, before any reconciling opinion (V57). Whatever the
+      // book does with this entry, the packet is on record.
+      var wkey = (entry.ItemId, entry.SoldAt, entry.IsHq, entry.Quantity, totalGil, entry.Buyer);
+      var repeatNo = witnessRepeat.GetValueOrDefault(wkey);
+      witnessRepeat[wkey] = repeatNo + 1;
+      witnessed += GilStorage.InsertSaleWitness(receivedAt, entry.SoldAt, entry.ItemId, entry.IsHq,
+        (int)entry.Quantity, totalGil, entry.Buyer, retainerName, repeatNo);
+
+      var key = (entry.ItemId, entry.SoldAt, entry.Quantity, totalGil);
+      seenInBatch[key] = seenInBatch.GetValueOrDefault(key) + 1;
+      if (GilStorage.CountSaleRows(entry.ItemId, entry.SoldAt, (int)entry.Quantity, totalGil) >= seenInBatch[key])
       {
-        if (GilStorage.DeleteDuplicatePendingSale(entry.ItemID, (int)entry.Quantity, totalGil))
+        GilStorage.BackfillRetainerName(entry.ItemId, entry.SoldAt, (int)entry.Quantity, totalGil, retainerName);
+        if (GilStorage.DeleteDuplicatePendingSale(entry.ItemId, (int)entry.Quantity, totalGil))
           dedupedCount++;
         continue;
       }
 
       var promoted = GilStorage.TryPromotePendingSale(
-        entry.ItemID,
+        entry.ItemId,
         (int)entry.Quantity,
         totalGil,
-        (long)entry.UnixTimeSeconds,
+        (long)entry.SoldAt,
         retainerName,
-        entry.BuyerName);
+        entry.Buyer);
 
       if (promoted)
       {
@@ -316,19 +335,17 @@ internal static class GilTracker
       }
       else
       {
-        GilStorage.InsertTransaction(
-          (long)entry.UnixTimeSeconds,
-          "earned",
-          "retainer_sale",
-          totalGil,
-          entry.ItemID,
-          GetItemName(entry.ItemID),
-          GetItemCategory(entry.ItemID),
+        Seam.RetainerSale.BookFromHistory(
+          entry.ItemId,
+          GetItemName(entry.ItemId),
+          GetItemCategory(entry.ItemId),
           (int)entry.Quantity,
+          totalGil,
           realUnitPrice,
-          entry.IsHQ,
+          entry.IsHq,
+          entry.Buyer,
           retainerName,
-          entry.BuyerName);
+          (long)entry.SoldAt);
 
         newCount++;
       }
@@ -337,23 +354,23 @@ internal static class GilTracker
       // that just ran, its first_seen tells how long it sat before selling.
       int? soldAfterDays = null;
       if (_recentDelistings.TryGetValue(retainerName, out var delistings)
-          && delistings.TryGetValue((entry.ItemID, entry.IsHQ), out var firstSeen)
-          && (long)entry.UnixTimeSeconds >= firstSeen)
-        soldAfterDays = (int)(((long)entry.UnixTimeSeconds - firstSeen) / 86400);
+          && delistings.TryGetValue((entry.ItemId, entry.IsHq), out var firstSeen)
+          && (long)entry.SoldAt >= firstSeen)
+        soldAfterDays = Durations.WholeDays((long)entry.SoldAt - firstSeen);
 
-      GilStorage.UpsertLastSalePrice(entry.ItemID, entry.IsHQ, realUnitPrice, (long)entry.UnixTimeSeconds, soldAfterDays);
+      GilStorage.UpsertLastSalePrice(entry.ItemId, entry.IsHq, realUnitPrice, (long)entry.SoldAt, soldAfterDays);
 
-      // Outcome join (M4): a confirmed sale fills time-to-clear on the item's open
+      // Outcome join: a confirmed sale fills time-to-clear on the item's open
       // decision receipts and marks them cleared, and upgrades the item's own
       // market-events disappearance from pulled/observed to sold/confirmed. Same
       // certainty-tier discipline as the flag heal - a confirm is the only thing that
       // says "sold"; foreign rows never move. Best-effort: a storage hiccup here must
       // not drop the sale that already recorded above.
-      try { GilStorage.FillReceiptOutcomeOnSale(entry.ItemID, entry.IsHQ, (long)entry.UnixTimeSeconds, retainerName); }
-      catch (Exception ex) { Svc.Log.Warning($"[Receipt] Outcome join failed for {entry.ItemID}: {ex.Message}"); }
+      try { GilStorage.FillReceiptOutcomeOnSale(entry.ItemId, entry.IsHq, (long)entry.SoldAt, retainerName); }
+      catch (Exception ex) { Svc.Log.Warning($"[Receipt] Outcome join failed for {entry.ItemId}: {ex.Message}"); }
     }
 
-    if (newCount > 0 || promotedCount > 0 || dedupedCount > 0)
-      Svc.Log.Info($"[GilTrack] {newCount} new / {promotedCount} reconciled / {dedupedCount} deduped sale(s) from {retainerName}");
+    if (newCount > 0 || promotedCount > 0 || dedupedCount > 0 || witnessed > 0)
+      Svc.Log.Info($"[GilTrack] {newCount} new / {promotedCount} reconciled / {dedupedCount} deduped sale(s) from {retainerName}; {witnessed} new witness row(s) of {entries.Count}");
   }
 }

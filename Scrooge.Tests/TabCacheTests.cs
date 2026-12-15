@@ -19,18 +19,12 @@ namespace Scrooge.Tests;
 /// </summary>
 public class TabCacheTests
 {
-  private sealed class FakeClock
-  {
-    internal DateTime Now = new(2026, 8, 16, 12, 0, 0, DateTimeKind.Utc);
-    internal void Advance(TimeSpan by) => Now += by;
-  }
-
   [Fact]
   public void TheQueryDoesNotRun_UntilSomebodyAsks()
   {
     var loads = 0;
-    var clock = new FakeClock();
-    _ = new TabCache<int>(() => ++loads, TabCache.Tab, () => clock.Now);
+    var clock = new FakeClock(new DateTimeOffset(2026, 8, 16, 12, 0, 0, TimeSpan.Zero));
+    _ = new TabCache<int>(() => ++loads, TabCache.Tab, clock);
 
     Assert.Equal(0, loads);
   }
@@ -39,8 +33,8 @@ public class TabCacheTests
   public void RepeatedFrames_ShareOneQuery()
   {
     var loads = 0;
-    var clock = new FakeClock();
-    var cache = new TabCache<int>(() => ++loads, TabCache.Tab, () => clock.Now);
+    var clock = new FakeClock(new DateTimeOffset(2026, 8, 16, 12, 0, 0, TimeSpan.Zero));
+    var cache = new TabCache<int>(() => ++loads, TabCache.Tab, clock);
 
     for (var frame = 0; frame < 100; frame++)
       Assert.Equal(1, cache.Get());
@@ -52,8 +46,8 @@ public class TabCacheTests
   public void PastTheTtl_TheAnswerIsAskedAgain()
   {
     var loads = 0;
-    var clock = new FakeClock();
-    var cache = new TabCache<int>(() => ++loads, TabCache.Tab, () => clock.Now);
+    var clock = new FakeClock(new DateTimeOffset(2026, 8, 16, 12, 0, 0, TimeSpan.Zero));
+    var cache = new TabCache<int>(() => ++loads, TabCache.Tab, clock);
 
     Assert.Equal(1, cache.Get());
     clock.Advance(TabCache.Tab);          // exactly at the edge is still fresh
@@ -66,8 +60,8 @@ public class TabCacheTests
   public void Invalidate_DoesNotWaitOutTheWindow()
   {
     var loads = 0;
-    var clock = new FakeClock();
-    var cache = new TabCache<int>(() => ++loads, TabCache.Tab, () => clock.Now);
+    var clock = new FakeClock(new DateTimeOffset(2026, 8, 16, 12, 0, 0, TimeSpan.Zero));
+    var cache = new TabCache<int>(() => ++loads, TabCache.Tab, clock);
 
     Assert.Equal(1, cache.Get());
     cache.Invalidate(); // the player turned the page
@@ -78,8 +72,8 @@ public class TabCacheTests
   public void AnOnDemandCache_NeverExpiresOnItsOwn()
   {
     var loads = 0;
-    var clock = new FakeClock();
-    var cache = new TabCache<int>(() => ++loads, TabCache.OnDemand, () => clock.Now);
+    var clock = new FakeClock(new DateTimeOffset(2026, 8, 16, 12, 0, 0, TimeSpan.Zero));
+    var cache = new TabCache<int>(() => ++loads, TabCache.OnDemand, clock);
 
     Assert.Equal(1, cache.Get());
     clock.Advance(TimeSpan.FromDays(3650));
@@ -96,8 +90,8 @@ public class TabCacheTests
     // that treated null as "not loaded" would re-run that scan every single frame -
     // exactly the bill this class exists to stop paying.
     var loads = 0;
-    var clock = new FakeClock();
-    var cache = new TabCache<long?>(() => { loads++; return null; }, TabCache.Tab, () => clock.Now);
+    var clock = new FakeClock(new DateTimeOffset(2026, 8, 16, 12, 0, 0, TimeSpan.Zero));
+    var cache = new TabCache<long?>(() => { loads++; return null; }, TabCache.Tab, clock);
 
     Assert.Null(cache.Get());
     Assert.Null(cache.Get());
@@ -107,13 +101,13 @@ public class TabCacheTests
   [Fact]
   public void LoadedAt_ReportsTheClockTheAnswerWasTakenAt()
   {
-    var clock = new FakeClock();
-    var cache = new TabCache<int>(() => 1, TabCache.Tab, () => clock.Now);
+    var clock = new FakeClock(new DateTimeOffset(2026, 8, 16, 12, 0, 0, TimeSpan.Zero));
+    var cache = new TabCache<int>(() => 1, TabCache.Tab, clock);
 
     Assert.False(cache.HasValue);
     Assert.Equal(DateTime.MinValue, cache.LoadedAt);
 
-    var at = clock.Now;
+    var at = clock.UtcDateTime();
     cache.Get();
 
     Assert.True(cache.HasValue);

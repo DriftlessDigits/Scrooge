@@ -1,10 +1,7 @@
 using Dalamud.Game.Addon.Lifecycle;
 using Dalamud.Game.Addon.Lifecycle.AddonArgTypes;
-using ECommons;
 using ECommons.Automation.LegacyTaskManager;
 using ECommons.DalamudServices;
-using ECommons.UIHelpers.AddonMasterImplementations;
-using FFXIVClientStructs.FFXIV.Component.GUI;
 using System;
 using System.Collections.Generic;
 
@@ -46,21 +43,11 @@ internal sealed class PinchRunExecutor : IDisposable
   private readonly Func<int, int> _applyJitter;
 
   /// <summary>
-  /// Wedge watchdog for the plain pinch (shake finding SF1, 2026-08-12): the ECommons
-  /// TaskManager's TimeLimitMS clears its queue WITHOUT telling us - the 23:05 pinch
-  /// died 3 items into 102 and nothing reported, so the round sailed on over an
-  /// unpinched board.
-  ///
-  /// <para>The pinch was the one executor with no flag AND no watchdog, because its
-  /// only "running" state IS the queue the timeout just emptied. So its liveness is
-  /// read off the run itself: a live pinch's queue is never empty (every step through
-  /// EndRunLog is enqueued up front, and EndRunLog nulls CurrentRun from inside its
-  /// own task), which makes a plain-pinch CurrentRun over an idle TaskManager mean the
-  /// queue died and nothing else. Standing runs are excluded - they are a pinch by
-  /// pricing mode, not by errand, and their own orchestrator watches them.</para>
-  ///
-  /// <para>Armed at pinch start; it retires itself the moment the run ends by any door
-  /// (completion, button cancel, Draw catch - all of them null CurrentRun).</para>
+  /// Stall watchdog for plain Pinch runs. <see cref="TaskManager"/> clears its queue on
+  /// <c>TimeLimitMS</c> without notifying callers, and plain Pinch has no separate running
+  /// flag beyond <c>Plugin.CurrentRun</c>; finding an active non-standing Pinch run while
+  /// <c>_taskManager.IsBusy</c> is false indicates the queue timed out and invokes
+  /// <see cref="OnPinchWedged"/>. Standing runs are monitored by their own orchestrator.
   /// </summary>
   private readonly QueueWedgeWatchdog _wedge;
 
@@ -76,36 +63,25 @@ internal sealed class PinchRunExecutor : IDisposable
       isBusy: () => _taskManager.IsBusy,
       onWedged: OnPinchWedged);
 
-    // NAMED, NOT PROMISCUOUS (ruled 2026-08-23): unfiltered, this fired on EVERY
-    // addon's PostSetup - held SHIFT plus any window opening sent the idle queue on
-    // a ~10s dead errand (ClickComparePrice with no sell panel to click). The handler
-    // was always written for the sell-price panel; now the subscription says so.
-    Svc.AddonLifecycle.RegisterListener(AddonEvent.PostSetup, "RetainerSell", RetainerSellPostSetup);
+    // Scope PostSetup listener specifically to RetainerSell so unrelated addon loads
+    // never trigger hotkey pricing attempts.
+    LiveActor.WatchSellPanel(RetainerSellPostSetup);
   }
 
   public void Dispose()
   {
     _wedge.Disarm();
-    Svc.AddonLifecycle.UnregisterListener(AddonEvent.PostSetup, "RetainerSell", RetainerSellPostSetup);
+    LiveActor.StopWatchingSellPanel(RetainerSellPostSetup);
   }
 
   /// <summary>Whether the pinch task chain is mid-flight (round deck's busy gate).</summary>
   internal bool Busy => _taskManager.IsBusy;
 
   /// <summary>
-  /// The pinch's refusal, said once - the instant path and the grace window's expiry
-  /// both end here.
-  ///
-  /// <para>A REFUSAL IS A RUN THAT ENDED (07-26). The pinch is the round's FIRST stage,
-  /// marked done the moment it fires; a refusal nobody reported left the round walking
-  /// straight past the board to the melt with nothing pinched and nothing said. It now
-  /// reports exactly like the bell run's RefuseList, so the round halts and the rail
-  /// names the gap.</para>
-  ///
-  /// <para><b>The player's press is untouched.</b> Outside a round this is a human
-  /// leaning on the overlay button, and the pinch has ALWAYS no-opped silently there -
-  /// there is no round to halt and no run he asked to be told about.
-  /// <see cref="GracePlan.ShouldReport"/> is the one place that distinction lives.</para>
+  /// Handles Pinch refusal for both immediate gate failure and grace-window expiry.
+  /// Reports to chat and <see cref="RunFlow"/> inside an active Round so the Round halts
+  /// cleanly; outside a Round (<see cref="GracePlan.ShouldReport"/> is false), remains a
+  /// silent no-op on manual overlay presses.
   /// </summary>
   private static void RefusePinch(SpineEvaluation eval, bool playerPressed)
   {
@@ -136,11 +112,8 @@ internal sealed class PinchRunExecutor : IDisposable
     var eval = SpineEvaluator.Evaluate(PinchExpected, ReadPinchState());
     if (!eval.CanFire)
     {
-      // The stage-boundary grace (2026-07-26). The pinch is the round's FIRST stage
-      // and it fires the moment the roster opens - which is exactly the moment
-      // AutoRetainer is most likely to be mid-summon and the roster least likely to
-      // be ready. Wait the window out inside a round; outside one this is a human's
-      // overlay press and the silent no-op is unchanged.
+      // Inside a Round, wait through AutoFireGraceMs for AutoRetainer/UI summon settle;
+      // manual overlay clicks outside a Round fail silently.
       if (GracePlan.ShouldWaitOut(eval, playerPressed)
           && SpineGrace.Hold("the retainer roster", GracePlan.AutoFireGraceMs,
                met: () => SpineEvaluator.Evaluate(PinchExpected, ReadPinchState()).CanFire,
@@ -152,25 +125,20 @@ internal sealed class PinchRunExecutor : IDisposable
       return;
     }
 
-    if (GenericHelpers.TryGetAddonByName<AtkUnitBase>("RetainerList", out var addon) && GenericHelpers.IsAddonReady(addon))
+    if (LiveGame.TryGetReadyWindow("RetainerList", out var addon))
     {
       // Auto-dismiss the "Talk" dialog that appears when opening each retainer
-      Svc.AddonLifecycle.RegisterListener(AddonEvent.PostSetup, "Talk", SkipRetainerDialog);
-      Svc.AddonLifecycle.RegisterListener(AddonEvent.PostUpdate, "Talk", SkipRetainerDialog);
+      LiveActor.SkipChatter(LiveActor.PinchHostQueue, () => _taskManager.IsBusy);
 
       // we cache the number of retainers because AddonMaster will be disposed once the RetainerList addon is closed.
-      var retainerList = new AddonMaster.RetainerList(addon);
-      var retainers = retainerList.Retainers;
+      var retainers = LiveGame.RetainerListEntries(addon);
       var num = retainers.Length;
 
       // Check if all are disabled (sentinel present)
-      bool allDisabled = Plugin.Configuration.EnabledRetainerNames.Contains(Configuration.ALL_DISABLED_SENTINEL);
+      bool allDisabled = Plugin.Configuration.AreAllRetainersDisabled();
 
-      // If all are disabled, skip all retainers and notify user. A REFUSAL IS A RUN
-      // THAT ENDED (07-26): inside a round this must report like every other refusal,
-      // or the fired stage waits forever on a completion that is never coming (SF2's
-      // in-flight latch holds the flow until the stage speaks). The player's own
-      // press keeps the historical chat line and nothing more.
+      // All retainers disabled: notify chat, and inside a Round report failure to RunFlow
+      // so the in-flight stage never hangs waiting for a completion.
       if (allDisabled)
       {
         Communicator.PrintAllRetainersDisabled();
@@ -180,45 +148,39 @@ internal sealed class PinchRunExecutor : IDisposable
       }
 
       _pricing.ClearState();
-      Plugin.CurrentRun = new RunData { Mode = RunMode.Pinch };
-      Plugin.Ledger.StartNewRun();
+      RunCoordinator.Begin(new RunData { Mode = RunMode.Pinch });
       GilTracker.StartRun();
 
-      // Vendor rider (WALK unit 3): snapshot the unanimous Pull & Vendor rows now,
-      // grouped by retainer, and drain each retainer's set inside its own visit
-      // below. The snapshot arms its own buyback-dismiss listener when rows ride.
+      // Snapshot unanimous Pull & Vendor rider rows grouped by retainer so each
+      // retainer visit drains its own vendor items inline.
       _rider.Snapshot();
-
-      // If no retainers are explicitly enabled, enable all by default
-      bool allEnabled = Plugin.Configuration.EnabledRetainerNames.Count == 0;
 
       // Pre-calculate total items from RetainerList addon AtkValues
       // Layout: base offset 3, 10 values per retainer, offset 6 = "Selling X items" text
       // See: RetainerList Addon - AtkValue Map.md
       int preRunTotal = 0;
-      // Fleet capacity, banked from the SAME roster read (gate 9b): every
-      // retainer counts here - a disabled retainer's slots are still slots the
-      // hawk could fill, so the capacity walk ignores the pinch filter.
+      // Count free sell slots across the whole fleet (including disabled retainers)
+      // because Hawk listing can use any retainer with open slots.
       int fleetFree = 0;
       for (int i = 0; i < num; i++)
       {
         var retainerName = retainers[i].Name;
-        var selling = GameNavigation.GetRetainerListingCount(addon, i);
+        var selling = LiveGame.GetRetainerListingCount(addon, i);
         fleetFree += 20 - selling;
-        if (!allEnabled && !Plugin.Configuration.EnabledRetainerNames.Contains(retainerName))
+        if (!Plugin.Configuration.IsRetainerEnabled(retainerName))
           continue;
 
         preRunTotal += selling;
       }
-      Plugin.Ledger.SetTotalItems(preRunTotal);
-      FleetCapacity.Observe(fleetFree, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+      Plugin.RunLog.SetTotalItems(preRunTotal);
+      FleetCapacity.Observe(fleetFree, Plugin.Clock.UnixSeconds());
 
       for (int i = 0; i < num; i++)
       {
         var retainerName = retainers[i].Name;
 
         // Skip retainers that are excluded in configuration
-        if (!allEnabled && !Plugin.Configuration.EnabledRetainerNames.Contains(retainerName))
+        if (!Plugin.Configuration.IsRetainerEnabled(retainerName))
         {
           Svc.Log.Debug($"Skipping retainer '{retainerName}' (excluded by user configuration)");
           continue;
@@ -229,15 +191,12 @@ internal sealed class PinchRunExecutor : IDisposable
       _taskManager.Enqueue(RemoveTalkAddonListeners);
       _taskManager.Enqueue(() => { _rider.Cleanup(); return true; }, "RiderCleanup");
       _taskManager.Enqueue(() => {
-        Plugin.Ledger.EndRun();
         var pinched = Plugin.CurrentRun;
+        RunCoordinator.Complete(pinched);
         Plugin.CurrentRun = null;
         GilTracker.FinalizeRun();
-        // No flash here (ruled 08-15): the completion handler owns the taskbar -
-        // it flashes standalone runs and stays quiet when the round will chain.
-        // The board was just re-read end to end - this is the ground truth the
-        // Ledger's header, its listings, and the standing book all resync to. The
-        // run rides along so the rail can say how much it read (RunFacts).
+        // Taskbar flash is owned by the completion handler (flashes standalone runs, quiet on chained Rounds).
+        // End-to-end sell-list reads resync Ledger headers, listings, and standing state.
         RunFlow.ReportDone(RunKind.Pinch, pinched);
         return true;
       }, "EndRunLog");
@@ -255,13 +214,13 @@ internal sealed class PinchRunExecutor : IDisposable
   private void EnqueueSingleRetainer(int index, string retainerName)
   {
     _taskManager.Enqueue(() => GameNavigation.ClickRetainer(index), $"ClickRetainer{index}");
-    _taskManager.DelayNext(100);
-    _taskManager.Enqueue(GameNavigation.ClickSellItems, $"ClickSellItems{index}");
-    _taskManager.DelayNext(500);
+    _taskManager.DelayNext(Pacing.Click());
+    _taskManager.Enqueue(LiveActor.ClickSellItems, $"ClickSellItems{index}");
+    _taskManager.DelayNext(Pacing.Panel());
 
     // Gil tracking: set retainer context and snapshot all listings from the sell list
     _taskManager.Enqueue(() => {
-      var name = GameSafe.ActiveRetainerName();
+      var name = Plugin.Game.ActiveRetainerName();
       if (name == null)
       {
         Svc.Log.Warning("[GilTrack] Couldn't read active retainer — skipping listing snapshot");
@@ -273,26 +232,23 @@ internal sealed class PinchRunExecutor : IDisposable
     }, $"SnapshotListings{index}");
 
     _taskManager.Enqueue(() => EnqueueAllRetainerItems(InsertSingleItem, true), $"EnqueueAllRetainerItems{index}");
-    _taskManager.DelayNext(500);
+    _taskManager.DelayNext(Pacing.Panel());
 
-    // Vendor rider: with the sell list still open and the reprice pass done, pull
-    // and vendor this retainer's unanimous Pull & Vendor rows (WALK unit 3). Same
-    // window, same retainer - no separate errand. Dispatched (not pre-built)
-    // because the reprice pass inserts its steps at runtime; the dispatch inserts
-    // the rider's steps ahead of the close below, so they run while the list is up.
+    // Dispatch this retainer's Pull & Vendor rider items while the sell list is open,
+    // inserting its tasks immediately ahead of closing the sell list.
     _taskManager.Enqueue(() => { _rider.Dispatch(retainerName); return true; }, $"RiderDispatch{index}");
 
-    _taskManager.Enqueue(GameNavigation.CloseRetainerSellList, $"CloseRetainerSellList{index}");
-    _taskManager.DelayNext(100);
+    _taskManager.Enqueue(LiveActor.CloseRetainerSellList, $"CloseRetainerSellList{index}");
+    _taskManager.DelayNext(Pacing.Click());
 
     // Gil tracking: view sale history to capture sales via hook
-    _taskManager.Enqueue(GameNavigation.ClickSaleHistory, $"ClickSaleHistory{index}");
-    _taskManager.DelayNext(1500); // wait for server response + hook to fire
-    _taskManager.Enqueue(GameNavigation.CloseSaleHistory, $"CloseSaleHistory{index}");
-    _taskManager.DelayNext(100);
+    _taskManager.Enqueue(LiveActor.ClickSaleHistory, $"ClickSaleHistory{index}");
+    _taskManager.DelayNext(Pacing.Settle(1500)); // wait for server response + hook to fire
+    _taskManager.Enqueue(LiveActor.CloseSaleHistory, $"CloseSaleHistory{index}");
+    _taskManager.DelayNext(Pacing.Click());
 
-    _taskManager.Enqueue(GameNavigation.CloseRetainer, $"CloseRetainer{index}");
-    _taskManager.DelayNext(100);
+    _taskManager.Enqueue(LiveActor.CloseRetainer, $"CloseRetainer{index}");
+    _taskManager.DelayNext(Pacing.Click());
   }
 
   /// <summary>
@@ -304,9 +260,16 @@ internal sealed class PinchRunExecutor : IDisposable
     if (_taskManager.IsBusy)
       return;
 
-    // Read before mutating any run state — fail closed if the retainer
+    Plugin.Accountant.EnsureRoundRestored();
+    if (Plugin.CurrentRun != null || Plugin.Accountant.RoundLive)
+    {
+      Svc.Chat.PrintError("[Scrooge] A Round or run is already active - finish or cancel it first.");
+      return;
+    }
+
+    // Read before mutating any run state - fail closed if the retainer
     // can't be resolved (avoids a half-started run).
-    var retainerName = GameSafe.ActiveRetainerName();
+    var retainerName = Plugin.Game.ActiveRetainerName();
     if (retainerName == null)
     {
       Svc.Chat.PrintError("[Scrooge] Couldn't read the active retainer — try reopening the sell list.");
@@ -314,15 +277,14 @@ internal sealed class PinchRunExecutor : IDisposable
     }
 
     _pricing.ClearState();
-    Plugin.CurrentRun = new RunData { Mode = RunMode.Pinch };
-    Plugin.Ledger.StartNewRun();
+    RunCoordinator.Begin(new RunData { Mode = RunMode.Pinch });
 
     // Get total items from the sell list
-    if (GameSafe.RetainerSellListLength() is int totalItems)
-      Plugin.Ledger.SetTotalItems(totalItems);
+    if (LiveGame.RetainerSellListLength() is int totalItems)
+      Plugin.RunLog.SetTotalItems(totalItems);
 
     // Set retainer name for log grouping (ClickRetainer doesn't fire for single-retainer runs)
-    Plugin.Ledger.SetCurrentRetainer(retainerName);
+    Plugin.RunLog.SetCurrentRetainer(retainerName);
 
     // Gil tracking: start run, set retainer, snapshot
     GilTracker.StartRun(retainerName);
@@ -332,21 +294,21 @@ internal sealed class PinchRunExecutor : IDisposable
     EnqueueAllRetainerItems(EnqueueSingleItem, false);
 
     // Gil tracking: close sell list → view sale history → reopen sell list
-    _taskManager.Enqueue(GameNavigation.CloseRetainerSellList, "GilTrack_CloseSellList");
-    _taskManager.DelayNext(100);
-    _taskManager.Enqueue(GameNavigation.ClickSaleHistory, "GilTrack_ClickSaleHistory");
-    _taskManager.DelayNext(1500);
-    _taskManager.Enqueue(GameNavigation.CloseSaleHistory, "GilTrack_CloseSaleHistory");
-    _taskManager.DelayNext(100);
-    _taskManager.Enqueue(GameNavigation.ClickSellItems, "GilTrack_ReopenSellList");
-    _taskManager.DelayNext(100);
+    _taskManager.Enqueue(LiveActor.CloseRetainerSellList, "GilTrack_CloseSellList");
+    _taskManager.DelayNext(Pacing.Click());
+    _taskManager.Enqueue(LiveActor.ClickSaleHistory, "GilTrack_ClickSaleHistory");
+    _taskManager.DelayNext(Pacing.Settle(1500));
+    _taskManager.Enqueue(LiveActor.CloseSaleHistory, "GilTrack_CloseSaleHistory");
+    _taskManager.DelayNext(Pacing.Click());
+    _taskManager.Enqueue(LiveActor.ClickSellItems, "GilTrack_ReopenSellList");
+    _taskManager.DelayNext(Pacing.Click());
 
     _taskManager.Enqueue(() => {
-      Plugin.Ledger.EndRun();
       var pinched = Plugin.CurrentRun;
+      RunCoordinator.Complete(pinched);
       Plugin.CurrentRun = null;
       GilTracker.FinalizeRun();
-      // No flash here (ruled 08-15) - the completion handler owns the taskbar.
+      // Taskbar flash is owned by the completion handler.
       RunFlow.ReportDone(RunKind.Pinch, pinched);
       return true;
     }, "EndRunLog");
@@ -361,27 +323,24 @@ internal sealed class PinchRunExecutor : IDisposable
       "[Scrooge] Pinch stopped early - a step timed out and its queue died. Run closed; items already pinched kept their new prices.");
     RemoveTalkAddonListeners();
     _rider.Cleanup();
-    Plugin.Ledger.CancelRun();
     var died = Plugin.CurrentRun;
+    RunCoordinator.Cancel(died);
     Plugin.CurrentRun = null;
     RunFlow.ReportDied(RunKind.Pinch, "a step timed out and the task queue died", died);
   }
 
   /// <summary>
-  /// Cancels a live pinch run: queue dropped, listeners and riders torn down, the
-  /// death reported with the facts the run had banked. ONE definition for the
-  /// overlay's Cancel button and the round's Abandon (SF3-N: on 08-12 an abandoned
-  /// round's pinch kept walking the boards for minutes after its round was gone).
-  /// The run hands over its facts before it is torn down (RunFacts) - a cancel
-  /// halfway through a board pass still processed everything up to the press.
+  /// Cancels an active Pinch run: aborts the shared task queue, removes listeners and
+  /// rider state, clears <c>Plugin.CurrentRun</c>, and reports cancellation with the facts
+  /// accumulated so far. Shared by overlay cancel and Round abandon.
   /// </summary>
   internal void CancelPinchRun(string reason)
   {
     _taskManager.Abort();
     RemoveTalkAddonListeners();
     _rider.Cleanup();
-    Plugin.Ledger.CancelRun();
     var cancelled = Plugin.CurrentRun;
+    RunCoordinator.Cancel(cancelled);
     Plugin.CurrentRun = null;
     RunFlow.ReportDied(RunKind.Pinch, reason, cancelled);
   }
@@ -391,7 +350,7 @@ internal sealed class PinchRunExecutor : IDisposable
   /// <param name="reverseOrder">If true, process items bottom-to-top (needed for Insert-based queuing).</param>
   private bool? EnqueueAllRetainerItems(Action<int> enqueueFunc, bool reverseOrder)
   {
-    if (GameSafe.RetainerSellListLength() is int num)
+    if (LiveGame.RetainerSellListLength() is int num)
     {
       if (reverseOrder)
       {
@@ -418,17 +377,12 @@ internal sealed class PinchRunExecutor : IDisposable
   private void EnqueueSingleItem(int index)
   {
     _taskManager.Enqueue(() => { if (Plugin.CurrentRun != null) Plugin.CurrentRun.CurrentItem = new PricingItem { SlotIndex = index }; return true; }, $"InitItem{index}");
-    _taskManager.Enqueue(() => GameNavigation.OpenItemContextMenu(index), $"OpenItemContextMenu{index}");
-    _taskManager.DelayNext(100);
+    _taskManager.Enqueue(() => LiveActor.OpenItemContextMenu(index), $"OpenItemContextMenu{index}");
+    _taskManager.DelayNext(Pacing.Click());
     _taskManager.Enqueue(RetainerPanelActions.ClickAdjustPrice, $"ClickAdjustPrice{index}");
-    _taskManager.DelayNext(100);
-    // Ask the board and wait for the WHOLE of it: DelayMB -> ClickComparePrice ->
-    // four escalating await windows, re-firing the request between them, before
-    // SetNewPrice holds on a genuine no-response. Each window early-outs the instant
-    // data lands. Spelled once, in BoardReadLadder - the pinch used to hand-roll it
-    // here and again in InsertSingleItem, which was three copies of one chain and
-    // three places for a window count to drift. The task names are unchanged: the
-    // pinch's naming rides in as Labels.ForIndex.
+    _taskManager.DelayNext(Pacing.Click());
+    // Enqueue the shared BoardReadLadder sequence (DelayMB -> ClickComparePrice ->
+    // escalating await windows with retries) using index-scoped task labels.
     _pricing.Board.EnqueueBoardRead(BoardReadLadder.Labels.ForIndex(index));
     _taskManager.Enqueue(_pricing.SetNewPrice, $"SetNewPrice{index}");
   }
@@ -446,51 +400,31 @@ internal sealed class PinchRunExecutor : IDisposable
     // back - the ladder emits its steps in reverse so they come out in order. Same
     // Labels, so the task names are byte-identical to the enqueue path's.
     _pricing.Board.InsertBoardRead(BoardReadLadder.Labels.ForIndex(index));
-    _taskManager.InsertDelayNext(100);
+    _taskManager.InsertDelayNext(Pacing.Click());
     _taskManager.Insert(RetainerPanelActions.ClickAdjustPrice, $"ClickAdjustPrice{index}");
-    _taskManager.InsertDelayNext(100);
-    _taskManager.Insert(() => GameNavigation.OpenItemContextMenu(index), $"OpenItemContextMenu{index}");
+    _taskManager.InsertDelayNext(Pacing.Click());
+    _taskManager.Insert(() => LiveActor.OpenItemContextMenu(index), $"OpenItemContextMenu{index}");
     _taskManager.Insert(() => { if (Plugin.CurrentRun != null) Plugin.CurrentRun.CurrentItem = new PricingItem { SlotIndex = index }; return true; }, $"InitItem{index}");
   }
 
   /// <summary>
-  /// Auto-clicks the retainer greeting dialog. Handed to the bell and recon
-  /// orchestrators too - all three walk retainers, and all three meet the same Talk
-  /// window on the way in.
-  /// </summary>
-  internal unsafe void SkipRetainerDialog(AddonEvent type, AddonArgs args)
-  {
-    // fallback for when something was improperly cleaned up
-    if (!_taskManager.IsBusy)
-      RemoveTalkAddonListeners();
-    else
-    {
-      if (((AtkUnitBase*)args.Addon.Address)->IsVisible)
-        new AddonMaster.Talk(args.Addon).Click();
-    }
-  }
-
-  /// <summary>
-  /// Triggered when posting a new item to the MB. If the post-pinch hotkey
-  /// is held, automatically fetches the lowest price and undercuts it.
+  /// Triggered when posting a new item to the MB. If the Post'n'Pinch hotkey
+  /// is held, creates a transient pricing request and runs the full board-read
+  /// retry ladder and lane-pricing pipeline.
   /// </summary>
   private void RetainerSellPostSetup(AddonEvent type, AddonArgs args)
   {
-    if (_taskManager.IsBusy)
+    if (_taskManager.IsBusy || Plugin.CurrentRun != null)
       return;
 
     if (Plugin.Configuration.EnablePostPinchkey && Plugin.KeyState[Plugin.Configuration.PostPinchKey])
     {
-      _taskManager.Enqueue(_pricing.Board.ClickComparePrice, $"ClickComparePricePosted");
-      _taskManager.DelayNext(_applyJitter(Configuration.MarketBoardKeepOpenMS));
-      _taskManager.Enqueue(_pricing.SetNewPrice, $"SetNewPricePosted");
+      _pricing.BeginHotkeyItem();
+      _pricing.Board.EnqueueBoardRead(BoardReadLadder.Labels.ForRun("PostPinch", "Posted"));
+      _taskManager.Enqueue(_pricing.SetNewPrice, "SetNewPricePosted");
     }
   }
 
-  /// <summary>Drops the Talk-dialog listeners. Shared with the bell and recon runs.</summary>
-  internal void RemoveTalkAddonListeners()
-  {
-    Svc.AddonLifecycle.UnregisterListener(AddonEvent.PostSetup, "Talk", SkipRetainerDialog);
-    Svc.AddonLifecycle.UnregisterListener(AddonEvent.PostUpdate, "Talk", SkipRetainerDialog);
-  }
+  /// <summary>Drops the pinch host queue's hold on the greeting skip (the Actor's one copy).</summary>
+  internal void RemoveTalkAddonListeners() => LiveActor.StopSkippingChatter(LiveActor.PinchHostQueue);
 }

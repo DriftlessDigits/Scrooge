@@ -3,12 +3,9 @@ using System.Collections.Generic;
 namespace Scrooge;
 
 /// <summary>
-/// THE ONE HOME for the routing knobs' factory defaults (3.1 sweep). The
-/// Configuration properties (the player's pegs) and the RoutingConfig record
-/// (the pure per-batch snapshot) both initialize from these consts, so the two
-/// sides cannot drift apart - the LocalSaleStaleDays fossil below is the
-/// hazard class this removes: a record default nobody copied, behaving
-/// correctly only by omission.
+/// Single source of truth for routing knob defaults. Both <c>Configuration</c>
+/// (player settings) and <see cref="RoutingConfig"/> (per-batch snapshot) initialize
+/// from these constants so defaults cannot drift apart.
 /// </summary>
 internal static class RoutingDefaults
 {
@@ -24,54 +21,35 @@ internal static class RoutingDefaults
 /// <summary>
 /// The routing thresholds as plain data, snapshotted once per batch from
 /// Configuration by RoutingInputService.BeginBatch. The rules engine and the
-/// listing gate read ONLY this — it is what keeps them pure functions a test
-/// project can drive without Dalamud. Defaults come from
-/// <see cref="RoutingDefaults"/>, the same consts Configuration initializes
-/// from.
+/// listing gate read ONLY this - keeping them pure functions that tests can
+/// drive without Dalamud. Defaults come from <see cref="RoutingDefaults"/>.
 /// </summary>
 internal sealed record RoutingConfig
 {
   public int RoutingReviewBandPct { get; init; } = RoutingDefaults.ReviewBandPct;
-  /// <summary>Minimum DC-scope settled sales before community evidence counts (snapshot of LaneMinHistorySamples — same bar the lane uses).</summary>
+  /// <summary>Minimum DC-scope settled sales before community evidence counts (snapshot of LaneMinHistorySamples - same bar the lane uses).</summary>
   public int CommunityMinSamples { get; init; } = RoutingDefaults.MinHistorySamples;
-  // LocalSaleStaleDays used to sit here as an init property with a default of 14 that
-  // BeginBatch never copied - so the record default ALWAYS ran, against a field that
-  // did not exist on Configuration at all. It behaved correctly by accident, which is
-  // the worst kind of fossil: a knob-shaped thing nobody could set, defended by nothing
-  // but the omission that made it work. Promoted to an honest named constant on the
-  // rule that reads it (RoutingRules.LocalSaleSeniorityDays, 3b-8 / RULED B1.5b).
   public int VentureBandFull { get; init; } = RoutingDefaults.VentureBandFull;
-  // VentureBandLow/Panic are GONE (3.1 sweep) - paint-only fossils.
-  // VentureBandCruise ("around 2k is cruisin") retired with the saturation
-  // tilt (2026-08-05): the seal S-curve's continuous devaluation covers
-  // everything the projection tie-break did - and its 2k lives on as the
-  // curve's own center.
   /// <summary>
-  /// THE SEAL S-CURVE's anchors (Drift, 2026-08-05): at or below FullBelow, seals
-  /// score at full value; at or above ZeroAbove, at nothing; smoothstep between
-  /// (center = the midpoint, Drift's 2k pivot). Stock-anchored on purpose - Drift's
-  /// dial was always tokens, and the goal is a thermostat that keeps the
-  /// stockpile hovering near the center. See <see cref="SealRunway"/>.
+  /// Seal S-curve anchors: at or below FullBelow, seals score at full value; at or above
+  /// ZeroAbove, at nothing; smoothstep between (midpoint 2,000 tokens). Stock-anchored
+  /// to keep venture token reserves hovering near the midpoint. See <see cref="SealRunway"/>.
   /// </summary>
   public int SealCurveFullBelow { get; init; } = RoutingDefaults.SealCurveFullBelow;
-  /// <summary>The curve's melt line - see <see cref="SealCurveFullBelow"/>.</summary>
+  /// <summary>The curve's zero-value ceiling - see <see cref="SealCurveFullBelow"/>.</summary>
   public int SealCurveZeroAbove { get; init; } = RoutingDefaults.SealCurveZeroAbove;
   /// <summary>
-  /// What a skillup is WORTH in gil (Drift's iteration 07-18: price the skillup,
-  /// don't gate it). A skillup-eligible item's desynth candidate scores at least
-  /// this, then competes in the ordinary value comparison - "very-very-high gil
-  /// beats a skillup" becomes emergent instead of a special-case threshold, and
-  /// near-worth sales land in Review like any honest coin flip. Red is rarer
-  /// than yellow, so it is worth more.
+  /// Gil value assigned to a desynth skillup so skillup-eligible items compete
+  /// inside ordinary value comparisons rather than gating exits; very high market
+  /// prices still outbid skillups, and red is valued above yellow.
   /// </summary>
   public int SkillupWorthYellow { get; init; } = RoutingDefaults.SkillupWorthYellow;
   public int SkillupWorthRed { get; init; } = RoutingDefaults.SkillupWorthRed;
 
   /// <summary>
-  /// THE ONE FLOOR LAW at the router's door (ruled 2026-08-21). The rules engine asks
-  /// the same question the pinch asks - does the honest ask clear
-  /// <c>max(MinimumListingPrice, PriceFloor.For(mode, vendor))</c> - so the Ledger can
-  /// never propose a List exit the pinch would then refuse to write.
+  /// Price floor rule matching pinch pricing: asks must clear
+  /// <c>max(MinimumListingPrice, PriceFloor.For(mode, vendor))</c> so the router
+  /// never proposes a List exit the pinch would refuse to write.
   /// </summary>
   public PriceFloorMode FloorMode { get; init; } = PriceFloorMode.None;
 
@@ -83,29 +61,19 @@ internal sealed record RoutingConfig
 /// Batch-scoped context for routing evaluations: one DB pass for sales and
 /// melt values, one venture-stock read, one config snapshot. Build once per
 /// evaluation round (e.g. a Hawk window refresh), then Collect() per item is
-/// pure lookups. Pure data — no game or storage references.
+/// pure lookups. Pure data - no game or storage references.
 /// </summary>
 internal sealed class RoutingBatch
 {
-  /// <summary>
-  /// THE BOOK IS STILL NEW (ruled 08-22): too few banked settled sales AND too
-  /// few warmed almanac answers for silence to testify. One batch-level fact -
-  /// see <see cref="BoardConfidence.IsNewBook"/> for the epistemology. Default
-  /// false (experienced), which is also the fail-soft when the counts cannot be
-  /// read: a broken storage layer must not demote a mature install's verdicts.
-  /// </summary>
-  public bool BookIsNew { get; init; }
-
   public Dictionary<(uint ItemId, bool IsHq), (int Price, long Timestamp, int? SoldAfterDays)> LastSales { get; init; } = [];
   public Dictionary<(uint ItemId, bool IsHq), long> MeltValues { get; init; } = [];
   /// <summary>
-  /// The ilvl-banded melt prior (THE MELT PRIOR, 07-25), rolled up ONCE per batch
-  /// from the same yield rollup <see cref="MeltValues"/> is built from. Null when
-  /// the almanac was unreadable - no prior, and melt falls back to null exactly as
-  /// it did before. Per-item lookups against it are a dictionary hit.
+  /// Ilvl-banded melt prior rolled up once per batch from the same yield rollup
+  /// <see cref="MeltValues"/> is built from. Defaults to <see cref="MeltPriorTable.Empty"/>
+  /// so the built-in 16-band equipment baselines remain available when storage is unavailable or empty.
   /// </summary>
-  public MeltPriorTable? MeltPriors { get; init; }
-  /// <summary>Venture token stock, or null when the inventory read failed. The seal curve's one operand (and the tilt bands').</summary>
+  public MeltPriorTable MeltPriors { get; init; } = MeltPriorTable.Empty;
+  /// <summary>Venture token stock, or null when the inventory read failed (the seal S-curve's stock operand).</summary>
   public int? VentureStock { get; init; }
   /// <summary>Seals-to-gil rate for this batch: empirical (venture returns) when enough data exists, else the config placeholder.</summary>
   public int SealToGilRate { get; init; }
@@ -114,16 +82,17 @@ internal sealed class RoutingBatch
   /// <summary>The routing thresholds this batch evaluates under.</summary>
   public required RoutingConfig Rules { get; init; }
   /// <summary>
-  /// The batch's wall clock, unix seconds - stamped once by BeginBatch so every
-  /// item's sale-age reads against the same instant (and pure tests can pin it).
-  /// 0 = unstamped: ages read null and staleness never fires, the pre-SF-B2 shape.
+  /// The batch's wall clock, unix seconds - stamped once by BeginBatch off the one
+  /// clock so every item's sale-age reads against the same instant (and pure tests
+  /// can pin it). Required: a batch cannot be built without its time, and
+  /// RoutingInputService.Collect refuses one stamped 0.
   /// </summary>
-  public long NowUnix { get; init; }
+  public required long NowUnix { get; init; }
 }
 
 /// <summary>
 /// Protection flags read off the inventory slot + gearset module at scan time.
-/// Any set flag routes the item to Hold — never auto-routed.
+/// Any set flag routes the item to Hold - never auto-routed.
 /// </summary>
 internal readonly record struct ItemProtections(bool InGearset, bool Spiritbond100, bool HasMateria)
 {
@@ -142,7 +111,7 @@ internal readonly record struct ItemProtections(bool InGearset, bool Spiritbond1
 
 /// <summary>
 /// Everything the routing rules need to know about one item variant.
-/// Inputs only — no verdicts here. All evidence is local and free
+/// Inputs only - no verdicts here. All evidence is local and free
 /// (own sales, own yields, game sheets, player flags).
 /// </summary>
 internal sealed record RoutingItemInputs
@@ -153,14 +122,12 @@ internal sealed record RoutingItemInputs
   public string Name { get; init; } = "";
   public int Ilvl { get; init; }
   public bool IsEquipment { get; init; }
-  /// <summary>Has a market search category — can be listed at all. Untradable gear's only exits are melt/GC/vendor.</summary>
+  /// <summary>Has a market search category - can be listed at all. Untradable gear's only exits are melt/GC/vendor.</summary>
   public bool IsMarketable { get; init; }
   /// <summary>
-  /// The sheet's Desynth flag is non-zero — the item can be melted at all
-  /// (finding #18: current-tier raid gear carries a repair class but Desynth=0,
-  /// so it CANNOT desynth). The faithful melt-eligibility signal, independent of
-  /// whether any yield history exists yet. Closes the desynth exit for the
-  /// zero-exit test when false.
+  /// The sheet's Desynth flag is non-zero - the item can be melted (some gear carries
+  /// a repair class with Desynth=0 and cannot desynth). Remains independent of whether
+  /// yield history exists yet, and closes the desynth exit when false.
   /// </summary>
   public bool IsDesynthable { get; init; }
   public int VendorPrice { get; init; }
@@ -170,9 +137,8 @@ internal sealed record RoutingItemInputs
   public (int Price, long Timestamp, int? SoldAfterDays)? LastSale { get; init; }
   /// <summary>
   /// How many days ago that sale settled, against the batch's clock. Null when
-  /// there is no sale or the batch is unstamped. The community-veto gate reads
-  /// this (SF-B2): a sale past <see cref="RoutingRules.LocalSaleSeniorityDays"/> no
-  /// longer blocks the DC.
+  /// there is no sale or the batch is unstamped. Narration context only: displayed
+  /// alongside the List score.
   /// </summary>
   public int? LastSaleAgeDays { get; init; }
   /// <summary>Yield gil per desynth attempt from the player's own ledger.</summary>
@@ -191,50 +157,28 @@ internal sealed record RoutingItemInputs
   /// <summary>
   /// Home-world sale velocity for this quality (units/day) from the
   /// Universalis almanac. Null = no trusted data (offline, stale past the
-  /// trust window, unmarketable, or still fetching) — behave as before.
+  /// trust window, unmarketable, or still fetching).
   /// </summary>
   public double? MarketVelocity { get; init; }
   /// <summary>Days since ANYONE last bought this item here (Universalis).</summary>
   public int? MarketLastSaleDays { get; init; }
 
   /// <summary>
+  /// The router's single List operand: what the pricing spine would list this
+  /// variant at today from the banked board read and going rate via
+  /// <see cref="Scrooge.Board.BoardCache.EvaluateBanked"/>, matching Review's List cell and the
+  /// relist preview so recommendations and displayed prices stay aligned. Null when
+  /// unmarketable or storage fails; a write whose <see cref="ListWrite.Ask"/> is null
+  /// represents an intentional spine hold.
+  /// </summary>
+  public ListWrite? Write { get; init; }
+
+  /// <summary>
   /// Median DC-scope settled sale price for this quality (Universalis
-  /// community history). Null = no trusted data. Fills the hole where gear
-  /// with no LOCAL sale can never produce a list score and seals win by
-  /// forfeit — the DC's buyers are the missing witness.
+  /// community history). Used for narration and confidence axes; DC pricing enters
+  /// List through <see cref="Write"/>'s community substitute lane rather than as a
+  /// separate List operand.
   /// </summary>
-  /// <summary>
-  /// THE SETTLED TAPE'S READ (F6, ruled 08-22): the recency-weighted median of
-  /// THIS WORLD's banked settled sales for this quality - everyone's sales, the
-  /// same sale_history ring the lane already prices from, built with the lane's
-  /// own age weighting (no hard cutoff: age decays authority, never flips the
-  /// sign - a stale 100k tape is a slow 100k item, not a vendor row). The
-  /// router's List witness between the own sale and the DC: local outranks DC
-  /// (F4's precedence law), and the tape was already trusted to BUILD prices -
-  /// refusing to let it SCORE was the accuser-not-witness defect (the 75-gil
-  /// Cotton Cloth referred over a table routing declined to read).
-  /// </summary>
-  public long? LocalTapeMedian { get; init; }
-  /// <summary>How many banked local settled sales back that median (0 = none).</summary>
-  public int LocalTapeSampleCount { get; init; }
-  /// <summary>The tape's recency-weighted evidence age in days, for narration.</summary>
-  public double? LocalTapeAgeDays { get; init; }
-
-  /// <summary>
-  /// THE LOOK'S TESTIMONY (ruled 08-23, the Nightsteel Sword): the banked recon
-  /// decision's would-ask, when a FRESH Look exists (the ONE definition of fresh -
-  /// <see cref="ReconFreshness"/> on <c>ReconFreshHours</c>, the same rule the
-  /// hawk's cached post already acts on). Recon runs the whole pricing spine on a
-  /// real board; refusing to let its answer testify in routing was the Nightsteel
-  /// defect - a 5-seller queue at 20,456+ lost to 1,450 seals with List never
-  /// scored, "Unanimous" over a lane that never voted. Best available evidence
-  /// includes the machine's own freshest read (Drift's correction of the F6
-  /// ladder's too-literal reading). Null = no fresh Look, or the Look HELD.
-  /// </summary>
-  public long? LookAsk { get; init; }
-  /// <summary>That Look's age in hours, for the reason line. Null with LookAsk null.</summary>
-  public double? LookAgeHours { get; init; }
-
   public long? CommunityMedian { get; init; }
   /// <summary>How many DC settled sales back that median (0 = none).</summary>
   public int CommunitySampleCount { get; init; }
@@ -247,8 +191,25 @@ internal sealed record RoutingItemInputs
   public bool IsBanned { get; init; }
   public bool IsAlwaysVendor { get; init; }
 
-  // Protections (gearset / spiritbond / materia) — Hold pile material.
+  // Protections (gearset / spiritbond / materia) - Hold pile material.
   // Slot-level facts the caller reads at scan time; default = unprotected.
   public bool IsProtected { get; init; }
   public string ProtectionReason { get; init; } = "";
+}
+
+/// <summary>Which exits exist as real doors for a given item (marketable, desynthable, sealable, vendorable).</summary>
+internal readonly record struct ExitDoors(bool List, bool Desynth, bool Gc, bool Vendor)
+{
+  /// <summary>Default when no sheet facts exist yet: every door open.</summary>
+  internal static readonly ExitDoors AllOpen = new(true, true, true, true);
+
+  /// <summary>True when <paramref name="exit"/> is legal on this item.</summary>
+  internal bool Has(RoutingExit exit) => exit switch
+  {
+    RoutingExit.List => List,
+    RoutingExit.Desynth => Desynth,
+    RoutingExit.Gc => Gc,
+    RoutingExit.Vendor => Vendor,
+    _ => false,
+  };
 }

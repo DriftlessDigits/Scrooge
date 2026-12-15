@@ -9,6 +9,8 @@ namespace Scrooge.Windows;
 /// <summary>The DESYNTH tab - the profitability readout and the raw yield ledger.</summary>
 internal sealed partial class GilWindow
 {
+  private static readonly string[] DesynthTimeLabels = ["30 days", "90 days", "All time"];
+
   private readonly TabCache<DesynthView> _desynth;
   // Desynth tab state
   private int _desynthTimeFilter = 1; // 0=30d, 1=90d, 2=All
@@ -29,10 +31,8 @@ internal sealed partial class GilWindow
     Dictionary<(uint ItemId, bool IsHq), (int Price, long Timestamp, int? SoldAfterDays)> SalePrices);
 
   /// <summary>
-  /// Desynth tab — the profitability readout. Headline is what the materials
-  /// are worth (vendor forfeit is meaningless — gear vendor prices are jokes);
-  /// the per-source rows carry the advisor cues: yield value per attempt vs
-  /// the source's own last sale price, plus GC Expert Delivery seals.
+  /// Renders the Desynth Almanac tab: per-source yield-per-attempt vs last sale comparison
+  /// (plus GC seal value) above the expandable recent-yields ledger.
   /// </summary>
   private void DrawDesynthTab()
   {
@@ -42,11 +42,10 @@ internal sealed partial class GilWindow
       return;
     }
 
-    var timeLabels = new[] { "30 days", "90 days", "All time" };
     ImGui.SetNextItemWidth(100);
-    ImGui.Combo("##DesynthTime", ref _desynthTimeFilter, timeLabels, timeLabels.Length);
+    ImGui.Combo("##DesynthTime", ref _desynthTimeFilter, DesynthTimeLabels, DesynthTimeLabels.Length);
 
-    var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    var now = Plugin.Clock.UnixSeconds();
     if (_desynthTimeFilter != _prevDesynthTimeFilter)
     {
       _desynthPage = 0;
@@ -66,13 +65,9 @@ internal sealed partial class GilWindow
     // --- By source item: the advisor view ---
     if (ImGui.CollapsingHeader("By Source Item", ImGuiTreeNodeFlags.DefaultOpen))
     {
-      // V8: the caption states the verdict AND its refusal. Green used to fire on a
-      // yield of zero - an unknown - so an item nobody had ever measured a melt for
-      // rendered its last sale in "list this instead" green off no comparison at all.
+      // Highlight last sale green only when a measured yield exists to beat.
       ImGui.TextDisabled("Green = last sale beats the measured yield. No yield measured, no verdict.");
-      // The scrollbar belongs to the table, not the window (Drift, 08-23): with the
-      // yields section open the two split the tab; collapsed, sources take the room
-      // down to the footer, the pager and the Recent Yields header line.
+      // Table owns the vertical scrollbar: split height when Recent Yields is expanded, otherwise use available space.
       var avail = ImGui.GetContentRegionAvail().Y;
       var sourceHeight = _desynthYieldsOpen
         ? Math.Max(140f, avail * 0.45f)
@@ -83,9 +78,7 @@ internal sealed partial class GilWindow
       {
         ImGui.TableSetupColumn("Item", ImGuiTableColumnFlags.WidthStretch, 200);
         ImGui.TableSetupColumn("Desynths", ImGuiTableColumnFlags.DefaultSort | ImGuiTableColumnFlags.PreferSortDescending | ImGuiTableColumnFlags.WidthStretch, 60);
-        // V9: the headers name their WITNESS. "Yield / attempt" is weighed on the
-        // three-rung ladder (your own sale, then the DC's community read, floored by
-        // the vendor counter); "Item last sale" only ever reads your own tape.
+        // "Yield / attempt" ranks own sale, DC community, and vendor floor; "Item last sale" reads only own sales.
         ImGui.TableSetupColumn("Yield / attempt (best witness)", ImGuiTableColumnFlags.WidthStretch, 100);
         ImGui.TableSetupColumn("Item last sale (yours)", ImGuiTableColumnFlags.WidthStretch, 100);
         ImGui.TableSetupColumn("GC Seals", ImGuiTableColumnFlags.WidthStretch, 70);
@@ -115,9 +108,7 @@ internal sealed partial class GilWindow
           ImGui.Text(Format.Hq(GilTracker.GetItemName(row.SourceItemId), row.SourceIsHq));
           ImGui.TableNextColumn(); ImGui.Text($"{row.Attempts}");
           ImGui.TableNextColumn();
-          // THE VALUE NAMES ITS WITNESS (ruled 08-22): the blanket "~" claimed the
-          // DC rung for numbers your own sale book had priced. The mark follows the
-          // rung that priced most of the value; the hover names every contributor.
+          // Provenance marker reflects the dominant witness tier; hover details every tier's contribution.
           ImGui.Text(yieldPerAttempt > 0
             ? DesynthWitness.Mark(yieldPerAttempt, row.OwnValue, row.CommunityValue, row.VendorValue)
             : "?");
@@ -126,14 +117,12 @@ internal sealed partial class GilWindow
           ImGui.TableNextColumn();
           if (sourceSale is int salePrice)
           {
-            // The graduation cue: this item is worth more whole than melted. It
-            // needs a yield to beat - a zero here is UNKNOWN, not "worthless", and
-            // green over an unknown is a verdict nobody reached (V8).
+            // Highlight when own sale beats a measured desynth yield (zero yield means unmeasured).
             if (yieldPerAttempt > 0 && salePrice > yieldPerAttempt)
             {
               ImGui.TextColored(ScroogeColors.Earned, $"{salePrice:N0}");
               if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Your own sale, and it beats the measured yield - this one may deserve the market board.");
+                ImGui.SetTooltip("Your last sale beats the desynth yield - consider listing instead.");
             }
             else
             {
@@ -145,10 +134,7 @@ internal sealed partial class GilWindow
           else
             ImGui.TextDisabled("—");
           ImGui.TableNextColumn();
-          // FOUR STATES, FOUR CELLS (V9). One dash used to cover "we can't read it",
-          // "it isn't gear", "the counter won't take it yet" and "eligible, pays
-          // nothing" - four answers, one glyph, and the reader could not tell which
-          // he was looking at. The law is still GcSeals'; only the reason is drawn.
+          // Label each missing-seal reason explicitly rather than collapsing null seal values to a dash.
           var (seals, sealState) = GcSeals.Explain(row.SourceItemId);
           if (seals is int s)
             ImGui.Text($"{s:N0}");
@@ -165,10 +151,7 @@ internal sealed partial class GilWindow
         ImGui.EndTable();
       }
       Pager("DesynthSrc", ref _desynthSourcePage, view.Summary.Count, DesynthPageSize);
-      // V7: the footer keeps the ONE fact the ladder cannot say per value - what a
-      // "?" means and that it never colours a row. The witness ladder itself moved
-      // inline, to the column headers and the values' own hovers, where the reader
-      // is looking at the number it is about.
+      // Explain the unknown-yield '?' marker once in the footer.
       ImGui.TextDisabled("Unknown yields show ? and never color a row.");
     }
 
@@ -186,8 +169,7 @@ internal sealed partial class GilWindow
         ImGui.TableSetupColumn("When", ImGuiTableColumnFlags.WidthStretch, 90);
         ImGui.TableSetupColumn("Source", ImGuiTableColumnFlags.WidthStretch, 180);
         ImGui.TableSetupColumn("Yield", ImGuiTableColumnFlags.WidthStretch, 180);
-        // V9: this column reads last_sale_prices and nothing else - it is YOUR tape,
-        // never the DC's read and never the vendor floor, so it says so.
+        // Priced strictly from local last_sale_prices without DC or vendor fallbacks.
         ImGui.TableSetupColumn("Est. value (your sales)", ImGuiTableColumnFlags.WidthStretch, 90);
         ImGui.TableSetupScrollFreeze(0, 1);
         ImGui.TableHeadersRow();
@@ -200,9 +182,9 @@ internal sealed partial class GilWindow
           ImGui.TableNextColumn(); ImGui.Text(Format.Hq(GilTracker.GetItemName(y.SourceItemId), y.SourceIsHq));
           ImGui.TableNextColumn(); ImGui.Text($"{(y.YieldQty > 1 ? $"{y.YieldQty}x " : "")}{Format.Hq(GilTracker.GetItemName(y.YieldItemId), y.YieldIsHq)}");
           ImGui.TableNextColumn();
-          // BARE, not "~". On the witness ladder a tilde is the DC community rung;
-          // this number is priced off your own sale of the mat, so wearing one would
-          // claim a weaker witness than the cell actually has.
+          // BARE, not "~". In this column's grammar a tilde marks a DC community
+          // price; this number is priced off your own sale of the mat, so wearing
+          // one would claim a weaker witness than the cell actually has.
           if (value > 0)
           {
             ImGui.Text($"{value:N0}");
@@ -213,7 +195,7 @@ internal sealed partial class GilWindow
           {
             ImGui.TextDisabled("—");
             if (ImGui.IsItemHovered())
-              ImGui.SetTooltip("You have never sold this material - no witness of your own to price it with.");
+              ImGui.SetTooltip("You haven't sold this material yet.");
           }
         }
 

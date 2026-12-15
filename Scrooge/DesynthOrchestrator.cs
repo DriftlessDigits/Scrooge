@@ -1,9 +1,6 @@
-using Dalamud.Game.ClientState.Conditions;
 using ECommons;
 using ECommons.Automation.LegacyTaskManager;
 using ECommons.DalamudServices;
-using FFXIVClientStructs.FFXIV.Client.Game;
-using FFXIVClientStructs.FFXIV.Component.GUI;
 using Scrooge.Windows;
 using System;
 using System.Collections.Generic;
@@ -21,20 +18,16 @@ namespace Scrooge;
 internal sealed class DesynthOrchestrator : IDisposable
 {
   /// <summary>
-  /// Conservative free-slot floor before we'll start a run. Each desynth can
-  /// produce multiple yield types, and a player who runs out of inventory
-  /// mid-run gets a stuck dialog and a half-completed run. Bail before we
-  /// start rather than mid-run. ONE floor shared with the coffer rider (3.1
-  /// sweep) - the two guards protect against the same hazard and must agree.
+  /// Conservative free-slot floor before starting a run so multi-yield desynths never hit
+  /// a full inventory mid-run. Shared with <see cref="CofferLogic"/> so both bag-filling
+  /// guards enforce the same safety margin.
   /// </summary>
   private const int MinFreeInventorySlots = CofferLogic.MinFreeInventorySlots;
 
   /// <summary>
-  /// The melt's declared expected state (spine). Two facets, in report order:
-  /// the salvage window must be open, and the player must not be occupied - the
-  /// game refuses Desynthesize otherwise. Both are dead ends the advisor cannot
-  /// self-clear (it does not walk you to Mutamix, and it will not close your
-  /// bell for you), so both refuse loudly, naming the gap.
+  /// Declared expected state (spine): the salvage window must be open and the player
+  /// unoccupied, since Desynthesize fails otherwise. Both are preconditions the advisor
+  /// cannot self-clear, so both refuse explicitly with the gap name.
   /// </summary>
   internal static readonly ExpectedState MeltExpected = new("melt",
     new SpineExpectation(Spine.Facet.View, "the desynthesis window open", Spine.Rung.Refuse),
@@ -63,32 +56,29 @@ internal sealed class DesynthOrchestrator : IDisposable
   private int _itemsUntilNextLongPause;
 
   /// <summary>
-  /// True when the run may auto-continue: the player took everything eligible
-  /// (Select All intent), so a window that repopulates after the queue drains
-  /// (the game's agent list truncates large inventories — run 74 melted
-  /// exactly 100 with a known eligible left over) refills the queue instead
-  /// of announcing a dishonest plain success. Hand-picked subsets never
-  /// auto-continue; they get a leftover report instead.
+  /// True when the run may auto-continue: the player selected every non-protected item
+  /// (Select All intent), so when the agent list repopulates after draining (the game
+  /// truncates large inventories at 100 entries) the queue refills instead of ending
+  /// early. Hand-picked subsets report leftovers without continuing.
   /// </summary>
   private bool _autoContinue;
 
   /// <summary>
   /// Slots already attempted this run. A rescan only feeds the queue slots we
-  /// have not touched — a stuck item must not produce an infinite
+  /// have not touched - a stuck item must not produce an infinite
   /// rescan-melt-rescan loop.
   /// </summary>
-  private readonly HashSet<(InventoryType Container, int Slot)> _attempted = new();
+  private readonly HashSet<(uint Container, int Slot)> _attempted = new();
 
   /// <summary>_processed at the start of the current round; a continuation
   /// round that makes no progress ends the run loudly instead of rescanning.</summary>
   private int _roundStartProcessed;
 
-  // --- The category walk (Phase B of the Rattan Sofa arc, 2026-08-30) ---
-  // The window shows one category at a time and acts fire by list index, so a
-  // routed pile wider than the starting view is melted by WALKING the bag
-  // categories: switch SelectedCategory, refresh, rescan, melt the pile rows
-  // found there, restore the player's filter at run end. Which categories are
-  // owed is MeltWalk's (pure, pinned); everything here is the game half.
+  // --- Category walk ---
+  // The salvage window shows one category at a time and acts fire by list index, so a
+  // routed pile wider than the starting view is melted by walking bag categories:
+  // switch SelectedCategory, refresh, rescan, melt matching pile rows, then restore
+  // the player's filter on exit. Category selection order lives in MeltWalk.
 
   /// <summary>The routed pile snapshotted at StartRun. After the walk switches
   /// the filter, the auto-continue leftovers rescan narrows to these variants -
@@ -97,12 +87,9 @@ internal sealed class DesynthOrchestrator : IDisposable
   private HashSet<(uint ItemId, bool IsHq)> _walkPile = new();
 
   /// <summary>
-  /// SELECTED hidden rows held aside for the walk (decision walk, 2026-08-30):
-  /// the preview renders pile rows the filter hides, the player checks or
-  /// unchecks them there, and the checked ones arrive here. Each walk leg moves
-  /// the rows its switched category can resolve into the live queue. The walk
-  /// is driven by this selection - never by a rescan match - so an unchecked
-  /// hidden row is a decision the run respects, not a gap it reports.
+  /// Checked hidden pile rows held aside for the category walk: each leg switches
+  /// category and promotes matching rows into the live queue. Driven strictly by
+  /// player selection so unchecked hidden rows are never melted.
   /// </summary>
   private readonly List<DesynthItem> _held = new();
 
@@ -127,10 +114,8 @@ internal sealed class DesynthOrchestrator : IDisposable
   internal int CurrentAttemptSeq => _currentAttemptSeq;
 
   /// <summary>
-  /// The melt's run state, on the shared lifecycle rather than a hand-rolled bool
-  /// (orchestrators item 15). What it buys beyond tidiness is the TERMINAL LATCH: a
-  /// run can only leave Running once, so a queue that dies at the same moment its
-  /// last item lands cannot report both a completion and a death (S18).
+  /// Shared run lifecycle with terminal latch so simultaneous completion and queue timeout
+  /// cannot emit both a completion and an abort report.
   /// </summary>
   private readonly RunLifecycle _run = new(TimeSpan.FromSeconds(45));
 
@@ -141,33 +126,10 @@ internal sealed class DesynthOrchestrator : IDisposable
   internal bool IsRunning => _run.IsRunning;
 
   /// <summary>
-  /// The game refuses the Desynthesize command outright while the player is in
-  /// any occupied state - the 07-22 round lap died exactly this way (desynth
-  /// fired over an open retainer bell; SalvageDialog force-opened fine, then
-  /// the server answered "Unable to execute command while occupied" and the run
-  /// timed out). Force-openable UI is not permission: check BEFORE starting.
+  /// True when the player's condition flags block Desynthesize (<see cref="Rounds.RoundLocation.PlayerOccupied"/>).
   /// </summary>
   internal static bool PlayerOccupied(out string why)
-  {
-    if (Svc.Condition[ConditionFlag.OccupiedSummoningBell])
-    {
-      why = "the retainer bell is open";
-      return true;
-    }
-    if (Svc.Condition[ConditionFlag.OccupiedInEvent]
-        || Svc.Condition[ConditionFlag.OccupiedInQuestEvent]
-        || Svc.Condition[ConditionFlag.Occupied]
-        || Svc.Condition[ConditionFlag.Occupied30]
-        || Svc.Condition[ConditionFlag.Occupied33]
-        || Svc.Condition[ConditionFlag.Occupied38]
-        || Svc.Condition[ConditionFlag.Occupied39])
-    {
-      why = "you're occupied (an NPC or window has you)";
-      return true;
-    }
-    why = "";
-    return false;
-  }
+    => Rounds.RoundLocation.PlayerOccupied(Plugin.Game.Conditions, out why);
 
   internal DesynthOrchestrator()
   {
@@ -176,10 +138,7 @@ internal sealed class DesynthOrchestrator : IDisposable
       TimeLimitMS = 10000,
       AbortOnTimeout = true,
     };
-    // isLive reads the LIFECYCLE now, not a bool the executor kept in step by hand.
-    // Same answer, one fewer thing that can drift out of it - and it can no longer
-    // be true after a terminal transition, which is what makes the watchdog's death
-    // and a natural end mutually exclusive rather than merely unlikely.
+    // Reads lifecycle state directly so watchdog aborts and normal completion stay mutually exclusive.
     _wedge = new QueueWedgeWatchdog(
       isLive: () => _run.IsRunning,
       isBusy: () => _taskManager.IsBusy,
@@ -187,7 +146,7 @@ internal sealed class DesynthOrchestrator : IDisposable
       {
         Svc.Chat.PrintError(
           "[Scrooge] Desynth run stalled (task queue died without finishing) - run closed. " +
-          "The melt pile is untouched; run it again when you're clear.");
+          "Your desynth queue is untouched; run it again when you're clear.");
         CloseRunAborted("watchdog: task queue died without run end", stalled: true);
       });
   }
@@ -212,35 +171,30 @@ internal sealed class DesynthOrchestrator : IDisposable
   }
 
   /// <summary>
-  /// The ONE way a run dies: every abort path (user, addon timeout, watchdog)
-  /// funnels here so the run row is stamped aborted, the busy flag drops, and
-  /// the round deck learns the stage did not finish. The 07-22 leak was this
-  /// hygiene existing in Abort() but not in the timeout paths - the TaskManager's
-  /// own TimeLimitMS cleared the queue and left IsRunning true forever.
+  /// Unified abort funnel: every abort path (user cancel, addon timeout, watchdog) updates
+  /// the run row, clears busy state, restores the filter, and notifies RoundFlow.
   /// </summary>
   private void CloseRunAborted(string reason, bool stalled = false)
   {
-    // Read liveness BEFORE the transition, exactly as RunTeardown.Die does: after
-    // it there is no way left to tell an already-dead run from one this call just
-    // killed, and a second death report overwrites the round's halt banner.
+    // Read liveness before the terminal transition so duplicate abort paths cannot
+    // overwrite the Round's halt banner.
     var wasLive = _run.IsRunning;
-    var now = DateTime.UtcNow;
+    var now = Plugin.Clock.UtcDateTime();
     if (stalled) _run.Stall(now); else _run.Cancel(now);
     _queue = null;
     RestoreWalkCategory();
-    Plugin.Ledger.CancelRun();
-    // The dying melt's facts, taken before the teardown - a melt that died halfway
-    // still put real materials in the bags, and its run id is how the bell learns it
-    // may admit their yields (invariant B's one exception, review ruling S1).
+    // Capture the melt run before clearing CurrentRun so the bell stage can still
+    // admit any yields produced before the abort.
     RunData? melt = null;
     if (Plugin.CurrentRun != null && Plugin.CurrentRun.Mode == RunMode.Desynth)
     {
       melt = Plugin.CurrentRun;
-      if (Plugin.CurrentRun.DesynthRunId is long runId)
+      RunCoordinator.Cancel(melt);
+      if (melt.DesynthRunId is long runId)
       {
         try
         {
-          Plugin.DesynthYieldStore?.AbortRun(runId, DateTimeOffset.UtcNow, reason);
+          Plugin.DesynthYieldStore?.AbortRun(runId, Plugin.Clock.UtcNow, reason);
         }
         catch (Exception ex)
         {
@@ -265,7 +219,7 @@ internal sealed class DesynthOrchestrator : IDisposable
   /// <summary>
   /// Entry point. Called by DesynthPreviewWindow when user clicks Run.
   /// <paramref name="allEligibleSelected"/> = the player took every
-  /// non-protected item in the scan (Select All intent) — the run may
+  /// non-protected item in the scan (Select All intent) - the run may
   /// auto-continue if the window repopulates after the queue drains.
   /// </summary>
   internal unsafe void StartRun(List<DesynthItem> items, bool allEligibleSelected = false)
@@ -285,7 +239,7 @@ internal sealed class DesynthOrchestrator : IDisposable
       return;
     }
 
-    int freeSlots = Bags.FreeSlots();
+    int freeSlots = Bags.FreeSlots(Plugin.Game.Bag);
     if (freeSlots < MinFreeInventorySlots)
     {
       Svc.Chat.PrintError(
@@ -294,14 +248,8 @@ internal sealed class DesynthOrchestrator : IDisposable
       return;
     }
 
-    // THE REACHABILITY CHECK, taken at start while both reads are fresh (the
-    // Rattan Sofa defect, 2026-08-29): the desynthesis window shows ONE category
-    // at a time and the run can only melt what the window shows - so a routed
-    // pile wider than the window melted partially while the summary claimed
-    // success, round after round. Computed HERE (the board cache still holds
-    // this run's pile and the window scan is this run's view) and SPOKEN at
-    // EndRun beside the summary; an end-time compare would count the items just
-    // melted as hidden, because the cache re-reads only after the run reports.
+    // Snapshot melt reachability at start while the board cache still holds the pile
+    // (an end-time compare would count melted items as unreachable before refresh).
     _unreachableLine = null;
     _walkPile = new HashSet<(uint, bool)>();
     _walkCategories = null;
@@ -310,11 +258,8 @@ internal sealed class DesynthOrchestrator : IDisposable
     _held.Clear();
     try
     {
-      // THE REACHABILITY CHECK, narrowed by the decision walk (08-30): the
-      // preview now renders hidden pile rows from a bag scan and the run walks
-      // the categories itself, so this line fires only for pile variants in NO
-      // bag at all - retainer stock (melt has no lane to it) or a mid-round
-      // vanish. Unchecked hidden rows are decisions, never counted here.
+      // Narrow reachability to variants actually missing from any bag (e.g., retainer stock
+      // or mid-round loss); unchecked hidden rows are intentional exclusions.
       var pile = Plugin.Accountant.MeltPileVariants();
       if (pile.Count > 0)
       {
@@ -346,19 +291,15 @@ internal sealed class DesynthOrchestrator : IDisposable
     }
     if (_held.Count > 0)
     {
-      var agent = FFXIVClientStructs.FFXIV.Client.UI.Agent.AgentSalvage.Instance();
-      if (agent != null)
-        _walkCategories = new Queue<int>(
-          MeltWalk.CategoriesToVisit((int)agent->SelectedCategory));
+      if (Plugin.Game.Salvage is { } salvage)
+        _walkCategories = new Queue<int>(MeltWalk.CategoriesToVisit(salvage.Category));
     }
 
-    // One act = ONE unit; a stack drains act by act (the slot re-check below).
-    // Every total counts ACTS, not slots - 3 fish in one slot are 3 desynths,
-    // and a slot-count total lies to the progress bar, the ETA, and the
-    // desynth_runs row (fast-follow, 2026-08-28).
+    // Count total individual desynth acts (stacks drain one unit per act) so progress
+    // bars, ETAs, and desynth_runs reflect actual operations rather than slot count.
     var totalActs = items.Sum(i => Math.Max(1, i.Quantity));
-    _run.Start(totalActs, RunValueUnit.None, DateTime.UtcNow, $"Desynth {totalActs} items");
-    Plugin.CurrentRun = new RunData { Mode = RunMode.Desynth };
+    _run.Start(totalActs, RunValueUnit.None, Plugin.Clock.UtcDateTime(), $"Desynth {totalActs} items");
+    var meltRun = new RunData { Mode = RunMode.Desynth };
 
     // Mode inference: any red/yellow row tags Skillup; otherwise Burn. Imperfect
     // (a player running Burn over a red-eligible inventory would be tagged Skillup).
@@ -369,8 +310,8 @@ internal sealed class DesynthOrchestrator : IDisposable
 
     try
     {
-      Plugin.CurrentRun.DesynthRunId =
-        Plugin.DesynthYieldStore?.StartRun(modeLabel, totalActs, DateTimeOffset.UtcNow);
+      meltRun.DesynthRunId =
+        Plugin.DesynthYieldStore?.StartRun(modeLabel, totalActs, Plugin.Clock.UtcNow);
     }
     catch (Exception ex)
     {
@@ -378,10 +319,6 @@ internal sealed class DesynthOrchestrator : IDisposable
     }
     _currentAttemptSeq = 0;
 
-    // PinchRunLog renders LogEntry rows only under an open RetainerHeader tree.
-    // Set a synthetic "retainer" name so per-item rows render. Without this,
-    // the run log shows summary lines but no per-item entries.
-    Plugin.Ledger.SetCurrentRetainer("Desynth");
     _queue = new Queue<DesynthItem>(startingQueue);
     _processed = 0;
     _autoContinue = allEligibleSelected;
@@ -389,14 +326,14 @@ internal sealed class DesynthOrchestrator : IDisposable
     _roundStartProcessed = 0;
     _itemsUntilNextLongPause = NextPauseInterval();
 
-    Plugin.Ledger.StartNewRun();
-    Plugin.Ledger.SetTotalItems(totalActs);
+    RunCoordinator.Begin(meltRun);
+    // Run Log renders LogEntry rows only under an open RetainerHeader tree.
+    // Set a synthetic "retainer" name so per-item rows render.
+    Plugin.RunLog.SetCurrentRetainer("Desynth");
+    Plugin.RunLog.SetTotalItems(totalActs);
 
-    // The TaskManager's own timeout must never RACE a task's internal deadline:
-    // on 07-22 both sat at 10s, TimeLimitMS won by milliseconds, and its queue
-    // wipe bypassed WaitForAddon's cleanup entirely. Keep the manager's limit
-    // comfortably above the longest per-task ceiling so the graceful path
-    // always fires first; the watchdog below catches anything that slips.
+    // Keep TaskManager's queue timeout comfortably above per-task wait ceilings so
+    // graceful WaitForAddon timeouts always fire before TaskManager wipes the queue.
     _taskManager.TimeLimitMS =
       Math.Max(15000, Plugin.Configuration.ServerRoundTripCeilingMs + 5000);
 
@@ -423,7 +360,7 @@ internal sealed class DesynthOrchestrator : IDisposable
 
     // Verify the addon is still open. If the player walked away from Mutamix
     // mid-run, abort cleanly.
-    if (!GenericHelpers.TryGetAddonByName<AtkUnitBase>("SalvageItemSelector", out _))
+    if (!LiveGame.IsOpen("SalvageItemSelector"))
     {
       Svc.Chat.PrintError("[Scrooge] Desynth window closed mid-run. Aborting.");
       EndRun();
@@ -452,7 +389,7 @@ internal sealed class DesynthOrchestrator : IDisposable
   /// agent list truncates large inventories, so a drained queue does not mean
   /// a drained inventory. All-eligible runs refill and continue (progress
   /// guard: a round that melted nothing ends loudly rather than rescanning);
-  /// hand-picked runs report the leftovers — fail loud even on success.
+  /// hand-picked runs report the leftovers - fail loud even on success.
   /// </summary>
   private bool? TryContinueOrEnd()
   {
@@ -482,6 +419,9 @@ internal sealed class DesynthOrchestrator : IDisposable
 
     if (_processed <= _roundStartProcessed)
     {
+      // Advance into any queued walk legs before treating zero progress as a stall:
+      // an initial run with an empty visible category still has checked hidden rows owed.
+      if (TryStartWalkLeg()) return true;
       Svc.Chat.PrintError(
         $"[Scrooge] Desynth window still shows {leftovers.Count} eligible item(s) but the last round made no progress. Stopping.");
       EndRun();
@@ -494,8 +434,8 @@ internal sealed class DesynthOrchestrator : IDisposable
     // it too, or its ETA keeps quoting against the round that already drained.
     // Acts, not slots: _processed already counts acts, so the leftovers must too.
     var remainingActs = _processed + leftovers.Sum(i => Math.Max(1, i.Quantity));
-    _run.SetTotal(remainingActs, RunValueUnit.None, DateTime.UtcNow);
-    Plugin.Ledger.SetTotalItems(remainingActs);
+    _run.SetTotal(remainingActs, RunValueUnit.None, Plugin.Clock.UtcDateTime());
+    Plugin.RunLog.SetTotalItems(remainingActs);
     if (Plugin.CurrentRun?.DesynthRunId is long continuedRunId)
     {
       try
@@ -514,7 +454,7 @@ internal sealed class DesynthOrchestrator : IDisposable
     return true;
   }
 
-  // --- The category walk's legs (Phase B) ---
+  // --- Category walk legs ---
 
   /// <summary>
   /// Starts the next walk leg if held rows remain: switch the agent's filter to
@@ -524,7 +464,7 @@ internal sealed class DesynthOrchestrator : IDisposable
   /// category: consumed mid-run, or the world moved), so the run never ends
   /// silently over a checked row it did not melt.
   /// </summary>
-  private unsafe bool TryStartWalkLeg()
+  private bool TryStartWalkLeg()
   {
     if (_held.Count == 0)
       return false;
@@ -537,8 +477,7 @@ internal sealed class DesynthOrchestrator : IDisposable
       return false;
     }
 
-    var agent = FFXIVClientStructs.FFXIV.Client.UI.Agent.AgentSalvage.Instance();
-    if (agent == null)
+    if (Plugin.Game.Salvage is not { } salvage)
     {
       _walkCategories = null;
       return false;
@@ -547,13 +486,17 @@ internal sealed class DesynthOrchestrator : IDisposable
     var category = _walkCategories.Dequeue();
     if (!_walkStarted)
     {
-      _originalCategory = (int)agent->SelectedCategory;
+      _originalCategory = salvage.Category;
       _walkStarted = true;
     }
 
-    agent->SelectedCategory =
-      (FFXIVClientStructs.FFXIV.Client.UI.Agent.AgentSalvage.SalvageItemCategory)category;
-    agent->ItemListRefresh(agent->IsSalvageResultAddonOpen);
+    // A switch that could not happen ends the walk the way an unreadable list does above:
+    // no leg, no pickup, and the caller ends the run.
+    if (!LiveActor.SwitchSalvageCategory(category))
+    {
+      _walkCategories = null;
+      return false;
+    }
 
     // Give the addon a beat to repaint off the rebuilt agent list before the
     // pickup reads it - act indices come from that list.
@@ -601,108 +544,30 @@ internal sealed class DesynthOrchestrator : IDisposable
   /// changed the window's state for its own errand; the errand is over.
   /// Safe on any exit path - a no-op unless a walk actually switched.
   /// </summary>
-  private unsafe void RestoreWalkCategory()
+  private void RestoreWalkCategory()
   {
     if (_originalCategory is not int category) return;
     _originalCategory = null;
-    var agent = FFXIVClientStructs.FFXIV.Client.UI.Agent.AgentSalvage.Instance();
-    if (agent == null) return;
-    if ((int)agent->SelectedCategory == category) return;
-    agent->SelectedCategory =
-      (FFXIVClientStructs.FFXIV.Client.UI.Agent.AgentSalvage.SalvageItemCategory)category;
-    agent->ItemListRefresh(agent->IsSalvageResultAddonOpen);
+    if (Plugin.Game.Salvage is not { } salvage) return;
+    if (salvage.Category == category) return;
+    // The restore is every exit path's last step, so a failed switch has nothing after it
+    // to stop; the switch's own warning is the record that the filter was left moved.
+    LiveActor.SwitchSalvageCategory(category);
   }
 
   // --- Agent / addon helpers ---
 
   /// <summary>
-  /// Finds the current index of the given DesynthItem in AgentSalvage.ItemList.
-  /// Returns -1 if not present (player switched filter, item disappeared, etc.).
+  /// Finds the current index of the given DesynthItem in the desynthesis agent's list
+  /// (the Viewer's answer). Returns -1 if not present (player switched filter, item
+  /// disappeared, etc.).
   ///
-  /// Matches by (InventoryType, InventorySlot) — SalvageListItem.ItemId is a
+  /// Matches by (InventoryType, InventorySlot) - SalvageListItem.ItemId is a
   /// game-internal ID that doesn't map to Lumina Item.RowId, so we use the
   /// slot identity that stays stable across the run.
   /// </summary>
-  private static unsafe int FindAgentIndex(DesynthItem item)
-  {
-    var agent = FFXIVClientStructs.FFXIV.Client.UI.Agent.AgentSalvage.Instance();
-    if (agent == null) return -1;
-
-    for (int i = 0; i < agent->ItemCount; i++)
-    {
-      var entry = agent->ItemList[i];
-      if (entry.InventoryType == item.Container && (int)entry.InventorySlot == item.SlotIndex)
-        return i;
-    }
-    return -1;
-  }
-
-  // --- Callback helpers ---
-
-  private static unsafe void FireSelectorCallback(int itemIndex)
-  {
-    if (!GenericHelpers.TryGetAddonByName<AtkUnitBase>("SalvageItemSelector", out var addon)
-        || !GenericHelpers.IsAddonReady(addon)) return;
-
-    var values = stackalloc AtkValue[2];
-    values[0] = new AtkValue { Type = AtkValueType.Int, Int = 12 };
-    values[1] = new AtkValue { Type = AtkValueType.Int, Int = itemIndex };
-    addon->FireCallback(2, values, true);
-  }
-
-  /// <summary>
-  /// If a SelectYesno popup is open (typically the untradable/unique
-  /// confirmation that fires after Confirm on SalvageDialog), click Yes.
-  /// No-op if no popup is up. Int=0 = Yes per FFXIV addon convention.
-  /// </summary>
-  private static unsafe void TryConfirmSelectYesno()
-  {
-    if (!GenericHelpers.TryGetAddonByName<AtkUnitBase>("SelectYesno", out var addon)
-        || !GenericHelpers.IsAddonReady(addon)) return;
-
-    var values = stackalloc AtkValue[1];
-    values[0] = new AtkValue { Type = AtkValueType.Int, Int = 0 };
-    addon->FireCallback(1, values, true);
-  }
-
-  private static unsafe void FireSalvageDialogConfirm()
-  {
-    if (!GenericHelpers.TryGetAddonByName<AtkUnitBase>("SalvageDialog", out var addon)
-        || !GenericHelpers.IsAddonReady(addon)) return;
-
-    var values = stackalloc AtkValue[1];
-    values[0] = new AtkValue { Type = AtkValueType.Int, Int = 0 }; // 0 = confirm
-    addon->FireCallback(1, values, true);
-  }
-
-  /// <summary>
-  /// Clicks Retry on SalvageResult: dismisses the result and re-opens
-  /// SalvageDialog with the same stack item (quantity decremented). Used to
-  /// iterate a stack one act at a time without re-firing FireSelectorCallback.
-  /// </summary>
-  /// <remarks>
-  /// Int=0 verified in live use (2026-07-11): 50-84 item runs complete
-  /// hands-off, stacks iterate (consecutive same-source attempt_seq rows).
-  /// </remarks>
-  private static unsafe void FireRetryCallback()
-  {
-    if (!GenericHelpers.TryGetAddonByName<AtkUnitBase>("SalvageResult", out var addon)
-        || !GenericHelpers.IsAddonReady(addon)) return;
-
-    var values = stackalloc AtkValue[1];
-    values[0] = new AtkValue { Type = AtkValueType.Int, Int = 0 };
-    addon->FireCallback(1, values, true);
-  }
-
-  private static unsafe void DismissSalvageResult()
-  {
-    if (!GenericHelpers.TryGetAddonByName<AtkUnitBase>("SalvageResult", out var addon)
-        || !GenericHelpers.IsAddonReady(addon)) return;
-
-    // SalvageResult requires explicit close (no auto-dismiss). Close(false)
-    // fires the close-callback path equivalent to clicking Close.
-    addon->Close(false);
-  }
+  private static int FindAgentIndex(DesynthItem item)
+    => Plugin.Game.SalvageIndexOf(item.Container, item.SlotIndex);
 
   // --- Chain ---
 
@@ -716,9 +581,7 @@ internal sealed class DesynthOrchestrator : IDisposable
   {
     _currentAttemptSeq++;
 
-    // Track for the run log + chat-yield attribution. Set at the start of
-    // every act so v2.6.1.0's E-chat parser can attribute yields to the
-    // current item.
+    // Track current item for the run log and chat-yield attribution before each act.
     _taskManager.Enqueue(() =>
     {
       if (Plugin.CurrentRun != null)
@@ -728,8 +591,8 @@ internal sealed class DesynthOrchestrator : IDisposable
 
     if (!isContinuation)
     {
-      // Fresh entry — click the item in the selector to open SalvageDialog.
-      _taskManager.Enqueue(() => { FireSelectorCallback(agentIndex); return true; },
+      // Fresh entry - click the item in the selector to open SalvageDialog.
+      _taskManager.Enqueue(() => { LiveActor.FireSelectorCallback(agentIndex); return true; },
         $"DesynthSelect_{item.Name}");
 
       // Wait for SalvageDialog (lag-absorption ceiling: 4000ms).
@@ -739,44 +602,34 @@ internal sealed class DesynthOrchestrator : IDisposable
     }
     else
     {
-      // Continuation — click Retry on the still-open SalvageResult. Retry
-      // dismisses the result and re-opens SalvageDialog with the stack
-      // quantity decremented.
-      _taskManager.Enqueue(() => { FireRetryCallback(); return true; },
+      // Continuation - click Retry on the still-open SalvageResult to re-open
+      // SalvageDialog with the stack quantity decremented.
+      _taskManager.Enqueue(() => { LiveActor.FireRetryCallback(); return true; },
         $"DesynthRetry_{item.Name}");
 
-      // Same wait band — Retry path also produces SalvageDialog.
+      // Same wait band - Retry path also produces SalvageDialog.
       _taskManager.DelayNext(Jitter(800, 200));
       _taskManager.Enqueue(WaitForAddon("SalvageDialog", 4000),
         $"DesynthWaitDialog_{item.Name}");
     }
 
-    // "Read the dialog" beat — humanized 300±150ms before firing confirm.
+    // "Read the dialog" beat - humanized 300+-150ms before firing confirm.
     _taskManager.DelayNext(Jitter(300, 150));
 
-    // Note: per AddonSalvageDialog (FFXIVClientStructs), the only checkbox
-    // exposed is BulkDesynchCheckboxNode (entire-stack), which we never touch.
-    // Untradable/unique items do NOT need a pre-Confirm checkbox tick — if
-    // they pop a SelectYesno confirmation after Confirm, that's handled
-    // separately. This was a misread of the spec; chat-log "I have to check
-    // the box each time" referred to a different setup, not this dialog.
-    _taskManager.Enqueue(() => { FireSalvageDialogConfirm(); return true; },
+    // AddonSalvageDialog exposes only BulkDesynchCheckboxNode (untouched); untradable
+    // and unique items show a post-Confirm SelectYesno popup instead of a pre-Confirm tick.
+    _taskManager.Enqueue(() => { LiveActor.FireSalvageDialogConfirm(); return true; },
       $"DesynthConfirm_{item.Name}");
 
-    // If a SelectYesno popup appears (untradable/unique confirmation), click
-    // Yes. Non-blocking — if the popup never shows, we move on to wait for
-    // SalvageResult below.
+    // Confirm optional SelectYesno popup for untradable/unique items (non-blocking).
     if (item.RequiresUntradableConfirm)
     {
       _taskManager.DelayNext(Jitter(400, 150));
-      _taskManager.Enqueue(() => { TryConfirmSelectYesno(); return true; },
+      _taskManager.Enqueue(() => { LiveActor.TryConfirmSelectYesno(); return true; },
         $"DesynthYesno_{item.Name}");
     }
 
-    // Wait for SalvageResult — strict, abort-on-timeout. Per Q1 (2026-05-03
-    // in-game observation), SalvageResult always fires after every desynth.
-    // This is the act's server round trip, so it draws the shared ceiling
-    // (ServerRoundTripCeilingMs), not the UI-local 4000ms band above.
+    // Wait for SalvageResult (strict server round-trip ceiling, abort on timeout).
     _taskManager.DelayNext(Jitter(600, 200));
     _taskManager.Enqueue(WaitForAddon("SalvageResult", Plugin.Configuration.ServerRoundTripCeilingMs),
       $"DesynthWaitResult_{item.Name}");
@@ -797,17 +650,19 @@ internal sealed class DesynthOrchestrator : IDisposable
 
     // Log the act.
     _processed++;
-    _run.RecordProgress(1, 0, DateTime.UtcNow); // one item done; the melt earns no gil
-    Plugin.Ledger.AddEntry(ItemOutcome.Desynthed, item.Name,
-      $"desynthed{(item.IsHq ? " (HQ)" : "")}");
-    Plugin.Ledger.IncrementProcessed();
+    _run.RecordProgress(1, 0, Plugin.Clock.UtcDateTime()); // one item done; the melt earns no gil
+    Plugin.RunLog.AddEntry(ItemOutcome.Desynthed, RunLogVoice.Name(item.Name, item.IsHq),
+      "desynthed", itemId: item.ItemId, isHq: item.IsHq);
+    Plugin.RunLog.IncrementProcessed();
 
     // V20: stamp the standing routing receipt - the item's Desynth exit
     // executed. Only the newest unexecuted receipt takes the stamp, so stack
     // continuations after the first act are no-ops.
     RoutingReceiptStamp.Executed(item.ItemId, item.IsHq, "Desynthed");
+    try { GilStorage.ConsumePullIntent(item.ItemId, item.IsHq, nameof(StandingAction.Melt)); }
+    catch (Exception ex) { Svc.Log.Warning($"[Desynth] Pull intent not consumed for {item.ItemId}: {ex.Message}"); }
 
-    // Long-pause injection — counted per-act, not per-queue-item, so a stack
+    // Long-pause injection - counted per-act, not per-queue-item, so a stack
     // of 99 contributes 99 acts toward the next pause. Decrement first; if
     // <= 0, inject the pause AFTER advancing the chain (so the pause sits
     // between this act's dismiss and the next act's start).
@@ -822,7 +677,7 @@ internal sealed class DesynthOrchestrator : IDisposable
     int nextAgentIndex = FindAgentIndex(item);
     bool stackHasMore = nextAgentIndex >= 0;
 
-    // Inter-act beat — humanized base + jitter, plus optional long pause.
+    // Inter-act beat - humanized base + jitter, plus optional long pause.
     int interActMs = Jitter(Plugin.Configuration.DesynthPerActionBaseMs, 400);
     if (injectLongPause)
       interActMs += _random.Next(3000, 8001);
@@ -836,7 +691,7 @@ internal sealed class DesynthOrchestrator : IDisposable
     else
     {
       // Stack depleted. Close SalvageResult and advance queue.
-      _taskManager.Enqueue(() => { DismissSalvageResult(); return true; },
+      _taskManager.Enqueue(() => { LiveActor.DismissSalvageResult(); return true; },
         $"DesynthClose_{item.Name}");
       _queue!.Dequeue();
       _taskManager.Enqueue(ProcessNext, "DesynthProcessNext");
@@ -847,7 +702,7 @@ internal sealed class DesynthOrchestrator : IDisposable
 
   /// <summary>
   /// Returns a task that polls until the named addon is ready or the timeout
-  /// elapses. Aborts the run if the timeout hits — a stale UI state means
+  /// elapses. Aborts the run if the timeout hits - a stale UI state means
   /// we'd misclick.
   ///
   /// Deadline is captured lazily on first poll (not at enqueue time), so the
@@ -858,20 +713,15 @@ internal sealed class DesynthOrchestrator : IDisposable
     long? deadline = null;
     return () =>
     {
-      deadline ??= Environment.TickCount64 + timeoutMs;
-      unsafe
-      {
-        if (GenericHelpers.TryGetAddonByName<AtkUnitBase>(addonName, out var a)
-            && GenericHelpers.IsAddonReady(a))
-          return true;
-      }
-      if (Environment.TickCount64 > deadline)
+      deadline ??= Plugin.Clock.NowMs + timeoutMs;
+      if (LiveGame.IsReady(addonName))
+        return true;
+      if (Plugin.Clock.NowMs > deadline)
       {
         Svc.Chat.PrintError($"[Scrooge] Timeout waiting for {addonName}. Aborting.");
-        // Don't call _taskManager.Abort() from inside a task — corrupts the
-        // tick loop. CloseRunAborted only clears state (and stamps the run row
-        // aborted, which the old inline cleanup forgot); the remaining enqueued
-        // tasks see IsRunning == false and bail at their guard.
+        // Don't call _taskManager.Abort() from inside a task - corrupts the
+        // tick loop. CloseRunAborted clears state and stamps the run row aborted;
+        // remaining enqueued tasks see IsRunning == false and exit early.
         CloseRunAborted($"timeout waiting for {addonName}");
         return true;
       }
@@ -881,20 +731,18 @@ internal sealed class DesynthOrchestrator : IDisposable
 
   private void EndRun()
   {
-    // The terminal latch, at the one completion funnel: TryContinueOrEnd reaches
-    // here down four branches and ProcessNext down two, so a second arrival used to
-    // mean a second summary line and a second completion event. Now it is a no-op.
-    if (!_run.Complete(DateTime.UtcNow)) return;
-    Plugin.Ledger.EndRun();
-    // Captured before the teardown two lines down: the completion carries this run's
-    // id to the bell, which is the only way the yields it just made are admissible
-    // (review ruling S1 - the handler used to ask a run that was already null).
+    // Terminal latch at the single completion funnel so duplicate entries from
+    // TryContinueOrEnd and ProcessNext are no-ops.
+    if (!_run.Complete(Plugin.Clock.UtcDateTime())) return;
+    // Capture CurrentRun before teardown so the completion event passes its run id
+    // to the bell stage for yield admission.
     var melt = Plugin.CurrentRun;
-    if (Plugin.CurrentRun?.DesynthRunId is long runId)
+    RunCoordinator.Complete(melt);
+    if (melt?.DesynthRunId is long runId)
     {
       try
       {
-        Plugin.DesynthYieldStore?.EndRun(runId, DateTimeOffset.UtcNow);
+        Plugin.DesynthYieldStore?.EndRun(runId, Plugin.Clock.UtcNow);
       }
       catch (Exception ex)
       {
@@ -904,11 +752,9 @@ internal sealed class DesynthOrchestrator : IDisposable
     Plugin.CurrentRun = null;
     _queue = null;
     RestoreWalkCategory();
-    // No flash here (ruled 08-15) - the completion handler owns the taskbar.
+    // Completion handler owns taskbar flashing.
     Svc.Chat.Print($"[Scrooge] Desynthed {_processed} items.");
-    // The reachability gap, beside the summary it corrects (fail loud even on
-    // success - a clean-sounding melt that left routed items behind is the lie
-    // the Rattan Sofa sat inside for two rounds).
+    // Report any pile reachability gap beside the summary so partial melts never look complete.
     if (_unreachableLine is string unreachable)
     {
       Svc.Chat.PrintError($"[Scrooge] {unreachable}");
@@ -919,7 +765,7 @@ internal sealed class DesynthOrchestrator : IDisposable
     RunFlow.ReportDone(RunKind.Melt, melt);
   }
 
-  /// <summary>Random 8..15 — items between long-pause injections.</summary>
+  /// <summary>Random 8..15 - items between long-pause injections.</summary>
   private int NextPauseInterval() => _random.Next(8, 16);
 
 }

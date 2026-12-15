@@ -3,29 +3,16 @@ using Scrooge.Windows;
 namespace Scrooge;
 
 /// <summary>
-/// WHAT THE PRICING PASS SAYS, composed away from the game (review pricing split,
-/// 2026-08-16).
+/// Pure pricing-pass phrasing derived solely from a <see cref="PricingItem"/> and a
+/// <see cref="LaneDecision"/>, compiled into <c>Scrooge.Tests</c>.
 ///
-/// <para>Four sentences and one run-log row, all of them derived from a
-/// <see cref="PricingItem"/> and a <see cref="LaneDecision"/> and nothing else. They
-/// used to sit as private statics inside the pipeline, wedged between unsafe addon
-/// reads, where nothing could reach them - which meant the wording of a HOLD (the row
-/// a player actually comes back to) was the one part of the pass with no pins on it.
-/// Pure decision core in the <see cref="RunLogVoice"/> mold: no game reads, no storage,
-/// no config statics. Compiled into Scrooge.Tests as a linked source.</para>
-///
-/// <para>Two operands are passed in rather than read here, and both for the same
-/// reason - they are the only things these sentences needed from a running plugin.
-/// The <c>EffectiveFloor</c> arrives as an argument (the floor's own words differ
-/// between the player's minimum, the vendor and the Enclave), and the run-log row is
-/// RETURNED rather than filed, because
-/// <c>Plugin.Ledger</c> is a surface and this is a voice.</para>
+/// <para><c>EffectiveFloor</c> is passed in explicitly and run-log rows are returned
+/// rather than written so this module remains free of game, storage, and config statics.</para>
 /// </summary>
 internal static class PricingVoice
 {
   /// <summary>
-  /// The row's own name column, quality included. The voice composers leave the item
-  /// out of the sentence (Movement 1), so the name has to arrive as the name.
+  /// Row name column including HQ marker, because voice sentences omit the item name.
   /// </summary>
   internal static string VoiceName(PricingItem? item, string cleanName)
     => RunLogVoice.Name(cleanName, item?.IsHq ?? false);
@@ -91,11 +78,11 @@ internal static class PricingVoice
   }
 
   /// <summary>
-  /// One run-log line per non-routine lane outcome, named with its evidence —
+  /// One run-log line per non-routine lane outcome, named with its evidence -
   /// never a generic costume (disguised lines make features look unbuilt, and
-  /// these lines double as calibration data). A plain Undercut stays quiet: it
-  /// is the ordinary adjusted path the run log already counts, and under A10 it
-  /// is what most boards produce.
+  /// these lines double as calibration data). In RunMode.Pinch, a plain Undercut
+  /// stays quiet (the ordinary adjusted path); RunMode.Hawk logs routine posts
+  /// via ItemOutcome.Listed in PricingPass.
   ///
   /// <para>Returns the row rather than filing it: null means "this outcome has
   /// nothing to say", which is the common case.</para>

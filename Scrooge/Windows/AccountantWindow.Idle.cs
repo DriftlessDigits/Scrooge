@@ -1,5 +1,6 @@
 using Dalamud.Bindings.ImGui;
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
 
@@ -19,21 +20,38 @@ namespace Scrooge.Windows;
 /// </summary>
 internal sealed partial class AccountantWindow
 {
-  /// <summary>
-  /// The dashboard's strip: the world readouts, and a DOOR to the Round.
-  ///
-  /// <para><b>The launch left this strip (Movement 3).</b> It used to carry Make the
-  /// Rounds, the step boxes, the plan line and the resume line - so the only way to
-  /// start an errand was through the dashboard, and the only way to read what is on
-  /// the market was to start one. Both halves of that are fixed by the same move: the
-  /// launch preview went to the Round's own window (it IS the idle screen there), and
-  /// the standing asks came here. What is left is what the strip was always for -
-  /// what the board was scored against - plus one button that opens a window and
-  /// starts nothing.</para>
-  /// </summary>
-  internal void DrawDashboardStrip()
+  /// <summary>Draws the dashboard header readout strip and optional Open Rounds door button.</summary>
+  internal void DrawDashboardStrip(bool includeButton = true)
   {
     var deck = DashboardDeck();
+    if (!includeButton)
+    {
+      DrawDashboardReadoutsAndStatus(deck);
+      return;
+    }
+
+    if (ImGui.GetContentRegionAvail().X >= 520f && ImGui.BeginTable("##DashStrip", 2, ImGuiTableFlags.SizingStretchProp))
+    {
+      ImGui.TableSetupColumn("Readouts", ImGuiTableColumnFlags.WidthStretch, 1f);
+      ImGui.TableSetupColumn("Door", ImGuiTableColumnFlags.WidthFixed, 145f);
+      ImGui.TableNextRow();
+
+      ImGui.TableNextColumn();
+      DrawDashboardReadoutsAndStatus(deck);
+
+      ImGui.TableNextColumn();
+      DrawDashboardRoundButton(fillWidth: true);
+
+      ImGui.EndTable();
+      return;
+    }
+
+    DrawDashboardReadoutsAndStatus(deck);
+    DrawDashboardRoundButton(fillWidth: false);
+  }
+
+  private void DrawDashboardReadoutsAndStatus(DeckState deck)
+  {
     DrawDashboardReadouts(deck);
 
     // The errand's own state, in one line, because a dashboard that said nothing
@@ -42,91 +60,59 @@ internal sealed partial class AccountantWindow
     if (_conductor.Plan.Active)
       ImGui.TextColored(ScroogeColors.Amber,
         _conductor.Plan.Halted ? "A Round is holding." : "A Round is underway.");
+  }
 
-    if (ImGui.Button($"{AccountantPlan.DoorLabel(_conductor.Plan.Active)}###roundDoor"))
+  /// <summary>Draws the Open Rounds button on the dashboard header.</summary>
+  internal void DrawDashboardRoundButton(bool fillWidth = false)
+  {
+    var size = fillWidth ? new Vector2(-1, 0) : Vector2.Zero;
+    if (ImGui.Button($"{AccountantPlan.DoorLabel(_conductor.Plan.Active)}###roundDoor", size))
       Plugin.OpenRoundDoor();
     if (ImGui.IsItemHovered())
       ImGui.SetTooltip(_conductor.Plan.Active
-        ? "Opens the Round you are in - the rail, the step you are on, and its verbs."
-        : "Opens the Round's own screen: the plan, the fit check, and Make the Rounds. Nothing starts until you press it there.");
+        ? "Opens your active Round to show progress and next steps."
+        : "Opens the Rounds window to check bag scope and start a Round. Nothing starts until you press Start Round.");
   }
 
   /// <summary>
-  /// THE READOUTS - what the board was scored against, and what the world is doing
-  /// while it was. Was the Ledger window's header; every line of it is status about
-  /// the WORLD rather than a decision about a row, which is exactly why it survived
-  /// the desk and moved to the dashboard.
-  ///
-  /// <para><b>THE BLOCK RE-LAY (ruled 08-22, off the player's own screenshot).</b> Every
-  /// readout used to chain <c>SameLine</c> + <c>ImGui.Text</c> onto one running sentence,
-  /// which broke twice over. <b>It clipped:</b> <c>Text</c> does not wrap, so the live
-  /// line ended "retry in 2" - the seconds of a countdown fell off the right edge, and
-  /// the one readout whose whole point is a number lost its number. <b>And it welded five
-  /// instruments together:</b> the read's age, the board's operands, a fetch fault, a
-  /// fleet advisory and the seal overflow, joined by " - " and separated by " - " so the
-  /// reader had no way to tell a new instrument from a new clause of the last one.</para>
-  ///
-  /// <para>So the block is laid out by INSTRUMENT FAMILY now. Line one is the read and
-  /// its clocks. Line two is the board's operands - the numbers every verdict below was
-  /// scored against. Every advisory below that gets a line of its own and only when it
-  /// fires, and every one of them is <c>TextWrapped</c>, so nothing in this block can
-  /// clip again. A quiet night renders two lines.</para>
+  /// Draws stacked world-readout lines shared by the dashboard strip and Idle front door:
+  /// scan clocks on line 1, routing operands (venture stock, seal discount, protected holds)
+  /// on line 2, and separate wrapped advisories for Universalis queue status and fleet capacity.
   /// </summary>
   private void DrawDashboardReadouts(DeckState deck)
   {
-    // "The board speaks in last-read tense" is the design mantra; the player gets the
-    // fact it encodes (strings-two): these prices are from the last scan, not live -
-    // and the parenthetical beside it carries THE TWO CLOCKS (ruled 08-21, pen 6):
-    // the pinch's read age and recon's, which are the two reads every verdict below
-    // was scored against. The market_events tally that used to ride here is gone -
-    // it only counted what our own runs saw, so it was self-observation dressed as
-    // market news.
+    // Line 1: last-read disclaimer and scan-ripeness clocks (last bell scan and recon cache freshness).
     ImGui.Text("prices as of your last read");
     ImGui.SameLine();
-    ImGui.TextDisabled($"({RipenessSensors.HeaderClocks(_cache.LastFullScanAt, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), _cache.ReconLastBankedAt, _cache.ReconBankedCount)})");
+    ImGui.TextDisabled($"({RipenessSensors.HeaderClocks(_cache.LastFullScanAt, Plugin.Clock.UnixSeconds(), _cache.ReconLastBankedAt, _cache.ReconBankedCount)})");
 
-    // ------------------------------------------------------------------
-    // LINE 2 - THE BOARD'S OPERANDS. The numbers the router was judging when it
-    // scored the rows below. Its segments chain, because they are one instrument;
-    // nothing else in this method chains onto them.
-    // ------------------------------------------------------------------
+    // Line 2: routing operands currently governing bag verdicts.
 
-    // PROTECTED HOLDS ARE A CONFIG FACT, NOT A STATE (ruled 08-06) - and only when
-    // there are any, because "0 held" is a sentence about nothing.
-    var heldCount = _cache.Items.Count(i => i.ActivePile == BoardPile.Silent
-      && i.Pile == RoutingExit.Hold);
+    // Show protected hold count only when nonzero.
+    var heldCount = _cache.Items.Count(i => i.Verdict.Exit == RoutingExit.Hold);
 
-    // The curve's verdict CARRIES the stock (V15), so the bare token count stands
-    // down when it fires: one telling of one number, whichever instrument owns it.
+    // When the seal curve discounts GC values, replace the plain stock line with the discounted warning.
     var sealsBit = _cache.VentureStock is not null && _cache.SealRate.Discounted;
     var started = false;
 
     if (_cache.VentureStock is int stock)
     {
+      var stockLine = IdlePlan.VentureStockLine(stock, sealsBit, _cache.SealRate.Factor);
       if (!sealsBit)
       {
-        // The stock IS the routing operand (the seal S-curve, 2026-08-05): the
-        // readout shows the number the router is judging. No projection, no runway
-        // - the dial is tokens, the same dial Drift thinks in.
-        ImGui.TextWrapped($"{stock:N0} venture tokens");
+        // Undiscounted: display raw venture token stock.
+        ImGui.TextWrapped(stockLine);
         started = true;
       }
       else
       {
-        // V15: THE VERDICT AND ITS LIVE OPERAND, and nothing else. The curve's
-        // anchors are the SealCurve knobs' own business - a readout that recited
-        // them would be the configuration standing where the decision belongs.
+        // Discounted: show the effective seal-to-gil rate in the tooltip without reciting curve bounds.
         ImGui.PushStyleColor(ImGuiCol.Text, ScroogeColors.Amber);
-        ImGui.TextWrapped(_cache.SealRate.Factor <= 0.0
-          ? $"seals at 0% of face - stocked past the melt line - {stock:N0} ventures stocked."
-          : $"seals at ~{_cache.SealRate.Factor * 100:0}% of face - {stock:N0} ventures stocked.");
+        ImGui.TextWrapped(stockLine);
         ImGui.PopStyleColor();
-        // ONE plain sentence (ruled 08-16 round walk, red-pen 1): the fact and the
-        // consequence, in the rates this round actually multiplied by. No curve
-        // talk, no config anchors.
         if (ImGui.IsItemHovered())
           ImGui.SetTooltip(
-            $"{_cache.SealRate.EffectiveRate:0.##} gil/seal this round instead of {_cache.SealRate.BaseRate}, so melt wins more rows.");
+            $"{_cache.SealRate.EffectiveRate:0.##} gil/seal this round instead of {_cache.SealRate.BaseRate}, so desynth wins more rows.");
         started = true;
       }
     }
@@ -136,43 +122,32 @@ internal sealed partial class AccountantWindow
       if (started) ImGui.SameLine();
       ImGui.TextDisabled($"{(started ? "- " : "")}{heldCount} held");
       if (ImGui.IsItemHovered())
-        ImGui.SetTooltip("Gear in a gearset, fully spiritbonded, or wearing materia - never auto-routed, by your own settings. Not a decision waiting on you; the router just leaves it alone.");
+        ImGui.SetTooltip("Protected gear (gearset, 100% spiritbond, or melded). Skipped automatically.");
     }
 
-    // Data-warming honesty (session 3, item 7; reworded 08-06): while Universalis
-    // lookups are out the board is scoring on what it has - say so, and count
-    // LOOKUPS, not "pending".
+    // Report active Universalis lookups or retry backoff on its own wrapped line.
     var statPending = UniversalisStats.PendingCount;
     var histPending = UniversalisHistory.PendingCount;
     var uniPending = statPending + histPending;
     if (uniPending > 0)
     {
-      // A HELD queue speaks in the line, not just the tooltip (Drift, 08-06: "not
-      // obvious that it is there"). Healthy stays amber; failed goes warning with the
-      // countdown.
-      // ITS OWN WRAPPED LINE (ruled 08-22). Chained onto the operand line this read
-      // "retry in 2" on the player's own screenshot - the countdown's seconds fell off
-      // the right edge of a Text that cannot wrap, on the one readout that exists to
-      // carry a number.
       var backoff = Math.Max(UniversalisStats.BackoffRemainingSeconds, UniversalisHistory.BackoffRemainingSeconds);
       var noun = uniPending == 1 ? "lookup" : "lookups";
       ImGui.PushStyleColor(ImGuiCol.Text, backoff > 0 ? ScroogeColors.Warning : ScroogeColors.Amber);
       ImGui.TextWrapped(backoff > 0
-        ? $"Universalis not answering - {uniPending} {noun} held, retry in {backoff / 60}m {backoff % 60:00}s"
+        ? $"Universalis not answering - {uniPending} {noun} held, retry in {Durations.Clock(backoff)}"
         : $"checking market data - {uniPending} {noun} out");
       ImGui.PopStyleColor();
       if (ImGui.IsItemHovered())
         ImGui.SetTooltip(
-          $"Universalis lookups still out: {statPending} world almanac (velocity/recency), {histPending} DC sale history."
-          + "\nLookups, not items - one item can owe both kinds, and the count covers every surface the board scores (bag, standing asks, slow movers)."
-          + "\nVerdicts marked \"~ community read\" may firm up on the next Refresh."
-          + (backoff > 0 ? "\nThe last fetch round failed - nothing is lost, the queue retries after the back-off." : ""));
+          $"Universalis lookups queued: {statPending} world stats (velocity/recency), {histPending} DC sale history."
+          + "\nOne item may need both lookups across bags, active listings, and slow movers."
+          + (backoff > 0 ? "\nThe last request failed; the queue will retry after the back-off." : ""));
     }
 
-    // The capacity advisory (gate 9b). STATES, never blocks - the hawk handles a full
-    // fleet honestly at the bell, and the observation may be a Round old.
+    // Fleet sell-slot advisory informs without blocking Round launch.
     var obsAge = FleetCapacity.ObservedAtUnix > 0
-      ? DateTimeOffset.UtcNow.ToUnixTimeSeconds() - FleetCapacity.ObservedAtUnix
+      ? Plugin.Clock.UnixSeconds() - FleetCapacity.ObservedAtUnix
       : (long?)null;
     if (FleetCapacity.Advisory(deck.Bell.ListCount, FleetCapacity.FreeSlots, obsAge) is { } capacity)
     {
@@ -180,57 +155,30 @@ internal sealed partial class AccountantWindow
       ImGui.TextWrapped(capacity.Text);
       ImGui.PopStyleColor();
       if (ImGui.IsItemHovered())
-        ImGui.SetTooltip("Free sell slots across the fleet, counted off the bell roster the last time a run read it. An advisory, not a gate: a hawk that outnumbers the slots lists what fits and says so at the bell.");
+        ImGui.SetTooltip("Free sell slots across your retainers from the last check. If queued listings exceed free slots, Scrooge lists what fits.");
     }
-
-    // The seal-runway advisory banner is GONE from the dashboard (ruled 08-16 round
-    // walk, red-pen 1): the readout tag + its hover already say the discount, and a
-    // third telling repeated the token count and the rates on the same screen.
-    // GatePlan.SealDiscountAdvisory itself survives for any surface that has no tag.
-
-    DrawSealOverflowNote(deck.Seals);
   }
 
+  private string _frontDoorFilter = "";
+
   /// <summary>
-  /// MAKE THE ROUNDS - the Round's one entry, and the counts that advertise the next
-  /// one. This is the launch strip's arithmetic in its new seat.
-  ///
-  /// <para><b>What it kept:</b> the per-run step checkboxes (unchecking one DEFERS
-  /// that step tonight - see <see cref="RoundSkips"/>), the plan line with the
-  /// deferrals folded in, and the fit check's two clocks.</para>
-  ///
-  /// <para><b>What it LOST, and why:</b> the rulings lock. "N rulings needed" used to
-  /// refuse the launch, because the launch was the last press before the act half.
-  /// It is not any more - the hinge is (ruled Q1) - and a Look half that reads boards
-  /// needs no rulings at all. So the count still renders here, as an ADVERTISEMENT of
-  /// what the next hinge will ask for, and the button starts the Round anyway. The
-  /// gate did not weaken; it moved to where it bites.</para>
-  ///
-  /// <para><b>Where it is drawn (Movement 3):</b> the Round's own window, as the idle
-  /// screen. It sat on the gil dashboard, which meant every errand started with a trip
-  /// through eleven tabs of readouts - and meant a player who only wanted to READ the
-  /// dashboard had a launch button in his way. The preview is the screen the door
-  /// opens now; the dashboard keeps the world readouts and a door.</para>
-  ///
-  /// <para><b>The live and ended branches are gone from here.</b> A live Round draws
-  /// the WIZARD, and an owed report draws over this preview rather than inside it -
-  /// both are <see cref="AccountantPlan.ScreenFor"/>'s call, made once, at the top of
-  /// the screen. This method only ever runs with no Round underway.</para>
+  /// Icon IDs for live bag inventory veils while the Hawk Wares front door is open:
+  /// green = included in <see cref="RoundScope"/>, amber = Always Vendor.
+  /// Served from <see cref="BoardCache"/> without per-frame sheet or bag scans.
   /// </summary>
-  private void DrawLaunchPreview(DeckState deck)
+  internal (HashSet<int> Included, HashSet<int> Vendor) GetInventoryVeilIconIds()
+    => _cache.InventoryVeilIcons(_conductor.Scope);
+
+  /// <summary>
+  /// Idle Round front door: readouts, Hawk Wares bag checklist with per-Round
+  /// skips, overall remaining estimate, and the two launch modes (Start Round
+  /// and Reprice Listings).
+  /// </summary>
+  private void DrawLaunchPreview(DeckState deck, int standingCount, bool hideLastRoundFooter = false)
   {
-    // The readouts lead the preview for the same reason they lead the dashboard: the
-    // plan line and the fit check below are only as good as the read they were scored
-    // against, and the age of that read is the first thing worth knowing before a
-    // press. Same method, one implementation - the dashboard hosts it too.
     DrawDashboardReadouts(deck);
     ImGui.Separator();
 
-    // THE RETIREMENT, AT THE DOOR (B1.4, ruled 08-21). If a parked round was dropped
-    // on restore for being too old, this is the screen the player opens looking for
-    // it - so this is where he is told, above the plan that replaced it. It used to
-    // be a chat error fired on the first frame after a reload, which is nowhere near
-    // the moment he goes looking.
     if (IdlePlan.RetiredRoundLine(_conductor.RetiredStaleRound,
           Plugin.Configuration.RoundStalenessCeilingHours) is { Length: > 0 } retired)
     {
@@ -240,126 +188,312 @@ internal sealed partial class AccountantWindow
       ImGui.Separator();
     }
 
-    // The plan, VERTICAL (SF-P1), and the boxes RIDE THE PLAN (ruled 08-15 shake).
-    // The checkbox strip and the plan were the same six stages listed twice; now each
-    // plan row leads with its own enable checkbox, so the idle screen reads as a
-    // pre-flight checklist. Unchecking DEFERS that step for this Round only - the
-    // boxes re-check themselves when it ends, so skipping is always a fresh act.
-    DrawIdlePlan(deck);
-
-    // The fit check speaks before the press - the two clocks, or why one is blind.
-    DrawFitLine(deck.Fit);
+    DrawHawkFrontDoor();
 
     var armed = RoundPlan.Order.Count(deck.HasWork);
     var turnInOnly = armed == 1 && deck.HasWork(RoundStage.TurnIn);
-    var walletFull = deck.Seals is { Ready: > 0, Fits: 0 };
-    // The rulings gate is the HINGE's, not the launch's - so the launch does not ask
-    // about it at all any more (the minors batch retired the parameter that this call
-    // site had been passing zero to since unit 5).
+    var wallet = Plugin.Game.CompanySeals();
+    var walletFull = wallet is { Current: var cur, Max: var cap } && cap > 0 && cur >= cap;
     var launch = LaunchControl.Assess(armed, turnInOnly, walletFull);
+    var canRepriceListings = _cache.HasRetainerScan || _cache.Listed.Count > 0 || standingCount > 0;
 
-    // BELOW the checklist (ruled 08-15 shake): you read the plan, you check the fit,
-    // THEN you press - a launch button above the list was the trigger before the
-    // pre-flight. This preview only draws INSIDE the Round's window, so the press
-    // changes the screen under itself (preview -> wizard) rather than opening anything.
+    ImGui.Spacing();
+    if (IdlePlan.EstimatedRoundLine(launch.CanFire, deck.EstRoundMs) is { Length: > 0 } estLine)
+    {
+      ImGui.TextDisabled(estLine);
+      ImGui.SameLine();
+      ImGui.TextDisabled("|");
+      ImGui.SameLine();
+    }
+    DrawFitLine(deck.Fit);
+
+    ImGui.Spacing();
     ImGui.BeginDisabled(!launch.CanFire);
-    if (ImGui.Button("Make the Rounds###roundStart"))
-      _conductor.StartRound();
+    ImGui.PushStyleColor(ImGuiCol.Button, ScroogeColors.CardActiveBorder);
+    if (ImGui.Button("Start Round###roundStart"))
+      _choices.Make(new PlayerChoice.StartRound(RoundMode.FullRound));
+    ImGui.PopStyleColor();
     ImGui.EndDisabled();
     if (launch.CanFire && ImGui.IsItemHovered())
-      ImGui.SetTooltip("Pinch, recon, the hinge, melt, bell, turn in - in order. The Look half runs unblocked; you rule at the hinge, and nothing irreversible happens until you press Continue.");
+      ImGui.SetTooltip("Full Round: Listings -> Bag Scan -> Review -> Desynth -> Retainers -> GC Turn-in. Unchecked items are skipped for this Round only.");
+
+    ImGui.SameLine();
+    ImGui.BeginDisabled(!canRepriceListings);
+    if (ImGui.Button("Reprice Listings###repriceStart"))
+      _choices.Make(new PlayerChoice.StartRound(RoundMode.RepriceListings));
+    ImGui.EndDisabled();
+    if (canRepriceListings && ImGui.IsItemHovered())
+      ImGui.SetTooltip("Check standing listings -> Review any flagged listings -> update Retainers if needed.");
 
     if (!launch.CanFire)
     {
       ImGui.SameLine();
       ImGui.TextDisabled(launch.Companion);
       if (launch.Block == LaunchBlock.SealWalletFull && ImGui.IsItemHovered())
-        ImGui.SetTooltip("The turn-in is the only work there is and your seal wallet has no room for any of it. Spend some seals, or uncheck GC turn-in and run the rest.");
+        ImGui.SetTooltip("GC Turn-in is the only remaining work and your seal wallet is full. Spend some seals, then Start Round.");
     }
 
-    // THE PENDING RULINGS, as an advertisement (ruled Q4: this window is not a desk).
-    // The number is the hinge's own gate count, so what it says here and what the
-    // Continue refuses over are one arithmetic - it just has no button attached. ONE
-    // SENTENCE, capped there by ruling (SF-P1): no rows, no items, no buttons.
-    if (IdlePlan.WaitingDecisions(deck.RulingsNeeded) is { Length: > 0 } waiting)
+    if (!hideLastRoundFooter)
     {
-      ImGui.PushStyleColor(ImGuiCol.Text, ScroogeColors.Amber);
-      ImGui.TextWrapped(waiting);
-      ImGui.PopStyleColor();
-      if (ImGui.IsItemHovered())
-        ImGui.SetTooltip("Rows that would ride a step of this Round if you ruled on them. You rule at the hinge, against boards recon read minutes earlier - not here, and not tonight on yesterday's data.");
-    }
-
-    // THE LAST ROUND, at the bottom, quiet: history under the plan rather than over it.
-    // Absent until a round has ended - see LastRoundTally for what survives to here.
-    if (IdlePlan.LastRoundLine(Plugin.Configuration.LastRound,
-          DateTimeOffset.Now, DateTimeOffset.Now.Offset) is { Length: > 0 } last)
-    {
-      ImGui.Separator();
-      ImGui.TextDisabled(last);
-      if (ImGui.IsItemHovered())
-        ImGui.SetTooltip("What the previous Round's steps reported processing, each in that step's own units - the same tallies its rail showed while it walked. It is history: nothing here is about the Round you are about to start.");
+      var localNow = Plugin.Clock.UtcNow.ToLocalTime();
+      if (IdlePlan.LastRoundLine(Plugin.Configuration.LastRound,
+            localNow, localNow.Offset) is { Length: > 0 } last)
+      {
+        ImGui.Separator();
+        ImGui.TextDisabled(last);
+        if (ImGui.IsItemHovered())
+          ImGui.SetTooltip("Summary from your last completed Round.");
+      }
     }
   }
 
   /// <summary>
-  /// THE IDLE PLAN, DOWN THE PAGE (SF-P1, 2026-08-15) - the wizard's rail, drawn for a
-  /// round that has not started.
-  ///
-  /// <para>Same <see cref="StageRail.Build"/>, same <see cref="AccountantPlan.RailBody"/>
-  /// wording, same dither and the same hover as
-  /// <see cref="DrawVerticalRail"/> - so the plan a player reads before the press and
-  /// the rail he watches during the run are one sentence per stage, not two spellings of
-  /// it. The composition is <see cref="IdlePlan.Plan"/>'s; this only colours it.</para>
-  ///
-  /// <para><b>The enable checkbox sits in the glyph's seat</b> (ruled 08-15 shake): the
-  /// old separate checkbox strip and this plan were the same six stages listed twice,
-  /// and an idle rail where every state is Pending was a column of dots. Mid-round the
-  /// wizard's rail keeps the glyphs - states are the story there, and the boxes are not
-  /// flippable once the Round is walking.</para>
-  ///
-  /// <para><b>Nothing is current, halted, or done</b>, because no round is underway: the
-  /// marks are handed in as constants rather than read off the cursor, which is what
-  /// makes the tense rule structural. A row cannot say what a stage DID on a screen that
-  /// has no run behind it (see the tense note on <see cref="IdlePlan"/>).</para>
-  ///
-  /// <para>The armed pinch's forecast rides in the same way it does mid-round - the
-  /// deck's own <c>PinchAsks</c>, which is the fit check's operand two lines down, so the
-  /// pinch row and the fit line cannot price one errand off two reads (SF-P2).</para>
+  /// Hawk Wares front-door checklist styled on Counting House cards:
+  /// filters all bag items Scrooge considers (listable items + routable gear),
+  /// manages per-Round inclusions via <see cref="RoundScope"/>, and lets the
+  /// player ban variants inline.
   /// </summary>
-  private void DrawIdlePlan(DeckState deck)
+  private void DrawHawkFrontDoor()
   {
-    var rows = StageRail.Build(deck.CountOf, deck.HasWork,
-      // No round: nothing done, nothing current, nothing halted, nothing in flight.
-      _ => false, current: null, halted: null, RoundConductor.RateFor, liveRunEtaMs: null, deck.PinchAsks);
+    var allRows = _cache.FrontDoorRows;
+    var scope = _conductor.Scope;
 
-    foreach (var row in IdlePlan.Plan(rows, deck.Skipped, deck.Seals?.PlanSuffix ?? ""))
+    var selectedCount = 0;
+    var vendorCount = 0;
+    var marketSelectedCount = 0;
+    foreach (var row in allRows)
     {
-      // The box leads the row - the glyph's seat. Its label is empty (the sentence
-      // beside it is the label); the ### id keeps the strip-era per-stage identity.
-      var run = !_conductor.Skipped.Contains(row.Stage);
-      if (ImGui.Checkbox($"###skip{row.Stage}", ref run))
+      if (row.IsAlwaysVendor)
       {
-        _conductor.SetStageSkipped(row.Stage, skipped: !run);
+        vendorCount++;
+        continue;
       }
-      if (ImGui.IsItemHovered())
-        ImGui.SetTooltip("Unchecked = deferred THIS ROUND: it flows past the step and nothing about the rows changes - no re-routing, no re-staging, they simply wait. The boxes re-check themselves when the Round ends.");
+      if (scope.IsIncluded(row.ItemId, row.IsHq, row.HasPullIntent))
+      {
+        selectedCount++;
+        if (row.IsListable) marketSelectedCount++;
+      }
+    }
 
-      var color = row.State == RailState.Empty || row.Deferred
-        ? new Vector4(ScroogeColors.Muted.X, ScroogeColors.Muted.Y, ScroogeColors.Muted.Z,
-            ScroogeColors.Muted.W * 0.45f)
-        : ScroogeColors.Muted;
+    var badgeText = vendorCount > 0
+      ? $"{selectedCount} selected (+ {vendorCount} vendor)"
+      : $"{selectedCount} selected";
+    var badgeColor = vendorCount > 0 ? ScroogeColors.Amber : ScroogeColors.Earned;
+
+    var filter = _frontDoorFilter.Trim();
+    var visible = filter.Length == 0
+      ? allRows
+      : allRows.Where(r => r.Name.Contains(filter, StringComparison.OrdinalIgnoreCase)).ToList();
+
+    // Reserve bottom rows for ETA/fit note, Start Round / Reprice Listings buttons, and Last Round footer.
+    var reservedBottom = ImGui.GetFrameHeightWithSpacing() * 3.8f + ImGui.GetTextLineHeightWithSpacing() * 2.2f;
+    var maxCardHeight = Math.Max(130f, ImGui.GetContentRegionAvail().Y - reservedBottom);
+    var headerAndToolbarHeight = ImGui.GetFrameHeightWithSpacing() * 3.4f + ImGui.GetStyle().WindowPadding.Y * 2f;
+    var emptyBoxHeight = ImGui.GetTextLineHeight() + ImGui.GetStyle().WindowPadding.Y * 2f + 4f;
+    float cardHeight;
+    if (visible.Count == 0)
+    {
+      cardHeight = Math.Min(maxCardHeight, headerAndToolbarHeight + emptyBoxHeight + 12f);
+    }
+    else
+    {
+      var rowHeight = ImGui.GetFrameHeight() + ImGui.GetStyle().CellPadding.Y * 2f;
+      var naturalTableHeight = rowHeight * (visible.Count + 1) + 12f;
+      cardHeight = Math.Clamp(headerAndToolbarHeight + naturalTableHeight, 180f, maxCardHeight);
+    }
+
+    if (CountingHouseUi.BeginScrollCard("##hawkFrontDoorCard", cardHeight))
+    {
+      CountingHouseUi.DrawCardHeader("Bag Scope - Hawk Wares",
+        badge: badgeText, badgeColor: badgeColor);
+
+      // Search + capacity + bulk buttons toolbar.
+      var availW = ImGui.GetContentRegionAvail().X;
+      ImGui.SetNextItemWidth(Math.Clamp(availW * 0.34f, 130f, 220f));
+      ImGui.InputTextWithHint("##hawkFilter", "Filter bag items...", ref _frontDoorFilter, 64);
+
+      if (FleetCapacity.ObservedAtUnix > 0)
+      {
+        ImGui.SameLine();
+        var overCapacity = marketSelectedCount > FleetCapacity.FreeSlots;
+        ImGui.TextColored(overCapacity ? ScroogeColors.Spent : ScroogeColors.Muted,
+          $"({FleetCapacity.FreeSlots} sell slots)");
+      }
 
       ImGui.SameLine();
-      ImGui.PushStyleColor(ImGuiCol.Text, color);
-      ImGui.TextWrapped(row.Line);
-      ImGui.PopStyleColor();
-      if (ImGui.IsItemHovered())
-        // The bell's breakdown rode the old arrow-line's hover and stays reachable on
-        // the step it is about - "the bell is one door" is a fact about the bell.
-        ImGui.SetTooltip(row.Stage == RoundStage.BellRun
-          ? $"{RoundSkips.Hint(row.Stage)}\n\nOne door - {deck.Bell.Breakdown}: everything that needs a retainer, in one visit chain. The melt runs first so its yields ride the same bell."
-          : RoundSkips.Hint(row.Stage));
+      if (ImGui.SmallButton("Select All###hawkAll"))
+      {
+        scope.Clear();
+        _cache.ApplyScopeFilter();
+      }
+      ImGui.SameLine();
+      if (ImGui.SmallButton("Deselect All###hawkNone"))
+      {
+        foreach (var row in allRows)
+          if (!row.IsAlwaysVendor && !row.HasPullIntent)
+            scope.Skip(row.ItemId, row.IsHq);
+        _cache.ApplyScopeFilter();
+      }
+      ImGui.SameLine();
+      if (ImGui.SmallButton("Refresh###hawkRefresh"))
+        RefreshAll();
+
+      ImGui.Spacing();
+
+      if (visible.Count == 0)
+      {
+        CountingHouseUi.BeginInsetBox("##hawkEmpty", height: emptyBoxHeight);
+        ImGui.TextDisabled(allRows.Count == 0
+          ? "No routable or listable items currently in your bags."
+          : $"No bag items match \"{filter}\".");
+        CountingHouseUi.EndInsetBox();
+      }
+      else
+      {
+        var tableHeight = Math.Max(100f, ImGui.GetContentRegionAvail().Y);
+        var flags = ImGuiTableFlags.ScrollY | ImGuiTableFlags.RowBg
+          | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.SizingStretchProp;
+        if (ImGui.BeginTable("##HawkFrontDoorTable", 6, flags, new Vector2(0, tableHeight)))
+        {
+          ImGui.TableSetupScrollFreeze(0, 1);
+          ImGui.TableSetupColumn("Scope", ImGuiTableColumnFlags.WidthFixed, 46f);
+          ImGui.TableSetupColumn("Item", ImGuiTableColumnFlags.WidthStretch, 1f);
+          ImGui.TableSetupColumn("Route", ImGuiTableColumnFlags.WidthFixed, 68f);
+          ImGui.TableSetupColumn("Qty", ImGuiTableColumnFlags.WidthFixed, 44f);
+          ImGui.TableSetupColumn("Last Sale", ImGuiTableColumnFlags.WidthFixed, 86f);
+          ImGui.TableSetupColumn("", ImGuiTableColumnFlags.WidthFixed, 42f);
+          ImGui.TableHeadersRow();
+
+          for (var i = 0; i < visible.Count; i++)
+          {
+            var row = visible[i];
+            var included = scope.IsIncluded(row.ItemId, row.IsHq, row.HasPullIntent);
+            ImGui.TableNextRow();
+
+            // 1. Scope marker + checkbox / Sell indicator
+            ImGui.TableNextColumn();
+            if (row.IsAlwaysVendor)
+            {
+              CountingHouseUi.DrawStatusDot(ScroogeColors.Amber, radius: 3.5f);
+              ImGui.SameLine(0, 4f);
+              ImGui.TextColored(ScroogeColors.Amber, "Sell");
+              if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Always Vendor - sold directly at retainer or vendor.");
+            }
+            else if (row.HasPullIntent)
+            {
+              CountingHouseUi.DrawStatusDot(ScroogeColors.Earned, radius: 3.5f);
+              ImGui.SameLine(0, 4f);
+              var locked = true;
+              ImGui.BeginDisabled();
+              ImGui.Checkbox($"##hawkPull{i}", ref locked);
+              ImGui.EndDisabled();
+              if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Pulled from a retainer to process this Round (always included).");
+            }
+            else
+            {
+              CountingHouseUi.DrawStatusDot(included ? ScroogeColors.Earned : ScroogeColors.Muted, radius: 3.5f, filled: included);
+              ImGui.SameLine(0, 4f);
+              var check = included;
+              if (ImGui.Checkbox($"##hawkScope{i}", ref check))
+              {
+                scope.SetIncluded(row.ItemId, row.IsHq, check);
+                _cache.ApplyScopeFilter();
+              }
+              if (ImGui.IsItemHovered())
+                ImGui.SetTooltip(included
+                  ? "Included for this Round. Uncheck to skip across List, Desynth, GC Turn-in, and Vendor."
+                  : "Skipped for this Round only. Resets automatically on the next Round.");
+            }
+
+            // 2. Item name
+            ImGui.TableNextColumn();
+            var displayName = Format.Hq(row.Name, row.IsHq);
+            if (row.IsAlwaysVendor)
+              ImGui.TextColored(ScroogeColors.Amber, displayName);
+            else if (!included)
+              ImGui.TextDisabled(displayName);
+            else
+              ImGui.TextUnformatted(displayName);
+
+            // 3. Route hint
+            ImGui.TableNextColumn();
+            if (row.IsAlwaysVendor)
+              ImGui.TextColored(ScroogeColors.Amber, "vendor");
+            else
+              DrawFrontDoorRouteTag(row.RouteTag);
+
+            // 4. Qty (right-aligned)
+            ImGui.TableNextColumn();
+            CountingHouseUi.RightAligned(row.Quantity.ToString(), disabled: !included && !row.IsAlwaysVendor);
+
+            // 5. Last Sale (right-aligned)
+            ImGui.TableNextColumn();
+            if (row.LastSalePrice > 0)
+            {
+              CountingHouseUi.RightAligned(
+                $"{row.LastSalePrice:N0}",
+                color: row.LastSaleStale ? ScroogeColors.Amber : null);
+            }
+            else
+            {
+              CountingHouseUi.RightAligned("-", disabled: true);
+            }
+
+            // 6. Quick Ban
+            ImGui.TableNextColumn();
+            if (!row.IsAlwaysVendor && !row.HasPullIntent)
+            {
+              if (ImGui.SmallButton($"Ban##{i}"))
+              {
+                var banId = ItemVariant.Encode(row.ItemId, row.IsHq);
+                Plugin.Configuration.AlwaysVendorItemIds.Remove(banId);
+                Plugin.Configuration.BannedItemIds.Add(banId);
+                Plugin.Configuration.Save();
+                RefreshAll();
+              }
+            }
+          }
+
+          ImGui.EndTable();
+        }
+      }
+    }
+    CountingHouseUi.EndScrollCard();
+  }
+
+  private static void DrawFrontDoorRouteTag(RouteTagMap.Result tag)
+  {
+    var (label, color) = tag.Verdict switch
+    {
+      RouteTagMap.Verdict.Pass => ("list", ScroogeColors.Earned),
+      RouteTagMap.Verdict.GateDesynth => ("desynth", ScroogeColors.Amber),
+      RouteTagMap.Verdict.GateGc => ("turn-in", ScroogeColors.Warning),
+      RouteTagMap.Verdict.GateVendor => ("vendor", ScroogeColors.Muted),
+      RouteTagMap.Verdict.Unknown => ("review", ScroogeColors.Muted),
+      _ => ("", ScroogeColors.Muted),
+    };
+    if (label.Length == 0)
+    {
+      ImGui.TextDisabled("-");
+      return;
+    }
+
+    ImGui.TextColored(color, label);
+    if (ImGui.IsItemHovered())
+    {
+      if (tag.WinnerScore is long winner)
+      {
+        var head = tag.RunnerUpScore is long runnerUp
+          ? $"{label} {winner:N0} gil, next best {runnerUp:N0}."
+          : $"{label} {winner:N0} gil - no other exit had evidence.";
+        ImGui.SetTooltip(tag.Reason.Length > 0 ? $"{head}\n{tag.Reason}" : head);
+      }
+      else if (tag.Reason.Length > 0)
+      {
+        ImGui.SetTooltip(tag.Reason);
+      }
     }
   }
 }

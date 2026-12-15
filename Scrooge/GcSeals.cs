@@ -4,7 +4,7 @@ using Lumina.Excel.Sheets;
 namespace Scrooge;
 
 /// <summary>
-/// Grand Company Expert Delivery seal values — the fifth exit for gear
+/// Grand Company Expert Delivery seal values - the fifth exit for gear
 /// (gear → seals → venture tokens → quick ventures). Seal payout is a
 /// game-sheet lookup keyed by the item's item level; eligibility is
 /// "equippable gear of green rarity or better WITH an NPC sell value" -
@@ -33,11 +33,9 @@ internal static class GcSeals
   internal static int? For(uint itemId) => Explain(itemId).Seals;
 
   /// <summary>
-  /// THE SAME TEST, WITH ITS REASON (V9, ruled 08-22). The Desynth tab's GC Seals
-  /// column drew ONE dash over four different facts - "we can't read the item",
-  /// "it isn't gear", "the counter won't take it yet", and "it is eligible and pays
-  /// nothing" - which is four answers wearing one glyph. The eligibility law stays
-  /// here, in one place; only the reason is new, so no surface has to re-derive it.
+  /// Evaluates Expert Delivery eligibility and seal value along with the specific
+  /// <see cref="GcSealState"/> reason so UI callers never conflate unreadable items,
+  /// non-gear, too-new gear, and zero-seal items.
   /// </summary>
   internal static (int? Seals, GcSealState State) Explain(uint itemId)
   {
@@ -48,11 +46,8 @@ internal static class GcSeals
     if (item.Rarity < 2 || item.EquipSlotCategory.RowId == 0)
       return (null, GcSealState.NotGear);
 
-    // The counter also demands an NPC sell value. Current-tier gear ships with
-    // PriceLow zeroed (no "Sell to Vendor" line) and SE flips it later in the
-    // patch cycle - this IS the "too new" gate (finding #18's twin: one sheet
-    // column, observed live 07-22 when the counter refused the Vana'dielian
-    // pair; confirmed against Allagan Tools' Uses predicate 07-23).
+    // Current-tier gear ships with PriceLow == 0 (no NPC sell value) until SE
+    // enables Expert Delivery for it in a later patch.
     if (item.PriceLow == 0)
       return (null, GcSealState.TooNew);
 

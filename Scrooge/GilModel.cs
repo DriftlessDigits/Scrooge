@@ -15,7 +15,8 @@ public record SaleRecord
   public string Category { get; init; } = string.Empty;     // ItemUICategory name
   public int UnitPrice { get; init; }                       // Price per unit, in gil.
   public int Quantity { get; init; }
-  public long TotalGil => (long)UnitPrice * Quantity;
+  public long Amount { get; init; }
+  public long TotalGil => Amount > 0 ? Amount : (long)UnitPrice * Quantity;
   public bool IsHQ { get; init; }
   public string RetainerName { get; init; } = string.Empty;
   public string BuyerName { get; init; } = string.Empty;
@@ -108,6 +109,7 @@ public record StandingFlag
   public int OldPrice { get; init; }
   public int FlaggedPrice { get; init; }
   public string Status { get; init; } = "open";      // open | dismissed | actioned
+  public string Scope { get; init; } = string.Empty; // board | inventory | ''
 }
 
 /// <summary>

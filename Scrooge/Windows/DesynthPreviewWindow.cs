@@ -1,9 +1,7 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Windowing;
-using ECommons;
 using ECommons.DalamudServices;
 using FFXIVClientStructs.FFXIV.Client.UI.Agent;
-using FFXIVClientStructs.FFXIV.Component.GUI;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -18,12 +16,13 @@ namespace Scrooge.Windows;
 /// Opened on demand by DesynthLauncher; closes itself when the user clicks Run
 /// or when the SalvageItemSelector addon closes.
 /// </summary>
-internal sealed class DesynthPreviewWindow : Window
+internal sealed partial class DesynthPreviewWindow : Window, IDisposable
 {
   private List<DesynthItem> _items = [];
   private bool _confirmModalOpen;
   private List<DesynthItem> _pendingProtected = [];
   private HashSet<(uint ItemId, bool IsHq)> _meltPile = [];
+  private Dictionary<(uint ItemId, bool IsHq), DesynthReason> _meltReasons = [];
 
   public DesynthPreviewWindow()
     : base("Desynth Preview###DesynthPreview", ImGuiWindowFlags.None)
@@ -36,79 +35,146 @@ internal sealed class DesynthPreviewWindow : Window
   }
 
   /// <summary>
-  /// Re-scans AgentSalvage state and opens the window. Idempotent — calling
-  /// while open just refreshes the item list. Also refreshes the router so
-  /// the desynth-pile banner and tags reflect the bags as they are NOW, not
-  /// as of the last manual Refresh (Drift's call: launching this window IS
-  /// the moment the pile data matters).
+  /// Refreshes bag routing and scans <c>AgentSalvage</c> state before opening (or refreshing)
+  /// the preview window, unless a deferred <see cref="ScanOnNextFrame"/> is already queued.
   /// </summary>
-  public void OpenAndScan()
+  public unsafe void OpenAndScan()
   {
+    // The wait's scan is already one frame away, over a refresh it just ran: a press
+    // landing between its two frames is that scan, not a second one.
+    if (_scanPending) return;
     Plugin.Accountant.Refresh();
+    ScanAfterRefresh();
+  }
+
+  /// <summary>True between the wait's two proceed frames - <see cref="ScanOnNextFrame"/> is hooked.</summary>
+  private bool _scanPending;
+
+  /// <summary>
+  /// The scan half of <see cref="OpenAndScan"/>: read the salvage list and the bags as
+  /// they are NOW and build the preview's rows over the router's last refresh. Split out
+  /// so the salvage wait can run the refresh and the scan on two frames (see
+  /// <see cref="ScanOnNextFrame"/>); the rows, verdicts and order are the same.
+  /// </summary>
+  private void ScanAfterRefresh()
+  {
     _items = DesynthInventoryScanner.Scan();
-    // THE HIDDEN HALF OF THE PILE (decision walk, 2026-08-30): pile rows the
-    // window's filter is hiding render here as real, checkable rows - the
-    // checkbox is the contract, and the run's category walk melts the checked
-    // ones. Read from the bags directly, so no filter is touched at scan time.
+    var visible = _items.Count;
+    // Append queued Desynth rows currently hidden by the salvage window's category filter so they remain checkable.
     _items.AddRange(DesynthInventoryScanner.ScanHiddenPile(
       Plugin.Accountant.MeltPileVariants(), _items));
+    // Log agent list row count, active category, and visible/hidden breakdown on every scan.
+    var salvage = Plugin.Game.Salvage;
+    Svc.Log.Debug(
+      $"[Melt] preview scan: agent list {(salvage == null ? "null" : salvage.Rows.Count.ToString())}"
+      + $" (category {(salvage == null ? "?" : salvage.Category.ToString())})"
+      + $" -> {visible} visible row(s), {_items.Count - visible} hidden pile row(s)");
     // Inside a Round the Accountant is the host and this window stays down - the scan
     // still happens, because the hosted body reads exactly this list.
     IsOpen = !(Plugin.Accountant.RoundActive || Plugin.Accountant.RoundHeld);
   }
 
   /// <summary>
-  /// The Ledger's one-click entry for the Melt pile: opens the game's
-  /// desynthesis window if it is not already up (AgentSalvage), waits a beat
-  /// for the item list to populate, then opens this preview with the router's
-  /// Melt pile pre-selected. The player still fires Run here - that click is
-  /// where the protection modal lives, and it stays.
-  ///
-  /// <para>Both failure paths REPORT (WALK unit 9). The round marks a stage done at
-  /// fire time, so a melt stage whose window never opened would otherwise leave the
-  /// deck flowing on to the bell as though the pile had been worked. The report
-  /// halts the round and names the gap; outside a round it costs one refresh.</para>
+  /// Opens the game's desynthesis window if needed, waits for <c>AgentSalvage</c> to populate,
+  /// and pre-selects the queued Desynth pile. Reports a <see cref="RunKind.Melt"/> death through
+  /// <see cref="RunFlow.ReportDied"/> on failure so an active Round halts cleanly instead of
+  /// stalling in the staged state.
   /// </summary>
   public unsafe void OpenSalvageWithPileSelected()
   {
-    var alreadyOpen = GenericHelpers.TryGetAddonByName<AtkUnitBase>("SalvageItemSelector", out _);
+    var alreadyOpen = LiveGame.IsOpen("SalvageItemSelector");
     if (!alreadyOpen)
     {
-      var agent = AgentSalvage.Instance();
-      if (agent == null)
+      if (!LiveActor.ShowSalvage())
       {
         Svc.Chat.PrintError("[Scrooge] Couldn't reach the desynthesis agent.");
         RunFlow.ReportDied(RunKind.Melt, "couldn't reach the desynthesis agent", run: null);
         return;
       }
-      agent->AgentInterface.Show();
     }
 
-    Svc.Framework.RunOnTick(() =>
-    {
-      unsafe
-      {
-        if (!GenericHelpers.TryGetAddonByName<AtkUnitBase>("SalvageItemSelector", out _))
-        {
-          Svc.Chat.PrintError("[Scrooge] Desynthesis window didn't open - open it manually and retry.");
-          RunFlow.ReportDied(RunKind.Melt, "the desynthesis window didn't open", run: null);
-          return;
-        }
-      }
-      OpenAndScan();
-      SelectMeltPile();
-      // Round context: the melt step is the host, so raise THAT surface. The press
-      // contract B owes is made in the wizard, under the rail that says why.
-      if (Plugin.Accountant.RoundActive || Plugin.Accountant.RoundHeld)
-        Plugin.Accountant.IsOpen = true;
-    }, delay: TimeSpan.FromMilliseconds(alreadyOpen ? 50 : 600));
+    // Poll until the addon is ready and AgentSalvage populates rows, scanning as-is at SalvageListCeiling if a filtered category is empty.
+    _awaitOpenedAt = Plugin.Clock.UtcDateTime();
+    Svc.Framework.Update -= ScanOnNextFrame; // a re-open between the two frames starts over
+    _scanPending = false;
+    Svc.Framework.Update -= AwaitSalvageList; // defensive: never double-subscribe
+    Svc.Framework.Update += AwaitSalvageList;
   }
 
-  /// <summary>Selects exactly the router's Melt pile (protections excluded) - the same
-  /// action as the "Select Desynth Pile" button, callable by the Ledger hop.</summary>
+  /// <summary>How long the window gets to appear before the stage reports a death.</summary>
+  private static readonly TimeSpan SalvageOpenGrace = TimeSpan.FromMilliseconds(2000);
+
+  /// <summary>How long a ready-but-empty agent list gets to fill before we scan it as-is.</summary>
+  private static readonly TimeSpan SalvageListCeiling = TimeSpan.FromMilliseconds(3000);
+
+  private DateTime _awaitOpenedAt;
+
+  /// <summary>A live wait must not outlive the plugin - the tick would call into a dead window.</summary>
+  public void Dispose()
+  {
+    Svc.Framework.Update -= AwaitSalvageList;
+    Svc.Framework.Update -= ScanOnNextFrame;
+    _scanPending = false;
+  }
+
+  /// <summary>
+  /// Framework-tick waiter for <see cref="OpenSalvageWithPileSelected"/>: halts after
+  /// <see cref="SalvageOpenGrace"/> if the window fails to open, otherwise refreshes bag routing
+  /// once the list populates (or after <see cref="SalvageListCeiling"/>) and schedules
+  /// <see cref="ScanOnNextFrame"/> so refresh and scan stay in separate frame budgets.
+  /// </summary>
+  private unsafe void AwaitSalvageList(Dalamud.Plugin.Services.IFramework _)
+  {
+    var waited = Plugin.Clock.UtcDateTime() - _awaitOpenedAt;
+    var open = LiveGame.IsReady("SalvageItemSelector");
+    if (!open)
+    {
+      if (waited < SalvageOpenGrace) return;
+      Svc.Framework.Update -= AwaitSalvageList;
+      Svc.Chat.PrintError("[Scrooge] Desynthesis window didn't open - open it manually and retry.");
+      RunFlow.ReportDied(RunKind.Melt, "the desynthesis window didn't open", run: null);
+      return;
+    }
+
+    var populated = Plugin.Game.Salvage is { Rows.Count: > 0 };
+    if (!populated && waited < SalvageListCeiling) return;
+    Svc.Framework.Update -= AwaitSalvageList;
+    if (!populated)
+      Svc.Log.Warning($"[Melt] salvage list still empty after {waited.TotalMilliseconds:F0} ms - scanning as-is");
+    else
+      Svc.Log.Debug($"[Melt] salvage list ready after {waited.TotalMilliseconds:F0} ms");
+
+    Plugin.Accountant.Refresh();
+    Svc.Framework.Update -= ScanOnNextFrame; // never hooked twice
+    Svc.Framework.Update += ScanOnNextFrame;
+    _scanPending = true;
+  }
+
+  /// <summary>
+  /// The second frame of the wait's proceed: the scan, the pile selection and the
+  /// surface raise, once. Asks nothing the wait already answered: a list that emptied or
+  /// changed since the frame before is scanned as it stands, which is what the wait has
+  /// always done with whatever list it proceeded on (the ceiling scans an empty one
+  /// as-is), and a salvage window closed in between is the Draw's auto-close, as before.
+  /// </summary>
+  private void ScanOnNextFrame(Dalamud.Plugin.Services.IFramework _)
+  {
+    Svc.Framework.Update -= ScanOnNextFrame;
+    _scanPending = false;
+    ScanAfterRefresh();
+    SelectMeltPile();
+    // Round context: the melt step is the host, so raise THAT surface. The press
+    // contract B owes is made in the wizard, under the rail that says why.
+    if (Plugin.Accountant.RoundActive || Plugin.Accountant.RoundHeld)
+      Plugin.Accountant.IsOpen = true;
+  }
+
+  /// <summary>Selects exactly the router's Desynth queue (protections excluded) - the same
+  /// action as the "Select Desynth Queue" button, callable by the Ledger hop.</summary>
   private void SelectMeltPile()
   {
     _meltPile = Plugin.Accountant.MeltPileVariants();
+    _meltReasons = Plugin.Accountant.MeltPileReasons();
     foreach (var it in _items)
       it.Selected = !it.IsProtected && _meltPile.Contains((it.ItemId, it.IsHq));
   }
@@ -118,22 +184,18 @@ internal sealed class DesynthPreviewWindow : Window
     // Auto-close if the salvage addon went away.
     unsafe
     {
-      if (!GenericHelpers.TryGetAddonByName<AtkUnitBase>("SalvageItemSelector", out _))
+      if (!LiveGame.IsOpen("SalvageItemSelector"))
       {
         IsOpen = false;
         return;
       }
     }
 
-    // THE STANDALONE DRAW IS THE OUT-OF-ROUND DOOR (Rounds unit 5). Inside a Round the
-    // Accountant hosts this same body at its melt step (see DrawHosted) and this window
-    // stands down, because two live copies of one checklist is two selections the
-    // player can disagree with himself about. Outside a Round - the manual Desynth
-    // Launcher press - it is still the only surface there is.
+    // Inside an active/held Round, AccountantWindow hosts this body; standalone draw yields to it.
     if (Plugin.Accountant.RoundActive || Plugin.Accountant.RoundHeld)
     {
-      ImGui.TextDisabled("The Round is hosting this list - see the Accountant's melt step.");
-      if (ImGui.Button("Open the Accountant###toAccountant"))
+      ImGui.TextDisabled("The Round is hosting this list - see the Rounds window's Desynth step.");
+      if (ImGui.Button("Open Rounds###toAccountant"))
         Plugin.Accountant.IsOpen = true;
       return;
     }
@@ -142,56 +204,45 @@ internal sealed class DesynthPreviewWindow : Window
   }
 
   /// <summary>
-  /// THE RE-HOSTED BODY (Rounds unit 5). Exactly what the standalone window draws,
-  /// callable from the Accountant's melt step - the extraction is a MOVE, not a fork:
-  /// the pile banner, the select-all controls, the protection modal and the table are
-  /// one implementation with two hosts.
-  ///
-  /// <para>Draws nothing when the game's salvage window is shut, which is the honest
-  /// answer rather than an empty table: this is a view OF that window's item list, and
-  /// with the list gone there is nothing to preview. The melt step's own narration
-  /// ("staged - press Run Desynth") carries the story in the meantime.</para>
+  /// Shared preview body hosted inside <see cref="AccountantWindow"/> during the Desynth step
+  /// while <c>SalvageItemSelector</c> is open (or over recorded rows in Debug replay).
   /// </summary>
   internal unsafe void DrawHosted()
   {
-    if (!GenericHelpers.TryGetAddonByName<AtkUnitBase>("SalvageItemSelector", out _)) return;
+#if DEBUG
+    if (Plugin.Replay is not null) { DrawReplayHosted(); return; }
+#endif
+    if (!LiveGame.IsOpen("SalvageItemSelector")) return;
     DrawBody();
   }
 
   private void DrawBody()
   {
-    // Location-session parity with the GC counter's Churn button: the
-    // router's Melt pile meets its executor here — remind, mark the rows,
-    // and offer one-click selection (protections still excluded).
     _meltPile = Plugin.Accountant.MeltPileVariants();
-    if (_meltPile.Count > 0)
-    {
-      var present = _items.Count(i => _meltPile.Contains((i.ItemId, i.IsHq)));
-      // V25: the banner says WHY the pile is a pile. "Routed here" restates the
-      // window the reader is already standing in; what he does not know is what the
-      // router decided, and that is one clause. The old "(N visible under the
-      // current filter)" parenthetical retired with the decision walk (08-30):
-      // hidden pile rows now render below as checkable rows, each wearing its
-      // own tag - the rows say it better than a count could.
-      ImGui.TextColored(ScroogeColors.Amber,
-        $"{_meltPile.Count} routed to melt - yields beat their other exits.");
-      if (present > 0)
-      {
-        ImGui.SameLine();
-        if (ImGui.SmallButton("Select Desynth Pile"))
-          SelectMeltPile();
-      }
-    }
+    _meltReasons = Plugin.Accountant.MeltPileReasons();
 
     if (_items.Count == 0)
     {
+      if (_meltPile.Count > 0)
+      {
+        ImGui.TextColored(ScroogeColors.Info,
+          $"{_meltPile.Count} queued for desynth (not visible under current filter).");
+      }
       ImGui.TextWrapped("No items visible in the desynthesis selector.");
-      // NO QUOTED SCREEN STRINGS (08-22). This quoted an ENGLISH dropdown label that
-      // a DE/JA/FR client never renders, so the one player who most needed the
-      // instruction was sent hunting for text his game does not contain. The control
-      // is named by where it is, which is true in every client.
+      // Describe controls by window position rather than English UI labels so DE/JA/FR clients match.
       ImGui.TextWrapped("Change the item filter at the top of the game's desynthesis window and reopen this one.");
       return;
+    }
+
+    var breakdown = DesynthPreviewPlan.Breakdown(_items, _meltReasons);
+    ImGui.TextColored(
+      breakdown.Queued > 0 ? ScroogeColors.Info : ScroogeColors.Muted,
+      breakdown.HeaderText());
+    if (_meltPile.Count > 0 && _items.Any(i => _meltPile.Contains((i.ItemId, i.IsHq))))
+    {
+      ImGui.SameLine();
+      if (ImGui.SmallButton("Select Desynth Queue"))
+        SelectMeltPile();
     }
 
     DrawControlsRow();
@@ -212,11 +263,9 @@ internal sealed class DesynthPreviewWindow : Window
       if (it.IsProtected) protectedChecked++;
     }
 
-    // Rows are what you select; acts are what runs. When a stack makes the two
-    // differ, say both - "Run Desynth (3)" over one selected stack is the same
-    // counter that lied to the progress bar (fast-follow, 2026-08-28).
+    // Stacks have one row but multiple desynth acts; display both counts when they differ.
     ImGui.Text(checkedActs != checkedCount
-      ? $"{checkedCount} selected — {checkedActs} desynths"
+      ? $"{checkedCount} selected - {checkedActs} desynths"
       : $"{checkedCount} selected");
     if (protectedChecked > 0)
     {
@@ -226,7 +275,7 @@ internal sealed class DesynthPreviewWindow : Window
       ImGui.PopStyleColor();
     }
 
-    if (ImGui.Button("Select Skillup-Eligible"))
+    if (ImGui.Button("Select Skill-up Eligible"))
     {
       foreach (var it in _items)
         it.Selected = !it.IsProtected && DesynthSkillup.IsSkillupEligible(it.Color);
@@ -323,7 +372,8 @@ internal sealed class DesynthPreviewWindow : Window
     // Grants the orchestrator permission to auto-continue when the game's
     // truncated agent list repopulates after the queue drains.
     bool allEligibleSelected = _items.TrueForAll(i => i.IsProtected || i.Selected);
-    Plugin.DesynthOrchestrator.StartRun(items, allEligibleSelected);
+    // Dispatch melt execution through AccountantWindow.Choices so choice recording observes it.
+    Plugin.Accountant.Choices.Make(new PlayerChoice.RunMelt(items, allEligibleSelected));
     IsOpen = false;
   }
 
@@ -343,30 +393,46 @@ internal sealed class DesynthPreviewWindow : Window
 
   private static void DrawFlagIcons(DesynthItem item)
   {
-    ImGui.PushStyleColor(ImGuiCol.Text, ScroogeColors.TagFlag);
+    var anyBefore = false;
+    static void Sep(ref bool placed)
+    {
+      if (placed) ImGui.SameLine();
+      placed = true;
+    }
+
     if (item.IsInGearset)
     {
-      ImGui.Text("GS");
+      Sep(ref anyBefore);
+      ImGui.TextColored(ScroogeColors.TagFlag, "GS");
       if (ImGui.IsItemHovered()) ImGui.SetTooltip("In a saved gearset");
-      ImGui.SameLine();
     }
     if (item.IsSpiritbond100)
     {
-      ImGui.Text("SB");
-      if (ImGui.IsItemHovered()) ImGui.SetTooltip("Spiritbond 100% — extracting yields materia");
-      ImGui.SameLine();
+      Sep(ref anyBefore);
+      ImGui.TextColored(ScroogeColors.TagFlag, "SB");
+      if (ImGui.IsItemHovered()) ImGui.SetTooltip("Spiritbond 100% - extracting yields materia");
     }
     if (item.HasMateria)
     {
-      ImGui.Text("M");
-      if (ImGui.IsItemHovered()) ImGui.SetTooltip("Has equipped materia — desynth destroys it");
+      Sep(ref anyBefore);
+      ImGui.TextColored(ScroogeColors.TagFlag, "M");
+      if (ImGui.IsItemHovered()) ImGui.SetTooltip("Has equipped materia - desynth destroys it");
     }
-    ImGui.PopStyleColor();
+    if (item.Hidden)
+    {
+      Sep(ref anyBefore);
+      ImGui.TextColored(ScroogeColors.Protected, "hidden");
+      if (ImGui.IsItemHovered())
+        ImGui.SetTooltip("Not under the game window's current filter - if checked, "
+          + "the run cycles the filter to desynth it, then puts the filter back.");
+    }
   }
 
   private void DrawTable()
   {
-    if (!ImGui.BeginTable("DesynthItems", 6,
+    var showFlags = DesynthPreviewPlan.ShowFlagsColumn(_items);
+    var cols = showFlags ? 6 : 5;
+    if (!ImGui.BeginTable("DesynthItems", cols,
         ImGuiTableFlags.ScrollY | ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH))
       return;
 
@@ -375,54 +441,77 @@ internal sealed class DesynthPreviewWindow : Window
     ImGui.TableSetupColumn("Item",  ImGuiTableColumnFlags.WidthStretch);
     ImGui.TableSetupColumn("Qty",   ImGuiTableColumnFlags.WidthFixed, 38);
     ImGui.TableSetupColumn("Class", ImGuiTableColumnFlags.WidthFixed, 50);
-    ImGui.TableSetupColumn("Skill", ImGuiTableColumnFlags.WidthFixed, 50);
-    ImGui.TableSetupColumn("Flags", ImGuiTableColumnFlags.WidthFixed, 80);
+    ImGui.TableSetupColumn("Skill", ImGuiTableColumnFlags.WidthFixed, 52);
+    if (showFlags)
+      ImGui.TableSetupColumn("Flags", ImGuiTableColumnFlags.WidthFixed, 92);
     ImGui.TableHeadersRow();
 
-    for (int i = 0; i < _items.Count; i++)
+    var (checkedIdx, uncheckedIdx) = DesynthPreviewPlan.PartitionIndices(_items);
+
+    foreach (var i in checkedIdx)
+      DrawItemRow(i, _items[i], showFlags);
+
+    if (checkedIdx.Count > 0 && uncheckedIdx.Count > 0)
+      CountingHouseUi.DrawTableSectionDivider($"Unchecked bag items ({uncheckedIdx.Count})", cols, labelColumn: 1);
+
+    foreach (var i in uncheckedIdx)
+      DrawItemRow(i, _items[i], showFlags);
+
+    ImGui.EndTable();
+  }
+
+  private void DrawItemRow(int index, DesynthItem item, bool showFlags)
+  {
+    ImGui.TableNextRow();
+
+    ImGui.TableNextColumn();
+    var sel = item.Selected;
+    if (ImGui.Checkbox($"##sel_{item.Container}_{item.SlotIndex}_{item.ItemId}_{item.IsHq}_{index}", ref sel))
+      item.Selected = sel;
+
+    ImGui.TableNextColumn();
+    if (_meltPile.Contains((item.ItemId, item.IsHq)) || item.Selected)
     {
-      var item = _items[i];
-      ImGui.TableNextRow();
-
-      ImGui.TableNextColumn();
-      var sel = item.Selected;
-      if (ImGui.Checkbox($"##sel{i}", ref sel))
-        item.Selected = sel;
-
-      ImGui.TableNextColumn();
-      if (_meltPile.Contains((item.ItemId, item.IsHq)))
+      var reason = _meltPile.Contains((item.ItemId, item.IsHq))
+        && _meltReasons.TryGetValue((item.ItemId, item.IsHq), out var r)
+          ? r
+          : DesynthReason.YourCall;
+      var (tag, tint) = reason switch
       {
-        ImGui.PushStyleColor(ImGuiCol.Text, ScroogeColors.Amber);
-        ImGui.Text("desynth");
-        ImGui.PopStyleColor();
-        if (ImGui.IsItemHovered()) ImGui.SetTooltip("In the router's desynth pile");
-        ImGui.SameLine();
-      }
-      if (item.Hidden)
+        DesynthReason.YourCall => ("your call", ScroogeColors.Amber),
+        DesynthReason.Skillup => ("skill-up", item.Color == DesynthSkillupColor.Red ? ScroogeColors.TagRed : ScroogeColors.TagYellow),
+        _ => ("yield", ScroogeColors.Info),
+      };
+      ImGui.TextColored(tint, tag);
+      if (ImGui.IsItemHovered())
       {
-        ImGui.PushStyleColor(ImGuiCol.Text, ScroogeColors.Protected);
-        ImGui.Text("hidden");
-        ImGui.PopStyleColor();
-        if (ImGui.IsItemHovered())
-          ImGui.SetTooltip("Not under the game window's current filter - if checked, "
-            + "the run cycles the filter to melt it, then puts the filter back.");
-        ImGui.SameLine();
+        ImGui.SetTooltip(reason switch
+        {
+          DesynthReason.YourCall => _meltPile.Contains((item.ItemId, item.IsHq))
+            ? "Added to desynth queue by your choice"
+            : "Selected for desynth by your choice",
+          DesynthReason.Skillup => "Queued for desynth skill-up",
+          _ => "Queued for desynth - yield beats other exits",
+        });
       }
-      ImGui.Text(Format.Hq(item.Name, item.IsHq));
+      ImGui.SameLine();
+    }
+    ImGui.Text(item.Name);
+    CountingHouseUi.DrawHqTag(item.IsHq);
 
-      ImGui.TableNextColumn();
-      ImGui.Text(item.Quantity.ToString());
+    ImGui.TableNextColumn();
+    ImGui.Text(item.Quantity.ToString());
 
-      ImGui.TableNextColumn();
-      ImGui.Text(item.ClassAbbrev);
+    ImGui.TableNextColumn();
+    ImGui.Text(item.ClassAbbrev);
 
-      ImGui.TableNextColumn();
-      DrawColorTag(item.Color);
+    ImGui.TableNextColumn();
+    DrawColorTag(item.Color);
 
+    if (showFlags)
+    {
       ImGui.TableNextColumn();
       DrawFlagIcons(item);
     }
-
-    ImGui.EndTable();
   }
 }

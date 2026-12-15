@@ -18,35 +18,16 @@ internal enum BellHold
 }
 
 /// <summary>
-/// INVARIANT B - <b>the act half executes exactly what was ruled</b> (Drift, ruled
-/// 2026-08-10, the addendum to unit 5).
+/// Committed-Round admission gate for bell candidates: ensures the bell stage executes only
+/// what the player reviewed and committed at the Review hinge.
 ///
-/// <para><b>The drift this closes.</b> The hinge's Continue is the Round's commit
-/// point: the human looks at a board, rules it, and presses. The bell then fires
-/// minutes later and, until this, recomposed its gate half from a LIVE bag scan -
-/// so anything that landed in the bags in between (venture loot returning, a retainer
-/// coming home, loot from a duty) joined the run. Those items were never on the board
-/// the human ruled, never in the count he pressed against, and never read by recon.
-/// They went on the market on the strength of a press that was about other things.</para>
+/// <para><b>Invariant.</b> On Review Continue, the Round snapshots gate-joiner variants. At
+/// bell time, a candidate is admitted only if it is in that snapshot or was produced by this
+/// Round's own melt stage (since melt intentionally feeds the bell between Review and BellRun).
+/// Items that arrive after Continue wait in the bags for the next Round's recon.</para>
 ///
-/// <para><b>The shape.</b> At Continue, the Round snapshots the gate-joiner variants.
-/// At bell time a gate row is admitted iff it was in that snapshot - with exactly ONE
-/// declared exception, <b>this Round's own desynth yields</b>, because the ruled order
-/// puts the melt between the hinge and the bell on purpose (the melt FEEDS the bell)
-/// and the human pressing Continue is authorising that melt. Yields ride the ordinary
-/// pricing pipeline like any other row: market beats vendor means list, else vendor.
-/// No special pricing, just admission.</para>
-///
-/// <para><b>Exclusion is not failure.</b> A held row is not an error and does not
-/// refuse anything - it simply waits for the next Round, where recon will read its
-/// board and the hinge will ask about it properly. That is strictly better than what
-/// it got before, which was to be listed off a decision nobody made.</para>
-///
-/// <para><b>Where it does NOT apply.</b> Outside a Round, and inside a Round whose
-/// hinge never committed (the human deferred the step, or it self-skipped as empty),
-/// there is no commit point and therefore no ruling to hold the bell to - the live
-/// scan stands, exactly as it always did. A manual Hawk run composes its own rows and
-/// never comes through here at all.</para>
+/// <para><b>Uncommitted fallback.</b> Outside a Round, or when Review was skipped or deferred
+/// without committing, no snapshot exists and candidates compose freely from the live bags.</para>
 ///
 /// Pure and Dalamud-free (linked into the test project).
 /// </summary>
@@ -59,23 +40,21 @@ internal static class BellCommit
   /// encoding for the same fact would be a second thing to get wrong, and every real
   /// item id is five digits.
   /// </summary>
-  internal static long Encode(BellVariant v) => v.IsHq ? v.ItemId + 1_000_000L : v.ItemId;
+  internal static long Encode(BellVariant v) => ItemVariant.Encode(v.ItemId, v.IsHq);
 
   /// <summary>The inverse. A code that is not a live item id decodes to a variant nothing matches, which is harmless: it simply never admits anything.</summary>
   internal static BellVariant Decode(long code)
-    => code >= 1_000_000L
-      ? new BellVariant((uint)(code - 1_000_000L), true)
-      : new BellVariant((uint)code, false);
+  {
+    var (itemId, isHq) = ItemVariant.Decode(code);
+    return new BellVariant(itemId, isHq);
+  }
 
   /// <summary>
-  /// THE ADMISSION RULE, and the whole of invariant B in one method.
+  /// Evaluates admission for a single gate candidate.
   ///
-  /// <para><paramref name="committed"/> is null when the Round has no snapshot. With
-  /// <paramref name="hingeCommitted"/> false that is the ordinary state - nothing was
-  /// ruled, so nothing is being held to. With it TRUE it means the snapshot was lost
-  /// (a Round that started before this build, or a config write that never landed),
-  /// and the answer is FAIL CLOSED: admit only what the melt made, because a Round
-  /// that cannot say what the human ruled must not guess.</para>
+  /// <para>When <paramref name="hingeCommitted"/> is true and <paramref name="committed"/>
+  /// is null (missing snapshot), fails closed by admitting only <paramref name="roundYields"/>
+  /// rather than guessing.</para>
   /// </summary>
   internal static BellHold Judge(
     BellVariant candidate,
@@ -83,8 +62,7 @@ internal static class BellCommit
     IReadOnlySet<BellVariant>? committed,
     IReadOnlySet<BellVariant> roundYields)
   {
-    // No commit point: the bell is composing off a live world nobody ruled against,
-    // which is what it has always done and what it should keep doing.
+    // No commit point: compose freely from the live bags.
     if (!hingeCommitted) return BellHold.Admitted;
 
     // The declared exception, asked FIRST so a yield rides even when the snapshot is

@@ -313,4 +313,21 @@ public class StandingMemoryTests
     Assert.False(StandingMemory.ItemSkipped(StandingAction.Vendor, PricingResult.Pending));
     Assert.False(StandingMemory.ItemSkipped(StandingAction.Pull, PricingResult.Pending));
   }
+
+  [Fact]
+  public void IsStandingBoardFlag_ExcludesInventoryScopeEvenWhenListed()
+  {
+    Assert.False(StandingMemory.IsStandingBoardFlag("inventory", hasRetainerScan: false, listedOnRetainer: false));
+    Assert.False(StandingMemory.IsStandingBoardFlag("inventory", hasRetainerScan: true, listedOnRetainer: true));
+  }
+
+  [Fact]
+  public void IsStandingBoardFlag_RequiresActiveRetainerListingWhenScanExists()
+  {
+    Assert.True(StandingMemory.IsStandingBoardFlag("board", hasRetainerScan: true, listedOnRetainer: true));
+    Assert.False(StandingMemory.IsStandingBoardFlag("board", hasRetainerScan: true, listedOnRetainer: false));
+    Assert.True(StandingMemory.IsStandingBoardFlag("", hasRetainerScan: true, listedOnRetainer: true));
+    Assert.False(StandingMemory.IsStandingBoardFlag("", hasRetainerScan: true, listedOnRetainer: false));
+    Assert.True(StandingMemory.IsStandingBoardFlag("board", hasRetainerScan: false, listedOnRetainer: false));
+  }
 }

@@ -89,6 +89,46 @@ public class CofferPullTests
     Assert.Equal(CofferCountMove.Rebaseline, CofferPullPairing.Decide(baseline: null, reading: 1));
   }
 
+  // --- the count the watcher feeds the decision (round capsule 3) ---
+
+  // A watched container id (any id will do; the watcher resolves the real ones by name).
+  private const uint Box = 36635;
+
+  [Fact]
+  public void APageThatDidNotRead_IsNoObservation_NotABoxOpened()
+  {
+    // Three boxes on page 1, two on page 3. A tick where page 3 does not read while the
+    // inventory manager is present must not count two boxes low: a low count arms, and
+    // the armed watcher banks the next "You obtain" line as a pull that never happened.
+    var whole = new BagState(0b1111u,
+    [
+      new BagSlot(BagPages.Inventory1, 0, Box, 3, false, 0, false),
+      new BagSlot(BagPages.Inventory3, 4, Box, 2, false, 0, false),
+    ]);
+    var pageThreeUnread = new BagState(0b1011u,
+    [
+      new BagSlot(BagPages.Inventory1, 0, Box, 3, false, 0, false),
+    ]);
+
+    Assert.Equal(5, Bags.WholeQuantityOf(whole, Box));
+    Assert.Null(Bags.WholeQuantityOf(pageThreeUnread, Box));
+    Assert.Null(Bags.WholeQuantityOf(null, Box));
+
+    // Walk it the way the poll walks it: 5, a part-read tick, then 5 again - no arm.
+    int? baseline = Bags.WholeQuantityOf(whole, Box);
+    Assert.Equal(CofferCountMove.Forget, CofferPullPairing.Decide(baseline, Bags.WholeQuantityOf(pageThreeUnread, Box)));
+    baseline = null;
+    Assert.Equal(CofferCountMove.Rebaseline, CofferPullPairing.Decide(baseline, Bags.WholeQuantityOf(whole, Box)));
+
+    // A whole read that really is one lower still arms.
+    var oneUsed = new BagState(0b1111u,
+    [
+      new BagSlot(BagPages.Inventory1, 0, Box, 2, false, 0, false),
+      new BagSlot(BagPages.Inventory3, 4, Box, 2, false, 0, false),
+    ]);
+    Assert.Equal(CofferCountMove.Arm, CofferPullPairing.Decide(5, Bags.WholeQuantityOf(oneUsed, Box)));
+  }
+
   // --- the table ---
 
   private static SqliteConnection OpenBare()

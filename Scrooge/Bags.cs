@@ -1,96 +1,167 @@
 using System;
-using FFXIVClientStructs.FFXIV.Client.Game;
+using System.Collections.Generic;
 
 namespace Scrooge;
 
 /// <summary>
-/// THE FOUR MAIN BAGS, walked once. Every scanner in this plugin that means
-/// "the player's carryable inventory" means these four pages, and each of them
-/// used to spell out the same array, the same null checks and the same
-/// two-deep loop — three copies of the container list, four copies of the walk.
+/// Pure lookups over the four main carryable inventory pages (<see cref="IGame.Bag"/>),
+/// linked into tests without Dalamud dependencies.
 ///
-/// <para>This is <see cref="GameSafe"/>'s discipline applied to a shape instead
-/// of a single read: the manager and every container and every slot are read
-/// through null guards, and an unreadable page is skipped rather than thrown
-/// over. A caller that needs to know it could not look at all asks a method that
-/// says so (<see cref="TryForEachSlot"/> returns false); a caller that just wants
-/// a number gets 0, which is the "can't verify, don't start" answer the melt and
-/// the coffer guards already wanted.</para>
+/// <para>A null bag means the inventory could not be read, which differs from an empty bag:
+/// callers whose decisions depend on absence (<see cref="ItemIds"/>, <see cref="WholeQuantityOf"/>)
+/// return null when any main page failed to read, whereas count helpers return 0 so guards
+/// fail closed without starting.</para>
+///
+/// <para>Uses index loops over slots to avoid allocations on per-frame polling.</para>
 /// </summary>
-internal static unsafe class Bags
+internal static class Bags
 {
-  /// <summary>The four main inventory pages, in order. The one definition.</summary>
-  internal static readonly InventoryType[] MainPages =
+  /// <summary>Empty slots across the four main pages; 0 when the bag is unreadable.</summary>
+  internal static int FreeSlots(BagState? bag)
   {
-    InventoryType.Inventory1,
-    InventoryType.Inventory2,
-    InventoryType.Inventory3,
-    InventoryType.Inventory4,
-  };
-
-  /// <summary>
-  /// Calls <paramref name="visit"/> for every slot of the four main pages,
-  /// including empty ones (a slot with <c>ItemId == 0</c> is what "free" means,
-  /// so the free-slot count is just a consumer of this walk). Silently does
-  /// nothing when the inventory manager is unavailable.
-  /// </summary>
-  internal static void ForEachSlot(Action<InventoryItemView> visit)
-    => TryForEachSlot(visit);
-
-  /// <summary>
-  /// <see cref="ForEachSlot"/>, but reports whether the walk happened at all:
-  /// false means the inventory manager was unreadable and NOTHING was visited,
-  /// which is different from "walked and found nothing". Callers whose answer
-  /// changes meaning under an incomplete read (the hawk's bag observation, which
-  /// closes lane_held flags on absence) must use this door.
-  /// </summary>
-  internal static bool TryForEachSlot(Action<InventoryItemView> visit)
-  {
-    var im = InventoryManager.Instance();
-    if (im == null) return false;
-
-    foreach (var page in MainPages)
-    {
-      var container = im->GetInventoryContainer(page);
-      if (container == null) continue;
-      for (int i = 0; i < container->Size; i++)
-      {
-        var slot = container->GetInventorySlot(i);
-        if (slot == null) continue;
-        visit(new InventoryItemView(slot->ItemId, (int)slot->Quantity,
-          (slot->Flags & InventoryItem.ItemFlags.HighQuality) != 0));
-      }
-    }
-    return true;
-  }
-
-  /// <summary>
-  /// Empty slots across the four main pages. 0 when the manager is unavailable —
-  /// every caller reads that as "can't verify, don't start", which is the same
-  /// fail-closed answer each hand-rolled copy already returned.
-  /// </summary>
-  internal static int FreeSlots()
-  {
-    int free = 0;
-    ForEachSlot(s => { if (s.ItemId == 0) free++; });
+    if (bag is null) return 0;
+    var free = 0;
+    var slots = bag.Slots;
+    for (var i = 0; i < slots.Count; i++)
+      if (slots[i].ItemId == 0) free++;
     return free;
   }
 
-  /// <summary>
-  /// Total quantity across the four main pages of every item
-  /// <paramref name="match"/> accepts. 0 when the manager is unavailable.
-  /// </summary>
-  internal static int TotalQuantityWhere(Func<uint, bool> match)
+  /// <summary>Total quantity of every item <paramref name="match"/> accepts; 0 when the bag is unreadable.</summary>
+  internal static int TotalQuantityWhere(BagState? bag, Func<uint, bool> match)
   {
-    int total = 0;
-    ForEachSlot(s => { if (s.ItemId != 0 && match(s.ItemId)) total += s.Quantity; });
+    if (bag is null) return 0;
+    var total = 0;
+    var slots = bag.Slots;
+    for (var i = 0; i < slots.Count; i++)
+      if (slots[i].ItemId != 0 && match(slots[i].ItemId)) total += slots[i].Quantity;
+    return total;
+  }
+
+  /// <summary>Total quantity of one item across the pages the bag read, every quality.</summary>
+  internal static int QuantityOf(BagState bag, uint itemId)
+  {
+    var total = 0;
+    var slots = bag.Slots;
+    for (var i = 0; i < slots.Count; i++)
+      if (slots[i].ItemId == itemId) total += slots[i].Quantity;
     return total;
   }
 
   /// <summary>
-  /// One slot as plain data, lifted out of native memory before any caller sees
-  /// it — the walk hands over values, not pointers, so a consumer lambda can
-  /// never outlive the read it came from. <c>ItemId == 0</c> is an empty slot.
+  /// Total quantity of one item across ALL FOUR main pages, or null unless every one of
+  /// them read - the coffer watcher's per-frame count. A page that did not read is not a
+  /// page with none on it: counting the pages that did would drop the count, and a dropped
+  /// count is what the watcher reads as a box opened. Null is its "no answer this tick",
+  /// the unreadable bag's, which forgets the baseline and never arms.
   /// </summary>
-  internal readonly record struct InventoryItemView(uint ItemId, int Quantity, bool IsHq);
+  internal static int? WholeQuantityOf(BagState? bag, uint itemId)
+    => bag is { AllMainPagesRead: true } ? QuantityOf(bag, itemId) : null;
+
+  /// <summary>The bags as (item, HQ) -&gt; total quantity, empty slots left out; empty when the bag is unreadable.</summary>
+  internal static Dictionary<(uint ItemId, bool Hq), int> Totals(BagState? bag)
+  {
+    var map = new Dictionary<(uint, bool), int>();
+    if (bag is null) return map;
+    foreach (var s in bag.Slots)
+    {
+      if (s.ItemId == 0) continue;
+      var key = (s.ItemId, s.IsHq);
+      map.TryGetValue(key, out var have);
+      map[key] = have + s.Quantity;
+    }
+    return map;
+  }
+
+  /// <summary>
+  /// The base item ids present across ALL FOUR main pages (HQ is a slot flag, so one id
+  /// covers both), or null unless every one of them read - observation incomplete, never
+  /// an honest-looking set. The hawk's bag observation closes lane_held flags on ABSENCE,
+  /// and a page that did not read is not a page with nothing on it: answering the pages
+  /// that did would make that page's items look gone and close their flags. The same
+  /// rule as <see cref="WholeQuantityOf"/>, for the same reason.
+  /// </summary>
+  internal static HashSet<uint>? ItemIds(BagState? bag)
+  {
+    if (bag is not { AllMainPagesRead: true }) return null;
+    var ids = new HashSet<uint>();
+    foreach (var s in bag.Slots)
+      if (s.ItemId != 0) ids.Add(s.ItemId);
+    return ids;
+  }
+
+  /// <summary>The slot at this page and index, or null when the bag has no such slot (page unread, index past the end, or the game handed no slot over).</summary>
+  internal static BagSlot? At(BagState bag, uint container, int index)
+  {
+    var slots = bag.Slots;
+    for (var i = 0; i < slots.Count; i++)
+      if (slots[i].Container == container && slots[i].Index == index) return slots[i];
+    return null;
+  }
+
+  /// <summary>The first slot, in walk order, holding this item at this quality, or null.</summary>
+  internal static BagSlot? FirstOf(BagState bag, uint itemId, bool isHq)
+  {
+    var slots = bag.Slots;
+    for (var i = 0; i < slots.Count; i++)
+      if (slots[i].ItemId == itemId && slots[i].ItemId != 0 && slots[i].IsHq == isHq) return slots[i];
+    return null;
+  }
+}
+
+/// <summary>The two Item-sheet facts the router's bag batch needs about an item: it equips (an EquipSlotCategory), and it desynthesizes (Desynth &gt; 0).</summary>
+internal readonly record struct ItemShape(bool IsEquipment, bool IsDesynthable);
+
+/// <summary>One bag slot that enters the router, with the protections it carries in.</summary>
+internal readonly record struct RoutableSlot(BagSlot Slot, ItemProtections Protections);
+
+/// <summary>
+/// The router's bag batch: the slots that enter the four-exit router, in walk order, and
+/// whether the gearset ids could be read (false = the batch ran with no gearset
+/// protection, which the caller says out loud).
+/// </summary>
+internal sealed record BagBatch(IReadOnlyList<RoutableSlot> Routable, bool GearsetsRead);
+
+/// <summary>
+/// Pure bag-batch builder for the four-exit router, separating inventory/protection checks
+/// from Lumina sheet lookups so tests can pass a fake <see cref="IGame"/> (parallel to
+/// <see cref="LaneEvaluation.EvaluateBanked"/>).
+/// </summary>
+internal static class BagRouting
+{
+  /// <summary>
+  /// Collects every non-empty bag slot in walk order whose item is equipment or desynthable
+  /// (including fish; plain materials are excluded), annotated with gearset, spiritbond, and
+  /// materia protections. Returns null when the bag is unreadable. When the gearset module
+  /// is unreadable, gearset protection is omitted and <see cref="BagBatch.GearsetsRead"/> is false.
+  /// </summary>
+  /// <param name="game">The Viewer: its bag, then its gearset ids.</param>
+  /// <param name="shapeOf">The item's sheet facts, or null when the sheet has no such row (event items, special tokens).</param>
+  internal static BagBatch? Variants(
+    IGame game,
+    Func<uint, ItemShape?> shapeOf,
+    RoundScope? scope = null,
+    Func<uint, bool, bool>? isPullIntent = null)
+  {
+    if (game.Bag is not { } bag) return null;
+    var gearsetIds = game.GearsetItemIds;
+
+    var routable = new List<RoutableSlot>();
+    foreach (var slot in bag.Slots)
+    {
+      if (slot.ItemId == 0) continue;
+      if (scope is not null
+          && !scope.IsIncluded(slot.ItemId, slot.IsHq, isPullIntent?.Invoke(slot.ItemId, slot.IsHq) ?? false))
+        continue;
+      if (shapeOf(slot.ItemId) is not { } shape) continue;
+      if (!shape.IsEquipment && !shape.IsDesynthable) continue;
+
+      var gearsetKey = ItemVariant.Encode(slot.ItemId, slot.IsHq);
+      routable.Add(new RoutableSlot(slot, new ItemProtections(
+        InGearset: gearsetIds is not null && gearsetIds.Contains(gearsetKey),
+        Spiritbond100: slot.Spiritbond >= 10000,
+        HasMateria: slot.HasMateria)));
+    }
+    return new BagBatch(routable, gearsetIds is not null);
+  }
 }

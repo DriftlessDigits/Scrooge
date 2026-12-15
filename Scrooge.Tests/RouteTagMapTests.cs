@@ -11,7 +11,7 @@ public class RouteTagMapTests
   [Fact]
   public void NonEquipment_NoOpinion()
     => Assert.Equal(RouteTagMap.Verdict.None,
-      RouteTagMap.Evaluate(T.Gear(equipment: false, sale: (20_000, 0, 5)), T.Batch()).Verdict);
+      RouteTagMap.Evaluate(T.Gear(equipment: false, write: T.Write(20_000)), T.Batch()).Verdict);
 
   [Fact]
   public void Banned_NoOpinion_HawkOwnsIt()
@@ -24,23 +24,23 @@ public class RouteTagMapTests
       RouteTagMap.Evaluate(T.Gear(alwaysVendor: true), T.Batch()).Verdict);
 
   [Fact]
-  public void SaleOnRecord_Passes()
+  public void AWrite_Passes()
     => Assert.Equal(RouteTagMap.Verdict.Pass,
-      RouteTagMap.Evaluate(T.Gear(sale: (20_000, 0, 5)), T.Batch()).Verdict);
+      RouteTagMap.Evaluate(T.Gear(write: T.Write(20_000)), T.Batch()).Verdict);
 
   [Fact]
-  public void SmallSale_NoBetterExit_StillPasses()
+  public void SmallWrite_NoBetterExit_StillPasses()
   {
-    // No worth floor left to fail: a 3,000 sale outscores a 100 gil counter, so
+    // No worth floor left to fail: a 3,000 write outscores a 100 gil counter, so
     // the router lists it and the tag says so.
-    var r = RouteTagMap.Evaluate(T.Gear(sale: (3_000, 0, 5), vendor: 100), T.Batch());
+    var r = RouteTagMap.Evaluate(T.Gear(write: T.Write(3_000), vendor: 100), T.Batch());
     Assert.Equal(RouteTagMap.Verdict.Pass, r.Verdict);
   }
 
   [Fact]
-  public void MeltBeatsTheSale_TagsDesynth()
+  public void MeltBeatsTheWrite_TagsDesynth()
     => Assert.Equal(RouteTagMap.Verdict.GateDesynth,
-      RouteTagMap.Evaluate(T.Gear(sale: (3_000, 0, 5), melt: 5_000, vendor: 1_000), T.Batch()).Verdict);
+      RouteTagMap.Evaluate(T.Gear(write: T.Write(3_000), melt: 5_000, vendor: 1_000), T.Batch()).Verdict);
 
   [Fact]
   public void SealsBeatEveryGilExit_TagsTurnIn()
@@ -81,7 +81,7 @@ public class RouteTagMapTests
   public void TagAndRouter_SameItem_SameCall()
   {
     // The era review's yellow 6: one item, two surfaces, ONE answer.
-    var item = T.Gear(sale: (3_000, 0, 5), melt: 12_000, seals: 800, vendor: 1_000);
+    var item = T.Gear(write: T.Write(3_000), melt: 12_000, seals: 800, vendor: 1_000);
     var batch = T.Batch();
     var pile = RoutingRules.Evaluate(item, batch);
     var tag = RouteTagMap.Evaluate(item, batch);

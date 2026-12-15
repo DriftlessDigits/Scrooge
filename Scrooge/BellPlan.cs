@@ -19,16 +19,10 @@ internal enum BellExclusion
 }
 
 /// <summary>
-/// The bell's one count, broken out by where each row came from. The deck shows
-/// the total; the breakdown is what the button says it will do.
-///
-/// <para>WIDENED 07-25 to the bell's new scope. <paramref name="Reprice"/> and
-/// <paramref name="Pull"/> are STANDING LISTINGS - rows that already sit on the
-/// board and need a retainer visit to fix or retrieve. They ride the triage
-/// executor rather than the Hawk run, but they are the same errand at the same
-/// stop, so they are counted here: "the bell" means everything that needs a
-/// retainer, and a tally that omitted two of its three verbs would put a number
-/// on the button that the button does not do.</para>
+/// Breakdown of all work scheduled at the bell stage across listing, vendoring, repricing,
+/// and pulling. <paramref name="Reprice"/> and <paramref name="Pull"/> execute via the
+/// standing batch rather than the Hawk listing run, but are included here so the bell
+/// tally matches everything performed at the retainer bell.
 /// </summary>
 internal readonly record struct BellTally(
   int RoutedList, int RoutedVendor, int GateList, int GateVendor,
@@ -67,28 +61,13 @@ internal readonly record struct BellTally(
 }
 
 /// <summary>
-/// The ONE-DOOR BELL (WALK unit 4, Drift 07-24). The bell stage's question is not
-/// "what gear did the router stage?" - it is <b>"what would the Hawk list?"</b>,
-/// across every bag. Before this, that question had three side doors: verdicted
-/// gear rows rode the bell, fresh melt yields needed a separate claim click, and
-/// gate-passing non-gear was only ever visible inside the Hawk window's own
-/// checklist. The live 07-24 lap said "0 bell" over 48 yield types and 6 coffer
-/// dyes that all wanted the bell.
+/// Pure composition seam between the gear router and the Hawk listing gate for the bell
+/// stage. The bell includes any tradeable, marketable bag items (including melt yields and
+/// coffer unlocks) unless the router already evaluated that variant.
 ///
-/// The fix is COMPOSITION, not re-routing. The Ledger borrows the Hawk gate's
-/// answer (bag scan, MB-listable, tradeable, Ban as flood control, plus the
-/// listing gate's better-exit advice) as a ROW SOURCE; the routing brain stays
-/// gear-scoped and keeps the last word on anything it evaluated. This file is the
-/// pure seam between the two - Dalamud-free so it links into the test project.
-///
-/// The precedence rule is the whole idea, and it is one line: <b>if the router
-/// evaluated the variant, the router owns it.</b> Not "if the router staged it" -
-/// a Review row, a Mixed-confidence List row waiting on a click, and a zero-exit
-/// exclusion are all rows the router has an opinion about, and the gate must not
-/// smuggle any of them onto the market through the back door just because the
-/// gate itself has no opinion on them (non-equipment reads as ungated). Staged
-/// rows are added by the caller from the confidence-gated sets; everything else
-/// in the router's jurisdiction is silence, deliberately.
+/// <para><b>Precedence rule:</b> if the router evaluated a variant, the router owns it
+/// regardless of whether it was staged, held for review, or excluded. The listing gate only
+/// supplies non-routed items so held or excluded gear cannot bypass the router.</para>
 /// </summary>
 internal static class BellPlan
 {
@@ -129,42 +108,25 @@ internal static class BellPlan
   }
 
   /// <summary>
-  /// Does the bell stage have work? Its rows - all three verbs, since the tally
-  /// now carries the reprices and pulls too.
-  ///
-  /// <para>The coffers moved OUT of this question on 07-25. They used to arm the
-  /// bell because the rider fired at its front; the ruled order now puts the melt
-  /// immediately before the bell, so the rider rides the melt instead and its
-  /// yields still land in the bags a stage before the bell composes its rows -
-  /// which was the whole point of moving the rider forward in the first place.
-  /// See <see cref="MeltHasWork"/>.</para>
+  /// Returns true when the bell stage has work across listing, vendoring, repricing, or
+  /// pulling rows. Unopened coffers are handled at the front of the melt stage instead;
+  /// see <see cref="MeltHasWork"/>.
   /// </summary>
   internal static bool HasWork(BellTally tally) => tally.Total > 0;
 
   /// <summary>
-  /// Does the MELT stage have work? Its own rows - but ALSO coffers, because the
-  /// coffer rider fires at the front of the melt (Drift 07-24, "scan for coffers and
-  /// pop them, then include them in the listing"; 07-25 moved the stage the rider
-  /// hangs off, not the ruling). Unopened coffers are hidden routable inventory,
-  /// so they ARM the stage: a 0-row melt with coffers in the bags still has work
-  /// and the cursor must not skip past it, or the coffers stay sealed all night.
+  /// Returns true when the melt stage has work: either queued melt rows or unopened coffers
+  /// when the coffer rider is armed. Unopened coffers arm the melt stage so a 0-row melt
+  /// still opens coffers before the bell composes its rows.
   /// </summary>
   internal static bool MeltHasWork(int meltRows, int coffersInBags, bool riderArmed)
     => meltRows > 0 || (riderArmed && coffersInBags > 0);
 }
 
 /// <summary>
-/// FLEET CAPACITY (gate 9b, ruled 2026-08-03): "hawk run tells us capacity -
-/// that sounds like a thing to expose at round time" (Drift). Not a standing
-/// display - the dead Listed pile was the standing display - but an advisory on
-/// the launch surface, where capacity actually bites: a hawk staging more
-/// listings than the fleet has slots is a fact worth knowing BEFORE the press,
-/// not an error at the bell.
-///
-/// <para>Fed by observations the round already makes for free: both the pinch
-/// and the hawk read every retainer's "Selling N items" count off the bell
-/// roster on their way in. No new fetch machinery, ever - a launch drawn before
-/// any bell visit simply has no advisory, honestly.</para>
+/// Advisory tracking free sell slots across the retainer fleet, updated passively whenever
+/// the retainer roster is read. Exposed on the launch preview when capacity may be tight
+/// without blocking execution.
 /// </summary>
 internal static class FleetCapacity
 {
@@ -189,12 +151,10 @@ internal static class FleetCapacity
   }
 
   /// <summary>
-  /// The launch strip's line, or null when there is nothing worth saying: no
-  /// listings staged, or no roster ever read. <paramref name="Tight"/> = the
-  /// hawk wants more slots than the fleet has free - an advisory, NEVER a
-  /// launch block: the hawk already handles a full fleet honestly at the bell
-  /// (it lists what fits and says so), so refusing the press over an aging
-  /// observation would gate real work on stale data.
+  /// Formats the launch strip capacity line, or null when no listings are staged or no
+  /// roster has been observed. <c>Tight</c> is true when staged listings exceed free slots;
+  /// this is advisory only and never blocks launch because the Hawk run handles a full
+  /// fleet gracefully at the bell.
   /// </summary>
   internal static (string Text, bool Tight)? Advisory(int stagedListings, int? freeSlots, long? observedAgeSeconds)
   {
@@ -207,4 +167,53 @@ internal static class FleetCapacity
       ? ($"hawk wants to list {stagedListings} - fleet has {free} slot{(free == 1 ? "" : "s")} free{seen}", true)
       : ($"hawk wants to list {stagedListings} - {free} slots free across the fleet{seen}", false);
   }
+}
+
+/// <summary>
+/// Completion outcomes for the bell listing run when it finishes on its own terms (either the
+/// queue drained or every sell list filled to 20/20). Both are valid completions so the Round
+/// advances normally to subsequent stages such as turn-in.
+///
+/// <para>The two endings differ in <see cref="FullyObserved"/> (true only when the full bag
+/// queue drained, allowing inventory-scope flag cleanup; false when <see cref="RunLifecycle.HawkRoundInputs"/>
+/// must leave flags open) and <see cref="Unlisted"/> (naming any items left behind when
+/// slots filled). Hard failures (unreadable roster, closed retainer, timeouts) abort
+/// separately.</para>
+///
+/// <para>Both endings report <c>RunFlow.ReportDone</c>; door refusals are handled by
+/// <see cref="BellRoad.Ending"/>.</para>
+/// </summary>
+/// <param name="FullyObserved">Whether every item in the run's bag was worked.</param>
+/// <param name="Unlisted">The one sentence naming the items left in the bag, or null when none were.</param>
+internal readonly record struct BellEnding(bool FullyObserved, string? Unlisted)
+{
+  /// <summary>The queue drained: every item was listed, vendored or held.</summary>
+  internal static BellEnding Drained => new(true, null);
+
+  /// <summary>
+  /// Every sell list is full (20/20) with items still queued, in queue order: the
+  /// <paramref name="unlisted"/> ones needed a sell slot; the <paramref name="unvendored"/>
+  /// ones were routed to the vendor, needed no slot, and were left only because the bell
+  /// ended. All of them stay in the bag for the next Round, or for a cleared slot and Resume.
+  /// </summary>
+  internal static BellEnding FleetFull(IReadOnlyList<string> unlisted, IReadOnlyList<string> unvendored)
+    => new(false, Sentence(unlisted, unvendored));
+
+  /// <summary>
+  /// "3 items left unlisted, every sell list is full (20/20): A, B, C; 1 vendor-routed
+  /// item left unsold, the bell ended before vendoring it: D" - each half only when it
+  /// has items, the wall named either way.
+  /// </summary>
+  private static string Sentence(IReadOnlyList<string> unlisted, IReadOnlyList<string> unvendored)
+  {
+    const string wall = "every sell list is full (20/20)";
+    var head = unlisted.Count == 0 ? wall
+      : $"{Count(unlisted.Count, "item")} left unlisted, {wall}: {string.Join(", ", unlisted)}";
+    if (unvendored.Count == 0) return head;
+    var them = unvendored.Count == 1 ? "it" : "them";
+    return $"{head}; {Count(unvendored.Count, "vendor-routed item")} left unsold, "
+      + $"the bell ended before vendoring {them}: {string.Join(", ", unvendored)}";
+  }
+
+  private static string Count(int n, string noun) => $"{n} {noun}{(n == 1 ? "" : "s")}";
 }

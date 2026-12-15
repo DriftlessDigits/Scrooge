@@ -1,25 +1,18 @@
-using ECommons;
-using ECommons.DalamudServices;
-using FFXIVClientStructs.FFXIV.Component.GUI;
 
 namespace Scrooge;
 
 /// <summary>
-/// The Dalamud half of the spine: reads "the state that IS" into the pure
-/// <see cref="FacetReading"/> the evaluator consumes. Every reader here wraps a
-/// sensor that ALREADY EXISTS in the codebase - no new game-state readers were
-/// invented for the spine:
+/// Dalamud-side spine sensors: reads live game state into pure
+/// <see cref="FacetReading"/> values for <see cref="SpineEvaluator"/> by wrapping
+/// existing game-state checks:
 /// <list type="bullet">
-///   <item>occupancy -> <see cref="DesynthOrchestrator.PlayerOccupied"/>
-///     (v2.20's occupied pre-flight, generalized)</item>
-///   <item>view/place addon presence -> ECommons
-///     <c>TryGetAddonByName</c> + <c>IsAddonReady</c> (the same read every
-///     executor's inline guard already used)</item>
+///   <item>occupancy -> <see cref="DesynthOrchestrator.PlayerOccupied"/></item>
+///   <item>view/place addon presence -> <see cref="LiveGame.IsReady"/></item>
 ///   <item>the GC Expert Delivery tab ->
 ///     <see cref="GcTurnInOrchestrator.AtExpertDelivery"/></item>
 /// </list>
-/// Kept out of the linked test set on purpose: it touches game memory, so the
-/// pure <see cref="Spine"/>/<see cref="SpineEvaluator"/> can stay Dalamud-free.
+/// Kept out of the linked test set so <see cref="Spine"/>/<see cref="SpineEvaluator"/>
+/// stay Dalamud-free.
 /// </summary>
 internal static class SpineSensors
 {
@@ -38,10 +31,9 @@ internal static class SpineSensors
   /// Whether a named addon is open AND ready. <paramref name="absent"/> is the
   /// "but ..." half of the refusal when it is not (phrased per call site).
   /// </summary>
-  internal static unsafe FacetReading AddonReady(string addonName, string absent)
+  internal static FacetReading AddonReady(string addonName, string absent)
   {
-    var ready = GenericHelpers.TryGetAddonByName<AtkUnitBase>(addonName, out var addon)
-      && GenericHelpers.IsAddonReady(addon);
+    var ready = LiveGame.IsReady(addonName);
     return new FacetReading(ready, ready ? "it's open" : absent);
   }
 
@@ -50,17 +42,15 @@ internal static class SpineSensors
   /// is met on the first that is. Used when one place is evidenced by more than one
   /// addon: the retainer bell shows the roster (<c>RetainerList</c>) when idle, but
   /// the game CLOSES that roster once a retainer is summoned and shows the sell view
-  /// (<c>RetainerSellList</c>) instead (see PinchRunExecutor: "AddonMaster will be
-  /// disposed once the RetainerList addon is closed"). Either open still means the
+  /// (<c>RetainerSellList</c>) instead once a retainer is summoned. Either open still means the
   /// player is standing at the bell. <paramref name="absent"/> is the "but ..." half
   /// of the refusal when none are ready.
   /// </summary>
-  internal static unsafe FacetReading AnyAddonReady(string[] addonNames, string absent)
+  internal static FacetReading AnyAddonReady(string[] addonNames, string absent)
   {
     foreach (var name in addonNames)
     {
-      if (GenericHelpers.TryGetAddonByName<AtkUnitBase>(name, out var addon)
-        && GenericHelpers.IsAddonReady(addon))
+      if (LiveGame.IsReady(name))
         return new FacetReading(true, "it's open");
     }
     return new FacetReading(false, absent);

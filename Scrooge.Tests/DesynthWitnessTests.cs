@@ -36,12 +36,14 @@ public class DesynthWitnessTests
   [Fact]
   public void Hover_NamesEveryRungThatContributed()
   {
-    var mixed = DesynthWitness.Hover(own: 7_200, community: 1_500, vendor: 300);
-    Assert.Contains("Your own sales priced 7,200 gil", mixed); // first clause capitalized
-    Assert.Contains("~DC sales priced 1,500 gil", mixed);
-    Assert.Contains("vendor floor priced 300 gil", mixed);
-    Assert.Equal("Your own sales priced 7,200 gil of it.", DesynthWitness.Hover(7_200, 0, 0));
-    Assert.Equal("No witness has priced these yields yet.", DesynthWitness.Hover(0, 0, 0));
+    Assert.Equal(
+      "Priced from: your sales (1,200g), DC sales (~400g), vendor (50g).",
+      DesynthWitness.Hover(own: 1_200, community: 400, vendor: 50));
+    Assert.Equal("Priced from: your sales (7,200g).", DesynthWitness.Hover(7_200, 0, 0));
+    Assert.Equal("Priced from: DC sales (~400g), vendor (50g).", DesynthWitness.Hover(0, 400, 50));
+    var none = DesynthWitness.Hover(0, 0, 0);
+    Assert.Equal("No price data for these materials yet.", none);
+    Assert.DoesNotContain("witness", none);
   }
 
   // --- The SQL attribution ---

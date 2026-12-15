@@ -8,16 +8,12 @@ namespace Scrooge;
 /// The V23 sale-history DDL and write path, extracted Dalamud-free so it is
 /// linked-source testable against a real temp SQLite DB (the V19/V21 model).
 ///
-/// <para>sale_history is THE TAPE: the market-board history packet - everyone's
-/// settled sales, the last ~20 per item - arrives at every pinch, feeds velocity,
-/// and until now was thrown away. A price regime is a sequence; this table holds
-/// the sequence. Settled sales are ground truth for "does anything still clear at
-/// this price," which is exactly what a regime anchor has to ask.</para>
+/// <para>sale_history is THE TAPE: the market-board history packet (the last ~20
+/// settled sales per item) arrives at every pinch and feeds velocity and regime
+/// anchors.</para>
 ///
-/// <para>The read side landed with the regime arc: <see cref="ReadRing"/> hands the
-/// lane the whole banked ring instead of the one window the packet happens to be
-/// holding. Same pinch, deeper evidence - a slow mover's ring reaches back months
-/// where the packet reaches back one visit.</para>
+/// <para><see cref="ReadRing"/> hands the lane the full banked ring rather than only
+/// the current packet window, extending history depth for slower movers.</para>
 ///
 /// <para>Dedup is natural, not procedural: each pinch re-sees most of the same
 /// 20-entry window, so the insert is OR IGNORE against a UNIQUE index on
@@ -102,13 +98,8 @@ internal static class SaleHistorySchema
 
   /// <summary>
   /// Banks a history window and ring-prunes every (item, quality) it touched,
-  /// atomically, and returns HOW MANY rows the database actually took.
-  ///
-  /// <para>The count is the whole point of the signature (the 07-25 standing-book
-  /// lesson: a writer that cannot say how many rows it wrote cannot be caught
-  /// writing none). Re-seen entries are OR IGNOREd by the dedup index and simply
-  /// don't count; a healthy steady state banks a handful of new rows per pinch
-  /// and reports exactly that.</para>
+  /// atomically, returning how many new rows the database inserted (re-seen entries
+  /// are ignored by the dedup index).
   ///
   /// <para>The prune rides the SAME transaction as the insert so the tape can
   /// never be observed over-full or half-pruned. Newest-by-sale_time survive;
@@ -173,14 +164,9 @@ internal static class SaleHistorySchema
   /// </summary>
   internal static long? NewestSaleTime(SqliteConnection connection, uint itemId, bool isHq)
   {
-    // MAX OVER BOTH WITNESSES (F7, ruled 08-22 - the Silvergrace "Last sold 37d
-    // ago" beside a 4-day-old own sale). The tape is structurally BLIND to our
-    // own retainer sales - they arrive as GilTrack ledger events, never in the
-    // board's history packet - so a tape-only read reports the market staler
-    // than our own receipts whenever the newest sale was ours. The own ledger's
-    // last_sale_prices row is the second witness; the freshness line takes the
-    // newer of the two. Its own guard: a DB without the listings schema (some
-    // test rigs) just answers with the tape.
+    // Take the max across sale_history and last_sale_prices because board history
+    // packets omit own retainer sales (which arrive through GilTrack ledger events).
+    // Falls back to sale_history alone in databases without last_sale_prices.
     long? tape;
     using (var cmd = new SqliteCommand(
       @"SELECT MAX(sale_time) FROM sale_history WHERE item_id = @iid AND is_hq = @hq",
@@ -215,8 +201,8 @@ internal static class SaleHistorySchema
   /// premium rung, the cross-cap - need the other side of the same read. One
   /// query, one shape, no second trip.</para>
   ///
-  /// <para>Newest-first is the segment's required order: a regime is the newest
-  /// RUN of sales, and every test that finds its edge walks backward from now.
+  /// <para>Newest-first is the window's required order: the going rate reads
+  /// the newest twenty sales, so the read walks backward from now.
   /// sale_time DESC with id DESC as the tiebreak matches the ring's prune order
   /// exactly, so read and retention can never disagree about which sale is
   /// newer inside one second.</para>

@@ -66,36 +66,21 @@ internal readonly record struct RoundLogLine(
 internal readonly record struct RoundRunRow(long Id, long StartedAt, long? LookDoneAt, long? EndedAt);
 
 /// <summary>
-/// V40: the Round's header table, its banked transcript, and the one column the
-/// cached post's receipt true-up was missing.
+/// Schema V40: round headers (<c>round_runs</c>), banked round transcripts
+/// (<c>round_log</c>), and the compatibility column <c>decision_cache.lane_median</c>.
 ///
-/// <para><b>round_runs</b> is the DB-issued run identity - a Round's start INSERTs
-/// the row and the rowid it gets back is what the persisted state, the transcript
-/// and the decision-cache rows all carry. Before this, the identity was the round's
-/// start timestamp (unit 2's interim bridge), which worked and was never a KEY: two
-/// surfaces could each derive it and disagree, and nothing could ever join to it.
-/// The desynth_runs precedent (V9) is followed deliberately - a run row with
-/// started_at / ended_at, children pointing at its id.</para>
+/// <para><b>round_runs</b> issues the DB rowid that persisted state, transcript lines,
+/// and decision-cache rows join to. Follows <c>desynth_runs</c> with <c>started_at</c>,
+/// <c>look_done_at</c>, and <c>ended_at</c>.</para>
 ///
-/// <para><b>round_log</b> is the transcript. The run log has always carried a
-/// Round's stages as one book (see <see cref="RunLogCarry{T}"/>) and that book has
-/// always died with the session; this is its home. The 4000-line cap follows it
-/// here, applied as a delete-oldest at write time, so a Round held across many
-/// resumes cannot grow the table without bound.</para>
+/// <para><b>round_log</b> stores the Round's unified transcript across stages (see
+/// <see cref="RunLogCarry{T}"/>) with a 4,000-line delete-oldest cap at write time so
+/// multi-resume rounds stay bounded.</para>
 ///
-/// <para><b>decision_cache.lane_median</b> rode along because it belonged to the
-/// same act: a cached post writes a real listing against a receipt written during
-/// recon, and the true-up that fixed that receipt recomputed position_in_lane from
-/// the lane median the decision was made against. <b>Its writer was retired by the
-/// doctrine sweep on 2026-08-15</b> - position_in_lane is a price ratio nothing read,
-/// so the median had nothing left to feed. The ALTER stays because migrations are
-/// history and re-running V40 on an old DB must still produce the schema those rows
-/// were written under; nothing writes the column now, and new rows sit at its
-/// default 0.</para>
+/// <para><b>decision_cache.lane_median</b> stays on the schema for migration
+/// compatibility across existing databases; new writes leave it at default 0.</para>
 ///
-/// <para>Diffable + idempotent: every CREATE is IF NOT EXISTS and the ALTER is
-/// column-guarded, so a re-run is a no-op. Dalamud-free (the
-/// <see cref="DecisionCacheSchema"/> mold), linked into Scrooge.Tests.</para>
+/// <para>Idempotent and Dalamud-free, linked into Scrooge.Tests.</para>
 /// </summary>
 internal static class RoundLogSchema
 {
@@ -128,39 +113,18 @@ internal static class RoundLogSchema
     // The only read path is "this run's whole transcript, in order", and the only
     // write path appends to the end of it. The primary key already serves both.
 
-    var hasMedian = false;
-    using (var check = new SqliteCommand("PRAGMA table_info(decision_cache);", connection))
-    using (var reader = check.ExecuteReader())
-      while (reader.Read())
-        if (reader.GetString(1) == "lane_median") { hasMedian = true; break; }
-
-    // The column-add stays; its WRITER is retired (doctrine sweep, 2026-08-15). See
-    // the class remarks - a migration is a record of what the schema became, not a
-    // statement that anything still fills the column.
-    if (!hasMedian)
-      using (var alter = new SqliteCommand(
-        "ALTER TABLE decision_cache ADD COLUMN lane_median REAL NOT NULL DEFAULT 0;", connection))
-        alter.ExecuteNonQuery();
+    // Schema compatibility column; left at default 0 on new rows.
+    SchemaGuards.EnsureColumns(connection, "decision_cache", "lane_median REAL NOT NULL DEFAULT 0");
   }
 
   /// <summary>
-  /// THE HEADER TABLE'S RETENTION (the minors batch, 2026-08-12). The supersede
-  /// (<see cref="RoundLogStore.RetireAllExcept"/>) deletes every superseded round's
-  /// TRANSCRIPT and stamps its header ended - so the log rows are bounded, and the
-  /// round_runs rows are not: one row accumulates per round, forever.
+  /// Retention pruning for <c>round_runs</c> and <c>round_log</c>.
   ///
-  /// <para><b>Aged out rather than deleted with the transcript, deliberately.</b> The
-  /// obvious fix is for the supersede to drop the old headers too, and it is the wrong
-  /// one: the header is exactly the three timestamps the S12 ruling banked a use case
-  /// on ("avg round time per item, so the deck can say whether we finish before the
-  /// retainers return"). A supersede that deleted them would leave that feature with a
-  /// sample size of one - the round underway. Retention keeps a season of history and
-  /// still bounds the table, which is what every other prune in this plugin does.</para>
-  ///
-  /// <para>Log rows belonging to a dropped header go with it. Under the supersede rule
-  /// there are none - a header this old was retired long ago - but a row pointing at a
-  /// header that no longer exists is an orphan the FK was written to forbid, and the
-  /// cheap way to never have one is to not leave one.</para>
+  /// <para>While <see cref="RoundLogStore.RetireAllExcept"/> deletes superseded
+  /// transcripts, it stamps headers ended rather than deleting them so round timing
+  /// averages keep historical sample size; startup retention prunes headers and any
+  /// remaining child rows once older than <paramref name="cutoff"/> to preserve
+  /// foreign-key integrity.</para>
   /// </summary>
   internal static int PruneOldRuns(SqliteConnection connection, long cutoff)
   {
@@ -217,13 +181,9 @@ internal sealed class RoundLogStore
   }
 
   /// <summary>
-  /// THE RE-LOOK UN-STAMPS THE CHECKPOINT (review ruling S19). The stamp is one-shot
-  /// by design - a resumed round must not move the time its reads were taken - but a
-  /// Re-Look is the player saying those reads no longer stand. Leaving the old time in
-  /// place made the hinge quote a Look from before the verb he just pressed, which is
-  /// the label lying about the button. Clearing re-arms
-  /// <see cref="StampLookDone"/>'s own IS NULL guard, so the fresh Look stamps once
-  /// when it completes and the hinge shows nothing at all in between.
+  /// Clears <c>look_done_at</c> when the player triggers Re-Look so the checkpoint
+  /// does not quote pre-Re-Look timing and re-arms <see cref="StampLookDone"/>'s
+  /// <c>IS NULL</c> guard for the fresh Look completion.
   /// </summary>
   internal void ClearLookDone(long runId)
   {
@@ -261,25 +221,14 @@ internal sealed class RoundLogStore
   }
 
   /// <summary>
-  /// THE SUPERSEDE (V36 discipline: no immortal tenants). A new Round's start retires
-  /// every other banked run - transcript deleted, header stamped ended.
+  /// Retires every banked run except <paramref name="keepRunId"/> when a new Round
+  /// starts: deletes prior transcripts and stamps open headers ended.
   ///
-  /// <para>Keyed on "everything that is not the new run" rather than on the run id the
-  /// config happens to remember, and that is the whole point. A round abandoned by a
-  /// crash never got to write its own ending, and a round whose persisted state was
-  /// retired as stale left its rows with nobody to name them. Asking the config which
-  /// tenant to evict would evict exactly the tenants that still had a lease; asking
-  /// the table evicts the ones nobody can name any more, which is all of them.</para>
-  ///
-  /// <para>Decision-cache rows are deliberately NOT touched. They are keyed by item,
-  /// superseded by the next recon and aged by the freshness rule - the cache outlives
-  /// the round by design, and it is the one thing a superseded round leaves behind
-  /// that the next one wants. (Its own unbounded half is answered by
-  /// <see cref="DecisionCacheSchema.PruneStale"/> on the startup sweep, not here.)</para>
-  ///
-  /// <para>The retired HEADER rows stay too, stamped rather than deleted - they are the
-  /// only record of how long past rounds took. They age out on the startup sweep; see
-  /// <see cref="RoundLogSchema.PruneOldRuns"/>.</para>
+  /// <para>Excludes only <paramref name="keepRunId"/> rather than tracking an ID in
+  /// config so crashed or orphaned rounds still clean up reliably. Leaves
+  /// <c>decision_cache</c> untouched (keyed per item and pruned by
+  /// <see cref="DecisionCacheSchema.PruneStale"/>) and keeps <c>round_runs</c> headers
+  /// for duration history until <see cref="RoundLogSchema.PruneOldRuns"/>.</para>
   /// </summary>
   internal int RetireAllExcept(long keepRunId, long endedAt)
   {
@@ -348,11 +297,9 @@ internal sealed class RoundLogStore
   }
 
   /// <summary>
-  /// The newest run with banked transcript rows, or 0. The table only ever holds the
-  /// active round and/or the last ended one (<see cref="RetireAllExcept"/> wipes the
-  /// rest at each launch), so "newest" IS "the most recent round" - which is what the
-  /// ended-book restore wants (ruled 08-15: "I might want to read the most recent one
-  /// if I closed it by mistake"; two rounds ago is nobody's question).
+  /// Returns the newest run ID with banked transcript rows, or 0. Because
+  /// <see cref="RetireAllExcept"/> wipes prior transcripts when a new round starts,
+  /// this returns either the active round or the most recently ended round for restore.
   /// </summary>
   internal long LatestBankedRunId()
   {
@@ -404,9 +351,9 @@ internal static class RoundResume
   internal static readonly RoundStage[] LookStages = { RoundStage.Pinch, RoundStage.Recon };
 
   /// <summary>
-  /// Is this stage one of the reads? Asked by the completion handler, which stamps the
-  /// checkpoint only when a LOOK-half run finished (review ruling S3) - a melt landing
-  /// later must never be the thing that dates the Look.
+  /// True for Look-half stages (<see cref="RoundStage.Pinch"/> and <see cref="RoundStage.Recon"/>).
+  /// Used by the completion handler so only Look completions stamp the Look checkpoint and
+  /// later Act completions never advance the Look timestamp.
   /// </summary>
   internal static bool IsLookStage(RoundStage stage)
     => Array.IndexOf(LookStages, stage) >= 0;
@@ -426,12 +373,8 @@ internal static class RoundResume
   }
 
   /// <summary>
-  /// How long ago, in the coarsest unit that is still honest - literally the same
-  /// ladder <see cref="RunLogVoice.Age"/> speaks, because the two labels describe the
-  /// same staleness from two seats and a player reading "2 hours old" on a post and
-  /// "just now" on the Look it came from would be reading a contradiction. Movement 1
-  /// made the two agree by CONSTRUCTION rather than by a test: this is that sentence
-  /// with its tail swapped, not a second implementation of the rungs.
+  /// Formats elapsed seconds using <see cref="RunLogVoice.Age"/>'s rungs with "old"
+  /// swapped to "ago" so post staleness and Look timestamps use the same ladder.
   /// </summary>
   internal static string Ago(long seconds)
   {
@@ -440,21 +383,12 @@ internal static class RoundResume
   }
 
   /// <summary>
-  /// THE RESUME LINE - an age label and two counts, and NOTHING that forks on them
-  /// (ruled 2026-08-10: no staleness threshold, no offer logic, Drift is the
-  /// threshold). It says what the Round is holding and how old its reads are; the
-  /// Re-Look verb beside it is always available whatever this sentence says.
+  /// Formats the resume status line from the Look age and scoped counts without
+  /// threshold gating; Re-Look remains available regardless of age.
   ///
-  /// <para>The counts are scoped, not global: <paramref name="cachedDecisions"/> is
-  /// the rows THIS run banked and still fresh, and <paramref name="rulingsOwed"/> is
-  /// the launch gate's own narrowed queue - the rulings tonight's selected act steps
-  /// will actually visit. A global count would advertise work the resumed round is
-  /// not going to do.</para>
-  ///
-  /// <para><paramref name="lookDone"/> arrives ALREADY in the player's zone (the
-  /// caller converts) and is rendered at its own offset. Converting in here would
-  /// make the sentence depend on the machine it is composed on, which is a thing a
-  /// test cannot pin and a reader cannot see.</para>
+  /// <para><paramref name="cachedDecisions"/> counts fresh decisions banked by this
+  /// round and <paramref name="rulingsOwed"/> counts items owed in the active act
+  /// queue. <paramref name="lookDone"/> must arrive in the caller's local offset.</para>
   /// </summary>
   internal static string Line(
     DateTimeOffset lookDone, DateTimeOffset now, int cachedDecisions, int rulingsOwed)
@@ -462,6 +396,6 @@ internal static class RoundResume
     var ago = Ago((long)Math.Max(0, (now - lookDone).TotalSeconds));
     var decisions = $"{cachedDecisions} decision{(cachedDecisions == 1 ? "" : "s")} cached";
     var rulings = $"{rulingsOwed} ruling{(rulingsOwed == 1 ? "" : "s")} owed";
-    return $"Look done {lookDone:H:mm} ({ago}) - {decisions}, {rulings} - resume the Act half.";
+    return $"Board read done {lookDone:H:mm} ({ago}) - {decisions}, {rulings}.";
   }
 }

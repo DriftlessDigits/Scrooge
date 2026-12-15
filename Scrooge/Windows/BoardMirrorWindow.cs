@@ -1,32 +1,22 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Windowing;
-using System;
 using System.Numerics;
 
 namespace Scrooge.Windows;
 
 /// <summary>
-/// THE BOARD MIRROR (Drift, 08-22): the last-seen board and the banked sale tape
-/// for one item, side by side - the game's item-detail view rebuilt from what the
-/// plugin already banked, with the walk's own call badged on every listing row.
-/// Opened from a triage case; built for the shakeout, where "do I believe this
-/// verdict" is answered by looking at the same rows the engine looked at.
+/// Displays the banked market board listings and recent sale tape side by side for one item,
+/// badged with <see cref="BoardMirror"/> call verdicts.
 ///
-/// <para>Paint only (the Windows law): composition lives in
-/// <see cref="BoardMirror"/>, the evaluation in the LedgerCache banked seam - one
-/// composition shared with the relist preview, so this window can never tell a
-/// different story than the pinch would. Data is composed ONCE per Open/Refresh,
-/// never per frame.</para>
+/// <para>Uses the same <see cref="Scrooge.Board.BoardCache.EvaluateBanked"/> seam as Review so verdicts
+/// match the engine; composes once on <see cref="Open"/> rather than per frame.</para>
 /// </summary>
 internal sealed class BoardMirrorWindow : Window
 {
   private uint _itemId;
   private bool _isHq;
   private string _title = "";
-  // The row's own standing ask, banked with the identity: it is load-bearing in
-  // the walk (AskVouchesFor immunizes a cheap row the player's own ask vouches
-  // for), so Refresh must re-walk with the SAME operand or the mirror's verdict
-  // changes because the reader pressed a button.
+  // Standing ask captured on Open so Compose preserves AskVouchesFor evaluation context.
   private long? _currentAsk;
   private BoardMirror.MirrorModel? _model;
   private string _evidence = "";
@@ -42,14 +32,14 @@ internal sealed class BoardMirrorWindow : Window
   }
 
   /// <summary>
-  /// Composes the mirror for one item and opens the window. Idempotent - calling
-  /// while open retargets it (one mirror, the case in front of you).
+  /// Composes the mirror for one item and opens the window (also invoked via reflection by Bench;
+  /// keep signature stable). Idempotent - calling while open retargets it.
   /// </summary>
   public void Open(uint itemId, bool isHq, string itemName, long? currentAsk = null)
   {
     _itemId = itemId;
     _isHq = isHq;
-    _title = itemName + (isHq ? " (HQ)" : "");
+    _title = Format.Hq(itemName, isHq);
     _currentAsk = currentAsk;
     Compose();
     IsOpen = true;
@@ -57,12 +47,13 @@ internal sealed class BoardMirrorWindow : Window
 
   private void Compose()
   {
-    var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-    if (Scrooge.Board.LedgerCache.EvaluateBanked(_itemId, _isHq, _currentAsk) is { } banked)
+    var now = Plugin.Clock.UnixSeconds();
+    if (Scrooge.Board.BoardCache.EvaluateBanked(_itemId, _isHq, _currentAsk) is { } banked)
     {
       _model = BoardMirror.Compose(
-        banked.Snapshot, banked.ScanAt, banked.SalesRaw, _isHq, banked.Answer.Decision, now);
-      _evidence = banked.Answer.Decision.Evidence;
+        banked.Snapshot, banked.ScanAt, banked.SalesRaw, _isHq, banked.Answer.Decision, now,
+        hqOnly: banked.HqPricing);
+      _evidence = BoardMirror.SummaryLine(banked.Answer.Decision);
     }
     else
     {
@@ -76,8 +67,6 @@ internal sealed class BoardMirrorWindow : Window
   public override void Draw()
   {
     ImGui.TextColored(ScroogeColors.Header, _title);
-    ImGui.SameLine();
-    if (ImGui.SmallButton("Refresh##mirror")) Compose();
 
     if (_model is not { } m)
     {
@@ -88,54 +77,11 @@ internal sealed class BoardMirrorWindow : Window
 
     ImGui.Spacing();
     ImGui.TextColored(ScroogeColors.Info, m.BoardHeader);
-    if (m.Rows.Count > 0 &&
-        ImGui.BeginTable("MirrorBoard", 5,
-          ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH))
-    {
-      ImGui.TableSetupColumn("Price", ImGuiTableColumnFlags.WidthStretch, 80);
-      ImGui.TableSetupColumn("Qty", ImGuiTableColumnFlags.WidthStretch, 40);
-      ImGui.TableSetupColumn("HQ", ImGuiTableColumnFlags.WidthStretch, 30);
-      ImGui.TableSetupColumn("Seller", ImGuiTableColumnFlags.WidthStretch, 120);
-      ImGui.TableSetupColumn("Call", ImGuiTableColumnFlags.WidthStretch, 90);
-      ImGui.TableHeadersRow();
-      foreach (var row in m.Rows)
-      {
-        ImGui.TableNextColumn(); ImGui.Text(Format.Gil(row.UnitPrice));
-        ImGui.TableNextColumn(); ImGui.Text($"{row.Quantity}");
-        ImGui.TableNextColumn();
-        if (row.IsHq) ImGui.TextColored(ScroogeColors.HqGold, "HQ");
-        else ImGui.TextDisabled("-");
-        ImGui.TableNextColumn(); ImGui.Text(row.Retainer);
-        ImGui.TableNextColumn();
-        ImGui.TextColored(CallColor(row.Call), BoardMirror.CallWord(row.Call));
-      }
-      ImGui.EndTable();
-    }
+    CountingHouseUi.DrawBoardSnapshotTable("MirrorBoard", m.Rows);
 
     ImGui.Spacing();
     ImGui.TextColored(ScroogeColors.Info, m.TapeHeader);
-    if (m.Sales.Count > 0 &&
-        ImGui.BeginTable("MirrorTape", 5,
-          ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH))
-    {
-      ImGui.TableSetupColumn("Price", ImGuiTableColumnFlags.WidthStretch, 80);
-      ImGui.TableSetupColumn("Qty", ImGuiTableColumnFlags.WidthStretch, 40);
-      ImGui.TableSetupColumn("HQ", ImGuiTableColumnFlags.WidthStretch, 30);
-      ImGui.TableSetupColumn("Buyer", ImGuiTableColumnFlags.WidthStretch, 120);
-      ImGui.TableSetupColumn("When", ImGuiTableColumnFlags.WidthStretch, 70);
-      ImGui.TableHeadersRow();
-      foreach (var sale in m.Sales)
-      {
-        ImGui.TableNextColumn(); ImGui.Text(Format.Gil(sale.UnitPrice));
-        ImGui.TableNextColumn(); ImGui.Text($"{sale.Quantity}");
-        ImGui.TableNextColumn();
-        if (sale.IsHq) ImGui.TextColored(ScroogeColors.HqGold, "HQ");
-        else ImGui.TextDisabled("-");
-        ImGui.TableNextColumn(); ImGui.Text(sale.Buyer);
-        ImGui.TableNextColumn(); ImGui.TextDisabled(sale.WhenText);
-      }
-      ImGui.EndTable();
-    }
+    CountingHouseUi.DrawSaleTapeTable("MirrorTape", m.Sales);
 
     // The walk's own sentence over this exact board - the prose the badges above
     // are the arithmetic of. One source (LaneDecision.Evidence), zero rewording.
@@ -148,13 +94,6 @@ internal sealed class BoardMirrorWindow : Window
     }
   }
 
-  private static Vector4 CallColor(BoardMirror.MirrorCall call) => call switch
-  {
-    BoardMirror.MirrorCall.Own => ScroogeColors.Earned,
-    BoardMirror.MirrorCall.Crasher => ScroogeColors.TagRed,
-    BoardMirror.MirrorCall.Dreamer => ScroogeColors.Muted,
-    BoardMirror.MirrorCall.OffLane => ScroogeColors.Stale,
-    BoardMirror.MirrorCall.Unjudged => ScroogeColors.Stale,
-    _ => ScroogeColors.Info,
-  };
+  /// <summary>Semantic text color for a <see cref="BoardMirror.MirrorCall"/> classification.</summary>
+  internal static Vector4 CallColor(BoardMirror.MirrorCall call) => CountingHouseUi.MirrorCallColor(call);
 }

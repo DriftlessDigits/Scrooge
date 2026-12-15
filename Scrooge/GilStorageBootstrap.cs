@@ -8,42 +8,41 @@ namespace Scrooge;
 
 
 /// <summary>
+/// Per-run logging and legacy JSON import hooks for <see cref="GilStorageBootstrap.Run"/>.
+/// </summary>
+internal sealed record BootstrapOptions(
+  Action<string>? LogInfo = null,
+  Action<string>? LogDebug = null,
+  Action<string, Exception?>? LogError = null,
+  Func<string?>? JsonDirProvider = null,
+  Func<string, bool>? JsonImporter = null)
+{
+  /// <summary>Silent defaults with no legacy JSON directory or importer.</summary>
+  internal static readonly BootstrapOptions Default = new();
+}
+
+/// <summary>
 /// Handles first-time database setup: table creation, JSON migration,
 /// and seed data. Called once per startup from GilStorage.Initialize().
 /// Future schema migrations go here, gated by PRAGMA user_version.
 /// </summary>
-internal class GilStorageBootstrap
+internal sealed class GilStorageBootstrap
 {
-  // --- THE SEAMS (F-migrations, 08-22): the ladder is Dalamud-free so the whole
-  // climb is linked-source testable against a real temp DB - the empty-install
-  // climb and the 2.6-era one-leap (user_version 12 -> current) both run in
-  // Scrooge.Tests. Plugin wires the real sinks at startup; tests leave the
-  // defaults (silent log, no JSON dir = V1 import skipped, which IS the fresh
-  // install shape).
-  internal static Action<string> LogInfo = _ => { };
-  internal static Action<string> LogDebug = _ => { };
-  internal static Action<string, Exception?> LogError = (_, _) => { };
-  /// <summary>The directory holding gil_data.json for the V1 import, or null to skip
-  /// (fresh install, tests). The plugin config dir in production.</summary>
-  internal static Func<string?> JsonDirProvider = () => null;
-  /// <summary>The V1 legacy-JSON import (path -> success), wired by GilStorage in
-  /// production - its body writes through the GilStorage insert methods, which is
-  /// exactly the dependency the ladder itself must not carry. Null = no import.</summary>
-  internal static Func<string, bool>? JsonImporter = null;
+  private readonly BootstrapOptions _options;
+
+  private GilStorageBootstrap(BootstrapOptions options) => _options = options;
+
+  private void LogInfo(string message) => _options.LogInfo?.Invoke(message);
+  private void LogDebug(string message) => _options.LogDebug?.Invoke(message);
+  private void LogError(string message, Exception? ex) => _options.LogError?.Invoke(message, ex);
 
   /// <summary>
-  /// THE LADDER. Every schema rung in one ordered table: the version it stamps,
-  /// the DDL it runs, and the line it speaks once the stamp is durable.
-  ///
-  /// <para>It replaced 43 hand-written <c>if (version &lt; n)</c> blocks that were
-  /// structurally identical and individually forgettable - the shape a rung has to
-  /// take (run, stamp, log) is now the loop's business, not each author's.</para>
-  ///
-  /// <para>An empty <see cref="string.Empty"/> log means the rung speaks for itself
-  /// from inside its own method (V6, V8, V9... log their own row counts); the loop
-  /// stays quiet rather than saying it twice.</para>
+  /// Ordered schema ladder mapping each version number to its DDL migration and
+  /// post-commit log line; an empty log indicates the migration logs its own counts.
+  /// Built per climb around the injected <paramref name="clock"/> so archive-floor rungs
+  /// (V17, V60) stamp using the caller's clock.
   /// </summary>
-  private static readonly (int Version, Action<SqliteConnection> Apply, string Log)[] Ladder =
+  private (int Version, Action<SqliteConnection> Apply, string Log)[] LadderOn(IClock clock) =>
   [
     (1, MigrateV1, ""),
     (2, MigrateV2, ""),
@@ -61,7 +60,7 @@ internal class GilStorageBootstrap
     (14, MigrateV14, ""),
     (15, MigrateV15, ""),
     (16, MigrateV16, ""),
-    (17, MigrateV17, ""),
+    (17, c => MigrateV17(c, clock), ""),
     (18, MigrateV18, ""),
     (19, MigrateV19, ""),
     (20, RoutingReceiptSchema.ApplyV20,
@@ -123,13 +122,37 @@ internal class GilStorageBootstrap
       "V48 migration: back-marks standing recon phantoms with arm_id 'recon' (the Neo-Ishgardian Sword, 08-23: a Look's receipt wore ask grammar on the trail, the state line and the On Market tab) - new recon receipts are born marked, adoption's true-up clears the mark"),
     (49, CofferPullSchema.ApplyV49,
       "V49 migration: coffer_pulls gains kept_at - a pull's fate. Two of the book's first four rows (2026-09-01) were minions the player learned, not sold; a kept pull never produces a sale row, so the one outcome the machine cannot see gets a stamp instead of a zero. SOLD and HELD stay derivable; only KEPT is written"),
+    (50, MigrateV50,
+      "V50 migration: transactions gains market_city - the retainer-sale line names the city whose tax the amount already paid, and two rates (5% and 3%) were measured off receipts on 2026-09-05 with nothing in the row to say which city produced which. Empty on every row the chat did not witness; never imputed"),
+    (51, MigrateV51,
+      "V51 migration: one source of truth for vendor sales - npc_sale rows that duplicate a vendor_sale row (same item, same gil, within 5 s: the chat line and our executor both booked the same sale) are deleted, and the rest rename to vendor_sale; from here the chat line is the only writer"),
+    (52, MigrateV52,
+      "V52 migration: transactions gains context - what the game was doing when an unnamed gil delta landed (the chat line that triggered it, the territory, the active conditions, the retainer at the bell), so the catchall's residue can be named from its own rows instead of guessed at from a histogram"),
+    (53, MigrateV53,
+      "V53 migration: provable retainer transfers leave the catchall - an unnamed row within 5 minutes of a retainer snapshot and of at least 5,000 gil was gil changing accounts at the bell (the 08-29 sweep: 14 rows, ~47M); re-filed as retainer_transfer with the rule written into context. Nothing the data cannot prove is touched"),
+    (54, MigrateV54,
+      "V54 migration: phantom reads leave the books - a catchall row whose amount equals a wallet reading taken within a day of it is the wallet read as zero for an instant and diffed as a delta (13.44M out and back beside a zone_change on 08-04, 13.37M 'spent' one second after a logout snapshot on 08-24); re-filed as phantom_read, kept for the record, counted nowhere"),
+    (55, MigrateV55,
+      "V55 migration: the catchall queue is emptied of history it cannot chase - a catchall spend followed within 2 s by a zone_change snapshot was a teleport (the signature of the 09-05 live teleport; 184 rows on that copy, 63 at 0 s and 121 at 1 s, nothing between 1 s and 8 s) and re-files as teleport; every other catchall row written before the V52 witness column (empty context) re-files as catchall_legacy - still on the books, off the queue. From here every catchall row carries a witness"),
+    (56, MigrateV56,
+      "V56 migration: doubled retainer sales leave the book - two finalized retainer_sale rows with the same item, server second, quantity, gil and buyer under DIFFERENT retainer names are one sale read twice (the history hook keyed its dedupe on a retainer name that is stale or blank outside a pinch: 20 pairs under two retainers' names in July, 20 under a blank in August, 1,009,790 gil counted twice - the whole of the 90-day tab's 'untracked' residual that transfers did not explain); the later copy is deleted and the survivor keeps the earlier, executor-set name"),
+    (57, MigrateV57,
+      "V57 migration: sale_witness - the retainer-history packet written verbatim, one row per entry, INSERT OR IGNORE on the packet's own identity (sale second, item, HQ, quantity, gil, buyer, repeat number within the packet); no reconciliation, no name from another source. The transactions book is audited against it on the sitrep (dropped / invented), so the next double or skip is caught against our own feed, not another plugin's"),
+    (58, MigrateV58,
+      "V58 migration: gil_witness - every change the game makes to the wallet, on the frame it happens, with the state around it (territory, condition flags, gil-relevant addons open, last system line); no source, no opinion, no debounce. The book is audited against it on the sitrep (unexplained wallet moves / book rows the wallet never backed), so the Earned vs Spent residual becomes a list of rows to chase instead of a number"),
+    (59, MigrateV59,
+      "V59 migration: decision_receipts loses segment_n / segment_cut (the going rate is the weighted median of the last twenty sales; no era is cut out of them - Board Pricing ruling 3) and shadow_price / shadow_seat / shadow_defense (the queue-doctrine shadow lost on 4,089 paired receipts - ruling 4). Writers retired 2026-10-18; the columns follow. Counts of what the dropped columns held are logged first"),
+    (60, c => MigrateV60(c, clock),
+      "V60 migration: audit_floors - the sitrep wallet line counts from the seam forward (ruled by Drift). The floor is this migration's own clock; every witness row and wallet-side book row before it is a closed set, kept in both tables and printed nowhere (a closed set is not a status - the catchall_legacy precedent). What the closed set held is logged first"),
+    (61, MigrateV61,
+      "V61 migration: the Challenge Log payouts booked before the adapter existed re-file as challenge_log - the first earned 1,000 at the bell after a 'You obtain' line in each reset week is Venture Capital (the bell rule took it as a retainer transfer), and the first earned 2,000 unnamed after a desynth crystal or cluster line is My Big Break (it fell to the catchall). A rule, not a row list; each row keeps its witness context, prefixed with the re-file, and is logged before and after"),
   ];
 
   /// <summary>
   /// Thrown by a rung that has already reported its own failure and wants the
   /// climb to stop QUIETLY - the JSON import is the only one. It is a stop signal,
   /// not an error: nothing after it runs (that is the point), but storage is not
-  /// declared dead over it, because the next startup retries from the same rung.
+  /// declared aborted over it, because the next startup retries from the same rung.
   /// </summary>
   private sealed class BootstrapHalt : Exception;
 
@@ -138,20 +161,25 @@ internal class GilStorageBootstrap
   /// transaction is durable. Renaming inside the transaction would hand a rollback
   /// the power to lose the player's only copy.
   /// </summary>
-  private static string? _jsonToArchive;
+  private string? _jsonToArchive;
 
   /// <summary>
-  /// Entry point — climbs the ladder, then runs the idempotent fixes.
+  /// Entry point - climbs the ladder, then runs the idempotent fixes.
   /// <paramref name="ceiling"/> stops the climb at a given rung - the test seam
   /// that lets the ladder build its OWN historical shapes (a 2.6.2.0-era database
   /// is rungs 1..12 of this very ladder; the rungs are append-only history).
-  /// Production never passes it.
+  /// Production never passes it. <paramref name="clock"/> dates the rungs that date a
+  /// cutoff: the plugin hands in the one clock, a test its own. <paramref name="options"/>
+  /// provides isolated per-run logging and legacy JSON import hooks.
   /// </summary>
-  internal static void Run(SqliteConnection connection, int? ceiling = null)
+  internal static void Run(SqliteConnection connection, IClock clock, int? ceiling = null, BootstrapOptions? options = null)
+    => new GilStorageBootstrap(options ?? BootstrapOptions.Default).RunClimb(connection, clock, ceiling);
+
+  private void RunClimb(SqliteConnection connection, IClock clock, int? ceiling)
   {
     var version = GetSchemaVersion(connection);
 
-    foreach (var (stepVersion, apply, log) in Ladder)
+    foreach (var (stepVersion, apply, log) in LadderOn(clock))
     {
       if (ceiling is int cap && stepVersion > cap) break;
       if (version >= stepVersion) continue;
@@ -190,7 +218,7 @@ internal class GilStorageBootstrap
       if (log.Length > 0) LogInfo(log);
     }
 
-    // Idempotent fixes — safe to run every startup
+    // Idempotent fixes - safe to run every startup
     using var fixDashes = new SqliteCommand(
         "UPDATE category_groups SET ui_category = REPLACE(ui_category, '–', '-') WHERE ui_category LIKE '%–%'",
         connection);
@@ -208,7 +236,7 @@ internal class GilStorageBootstrap
   /// that finds nothing open is expected - and must never replace the real
   /// exception on its way out.
   /// </summary>
-  private static void Rollback(SqliteConnection connection)
+  private void Rollback(SqliteConnection connection)
   {
     _jsonToArchive = null;
     try { RunSql(connection, "ROLLBACK;"); }
@@ -216,11 +244,11 @@ internal class GilStorageBootstrap
   }
 
   /// <summary>
-  /// V1: the birth rung — tables, the one-time JSON import, and the seeds.
+  /// V1: the birth rung - tables, the one-time JSON import, and the seeds.
   /// A failed import halts the climb without stamping, so the next startup
   /// retries against the preserved gil_data.json.
   /// </summary>
-  private static void MigrateV1(SqliteConnection connection)
+  private void MigrateV1(SqliteConnection connection)
   {
     CreateTables(connection);
     if (!MigrateFromJson(connection))
@@ -230,7 +258,7 @@ internal class GilStorageBootstrap
   }
 
   /// <summary>V38: the column and the rename of the rulings that column has to describe.</summary>
-  private static void MigrateV38(SqliteConnection connection)
+  private void MigrateV38(SqliteConnection connection)
   {
     ContestReceiptSchema.ApplyV38(connection);
     ContestReceiptSchema.MigrateWatchVerdictNames(connection);
@@ -363,23 +391,23 @@ internal class GilStorageBootstrap
   /// Imports data from the old gil_data.json into SQLite, then queues the rename
   /// to .bak for after the rung commits.
   /// Uses GilStorage write methods so all SQL stays in one place.
-  /// Atomicity comes from the ladder's rung transaction — if anything fails, the
+  /// Atomicity comes from the ladder's rung transaction - if anything fails, the
   /// whole rung rolls back and the JSON is preserved.
   /// Returns true if migration succeeded or no JSON file exists. Returns false on failure
   /// (the rung then halts without stamping, so migration retries next startup).
   /// </summary>
-  private static bool MigrateFromJson(SqliteConnection connection)
+  private bool MigrateFromJson(SqliteConnection connection)
   {
-    if (JsonDirProvider() is not string jsonDir)
+    if (_options.JsonDirProvider?.Invoke() is not string jsonDir)
       return true; // no config dir (fresh install / tests) - nothing to import
     var jsonPath = Path.Combine(jsonDir, "gil_data.json");
-    if (!File.Exists(jsonPath)) return true; // No file to migrate — success
-    if (JsonImporter is not { } import)
+    if (!File.Exists(jsonPath)) return true; // No file to migrate - success
+    if (_options.JsonImporter is not { } import)
       return true; // nobody wired an importer (tests) - nothing to import
 
     try
     {
-      if (!import(jsonPath)) return false; // Corrupt/empty — fail, retry next time
+      if (!import(jsonPath)) return false; // Corrupt/empty - fail, retry next time
       _jsonToArchive = jsonPath;
       return true;
     }
@@ -470,7 +498,7 @@ internal class GilStorageBootstrap
             // Misc
             ("There is one and only one social responsibility of business — to increase its profits.", "Milton Friedman"),
             ("A penny saved is a penny earned.", "Benjamin Franklin"),
-            // New — Real-World Tycoons
+            // New - Real-World Tycoons
             ("The ability to deal with people is as purchasable a commodity as sugar or coffee, and I will pay more for that ability than for any other under the sun.", "John D. Rockefeller"),
             ("Any fool can make a fortune. It takes a man of brains to hold onto it.", "Cornelius Vanderbilt"),
             ("A business absolutely devoted to service will have only one worry about profits. They will be embarrassingly large.", "Henry Ford"),
@@ -483,7 +511,7 @@ internal class GilStorageBootstrap
             ("If you're not a risk taker, you should get the hell out of business.", "Ray Kroc"),
             ("Some people get rich studying artificial intelligence. Me, I make money studying natural stupidity.", "Carl Icahn"),
             ("Luxury goods are the only area in which it is possible to make luxury margins.", "Bernard Arnault"),
-            // New — Wits & Philosophers
+            // New - Wits & Philosophers
             ("It is better to have a permanent income than to be fascinating.", "Oscar Wilde"),
             ("Lack of money is the root of all evil.", "George Bernard Shaw"),
             ("When somebody says it's not about the money, it's about the money.", "H.L. Mencken"),
@@ -491,7 +519,7 @@ internal class GilStorageBootstrap
             ("While money can't buy happiness, it certainly lets you choose your own form of misery.", "Groucho Marx"),
             ("It's morally wrong to allow a sucker to keep his money.", "W.C. Fields"),
             ("If you want to know what God thinks of money, just look at the people He gives it to.", "Dorothy Parker"),
-            // New — Film & Fiction
+            // New - Film & Fiction
             ("Money never sleeps, pal.", "Gordon Gekko"),
             ("I dive around in it like a porpoise! And I burrow through it like a gopher! And I toss it up and let it hit me on the head!", "Scrooge McDuck"),
             ("I want you to deal with your problems by becoming rich!", "Jordan Belfort"),
@@ -501,12 +529,12 @@ internal class GilStorageBootstrap
             ("Screw the rules, I have money!", "Seto Kaiba"),
             ("Gold wins wars, not soldiers.", "Littlefinger"),
             ("I want to earn enough money so I can get away from everyone.", "Daniel Plainview"),
-            // New — Star Wars
+            // New - Star Wars
             ("Every situation has the potential to be profitable.", "Hondo Ohnaka"),
             ("Mind tricks don't work on me. Only money.", "Watto"),
-            // New — Pirates
+            // New - Pirates
             ("Take what you can, give nothing back!", "Captain Jack Sparrow"),
-            // New — Ferengi Rules of Acquisition
+            // New - Ferengi Rules of Acquisition
             ("Opportunity plus instinct equals profit.", "Rule of Acquisition #9"),
             ("Only fools pay retail.", "Rule of Acquisition #141"),
     };
@@ -545,7 +573,7 @@ internal class GilStorageBootstrap
             ("Medicine", "Consumables"),
             ("Seafood", "Consumables"),
 
-            // Gear — Armor
+            // Gear - Armor
             ("Head", "Armor"),
             ("Body", "Armor"),
             ("Hands", "Armor"),
@@ -554,13 +582,13 @@ internal class GilStorageBootstrap
             ("Shield", "Armor"),
             ("Outfits", "Armor"),
 
-            // Gear — Accessories
+            // Gear - Accessories
             ("Necklace", "Accessories"),
             ("Earrings", "Accessories"),
             ("Bracelets", "Accessories"),
             ("Ring", "Accessories"),
 
-            // Gear — Weapons (combat)
+            // Gear - Weapons (combat)
             ("Pugilist's Arm", "Weapons"),
             ("Gladiator's Arm", "Weapons"),
             ("Marauder's Arm", "Weapons"),
@@ -586,7 +614,7 @@ internal class GilStorageBootstrap
             ("Viper's Arm", "Weapons"),
             ("Pictomancer's Arm", "Weapons"),
 
-            // Gear — Tools (DoH/DoL)
+            // Gear - Tools (DoH/DoL)
             ("Carpenter's Primary Tool", "Tools"),
             ("Carpenter's Secondary Tool", "Tools"),
             ("Blacksmith's Primary Tool", "Tools"),
@@ -665,7 +693,7 @@ internal class GilStorageBootstrap
   /// Column-guarded: a database left half-climbed by a pre-transaction crash still
   /// gets past this rung instead of throwing "duplicate column" forever.
   /// </summary>
-  private static void MigrateV2(SqliteConnection connection)
+  private void MigrateV2(SqliteConnection connection)
   {
     SchemaGuards.EnsureColumns(connection, "category_groups",
       "macro_group TEXT NOT NULL DEFAULT ''");
@@ -702,7 +730,7 @@ internal class GilStorageBootstrap
   // =========================================================================
 
   /// <summary>Schema v3: Add source column to market_snapshots to distinguish full vs single-retainer runs.</summary>
-  private static void MigrateV3(SqliteConnection connection)
+  private void MigrateV3(SqliteConnection connection)
   {
     // Column may already exist from CreateTables (fresh installs / DB resets)
     using var check = new SqliteCommand(
@@ -716,7 +744,7 @@ internal class GilStorageBootstrap
   }
 
   /// <summary>V4: Add last_sale_prices table and populate from existing transactions.</summary>
-  private static void MigrateV4(SqliteConnection connection)
+  private void MigrateV4(SqliteConnection connection)
   {
     using var create = new SqliteCommand(
         @"CREATE TABLE IF NOT EXISTS last_sale_prices (
@@ -737,7 +765,7 @@ internal class GilStorageBootstrap
   }
 
   /// <summary>V5: Add indexes for snapshot dedup and transaction range queries.</summary>
-  private static void MigrateV5(SqliteConnection connection)
+  private void MigrateV5(SqliteConnection connection)
   {
     using var idx1 = new SqliteCommand(
         "CREATE INDEX IF NOT EXISTS idx_gil_snapshots_ts ON gil_snapshots(timestamp DESC)",
@@ -757,7 +785,7 @@ internal class GilStorageBootstrap
   ///           unit_price = old unit_price / quantity (real per-unit price).
   /// Also fixes last_sale_prices which stored the inflated "unit" price.
   /// </summary>
-  private static void MigrateV6(SqliteConnection connection)
+  private void MigrateV6(SqliteConnection connection)
   {
     using var fix = new SqliteCommand(
       @"UPDATE transactions
@@ -791,7 +819,7 @@ internal class GilStorageBootstrap
   /// later reconciles them with authoritative server data (retainer name, buyer, real
   /// timestamp). Partial index keeps the promotion lookup fast without indexing the common case.
   /// </summary>
-  private static void MigrateV7(SqliteConnection connection)
+  private void MigrateV7(SqliteConnection connection)
   {
     SchemaGuards.EnsureColumns(connection, "transactions",
       "is_pending INTEGER NOT NULL DEFAULT 0");
@@ -808,7 +836,7 @@ internal class GilStorageBootstrap
   /// vendor sale got a paired (source='catchall', direction='earned') row at the
   /// same amount and within ~1s of the vendor_sale row. One-shot cleanup.
   /// </summary>
-  private static void MigrateV8(SqliteConnection connection)
+  private void MigrateV8(SqliteConnection connection)
   {
     using var fix = new SqliteCommand(
       @"DELETE FROM transactions
@@ -831,7 +859,7 @@ internal class GilStorageBootstrap
   /// the DesynthOrchestrator. Tracks lifecycle (start, end, mode, total
   /// items selected) and abort state for diagnostic value.
   /// </summary>
-  private static void MigrateV9(SqliteConnection connection)
+  private void MigrateV9(SqliteConnection connection)
   {
     if (SchemaGuards.TableExists(connection, "desynth_runs")) return;
 
@@ -855,7 +883,7 @@ internal class GilStorageBootstrap
   /// chat during a desynth run. attempt_seq groups yields from one act
   /// (multiple materials per desynth share the same attempt_seq).
   /// </summary>
-  private static void MigrateV10(SqliteConnection connection)
+  private void MigrateV10(SqliteConnection connection)
   {
     if (SchemaGuards.TableExists(connection, "desynth_yields")) return;
 
@@ -886,7 +914,7 @@ internal class GilStorageBootstrap
   /// until acted on (repriced/pulled) or dismissed. One open flag per
   /// (item, hq, retainer, reason); re-flagging refreshes the row.
   /// </summary>
-  private static void MigrateV12(SqliteConnection connection)
+  private void MigrateV12(SqliteConnection connection)
   {
     if (SchemaGuards.TableExists(connection, "triage_flags")) return;
 
@@ -914,12 +942,12 @@ internal class GilStorageBootstrap
   /// <summary>
   /// V11: Convert desynth timestamps from Unix milliseconds to Unix seconds
   /// so the whole ledger shares one convention (cross-table joins with
-  /// transactions/gil_snapshots). Not a bug fix — the store was internally
-  /// consistent in ms — pure convention cleanup. Diffable: same rows, any
+  /// transactions/gil_snapshots). Not a bug fix - the store was internally
+  /// consistent in ms - pure convention cleanup. Diffable: same rows, any
   /// value that looks like ms (> 1e11) is divided by 1000; second-based
   /// values pass through untouched, so re-running is a no-op.
   /// </summary>
-  private static void MigrateV11(SqliteConnection connection)
+  private void MigrateV11(SqliteConnection connection)
   {
     using var cmd = new SqliteCommand(
       @"UPDATE desynth_runs   SET started_at  = started_at  / 1000 WHERE started_at  > 100000000000;
@@ -933,17 +961,15 @@ internal class GilStorageBootstrap
   /// <summary>
   /// V13: Split last_sale_prices by quality. NQ and HQ sell at different
   /// prices and rates (the listing gate judges them separately), so the key
-  /// becomes (item_id, is_hq). Also adds sold_after_days — how long the
+  /// becomes (item_id, is_hq). Also adds sold_after_days - how long the
   /// listing sat before selling, captured forward from sale reconciliation
   /// (null for historical rows). Backfill: per-quality latest sale from
   /// transactions; rows only present in the old table (pruned transactions)
   /// carry over as NQ rather than being dropped.
   /// </summary>
-  private static void MigrateV13(SqliteConnection connection)
+  private void MigrateV13(SqliteConnection connection)
   {
-    // The one destructive migration (DROP + RENAME): atomic or not at all. The
-    // ladder's rung transaction is what makes it so - this method used to open
-    // its own, back when it was the only rung that had one.
+    // Protected atomically by the enclosing rung transaction.
 
     // Rows only the old table knows (their transactions were pruned) carry
     // over as NQ - their HQ split is unknowable. Count them for the log so a
@@ -981,21 +1007,11 @@ internal class GilStorageBootstrap
   }
 
   /// <summary>
-  /// V14: Add routing_overrides table. Every time the player overrules a
-  /// routing verdict (checks a gated item in the Hawk window), the disagreement
-  /// is recorded. Day-one requirement of the routing brain design.
-  ///
-  /// <para>WHAT ACTUALLY READS IT TODAY: the confidence tier's demotion count
-  /// (GetRoutingOverrideCounts) and the persisted-ruling replay
-  /// (GetLatestRoutingRulings). A third reader - the triage case's override-history
-  /// trap - died with the traps register (3b-1). Nothing suggests a config tweak off these rows, and
-  /// nothing ever has - this doc used to say recurring overrides do, which read
-  /// as a description of shipped behavior. The knob-tuning read is the 4.0
-  /// scoreboard's, and it is why the table keeps banking rulings the tier loop
-  /// deliberately ignores (the Desynth&lt;-&gt;Vendor reshuffles); V46 gives those
-  /// rulings the receipt link that read will need.</para>
+  /// V14: adds <c>routing_overrides</c> recording player disagreements with routing
+  /// verdicts. Consumed by confidence-tier demotion counts and Review context; V46
+  /// adds the <c>receipt_id</c> link for counterfactual grading.
   /// </summary>
-  private static void MigrateV14(SqliteConnection connection)
+  private void MigrateV14(SqliteConnection connection)
   {
     if (SchemaGuards.TableExists(connection, "routing_overrides")) return;
 
@@ -1023,7 +1039,7 @@ internal class GilStorageBootstrap
   /// Fresh installs get both via CreateTables; the ALTER is guarded so a
   /// fresh DB that already has the column migrates cleanly.
   /// </summary>
-  private static void MigrateV15(SqliteConnection connection)
+  private void MigrateV15(SqliteConnection connection)
   {
     using (var cmd = new SqliteCommand(
       @"CREATE TABLE IF NOT EXISTS venture_returns (
@@ -1056,10 +1072,10 @@ internal class GilStorageBootstrap
   /// <summary>
   /// V16: the Universalis almanac cache. One row per (item, world) holding
   /// per-quality sale velocity, most recent sale, and lastUploadTime for the
-  /// trust gate — so routing verdicts survive restarts without refetching.
+  /// trust gate - so routing verdicts survive restarts without refetching.
   /// Null last_upload_at = Universalis has no data for the item.
   /// </summary>
-  private static void MigrateV16(SqliteConnection connection)
+  private void MigrateV16(SqliteConnection connection)
   {
     using (var cmd = new SqliteCommand(
       @"CREATE TABLE IF NOT EXISTS universalis_stats (
@@ -1079,22 +1095,12 @@ internal class GilStorageBootstrap
   }
 
   /// <summary>
-  /// V17: decision memory on triage_flags. Adds an evidence column — the
-  /// snapshot of the world a hold was judged against (standing listing, sale
-  /// count, newest sale, cheapest competitor) — so a re-flag can ask "did
-  /// anything change?" instead of firing every pinch. The ALTER is guarded so
-  /// a fresh DB that already has the column (future CreateTables) migrates
-  /// cleanly.
-  ///
-  /// Same migration one-shots the lane-rewrite legacy: upward_held and
-  /// outlier_warn lost their producer code in branch 1, so no processing pass
-  /// will ever re-confirm them. The self-heal round clears the ones whose item
-  /// gets pinched again; this closes the strays whose item never does, so the
-  /// triage inbox stops rendering dead questions immediately rather than
-  /// waiting on a trigger that may never fire. Idempotent — a second run
-  /// matches zero open rows.
+  /// V17: decision memory on <c>triage_flags</c>. Adds an <c>evidence</c> column
+  /// storing the judged world snapshot so unchanged conditions do not re-flag every
+  /// pinch, and resolves open obsolete <c>upward_held</c> / <c>outlier_warn</c> rows.
+  /// Idempotent - a second run matches zero open rows.
   /// </summary>
-  private static void MigrateV17(SqliteConnection connection)
+  private void MigrateV17(SqliteConnection connection, IClock clock)
   {
     var hasColumn = false;
     using (var check = new SqliteCommand("PRAGMA table_info(triage_flags);", connection))
@@ -1112,23 +1118,18 @@ internal class GilStorageBootstrap
         SET status = 'resolved', acted_at = @now
         WHERE status = 'open' AND reason IN ('upward_held', 'outlier_warn')",
       connection);
-    cleanup.Parameters.AddWithValue("@now", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+    cleanup.Parameters.AddWithValue("@now", clock.UnixSeconds());
     var closed = cleanup.ExecuteNonQuery();
 
     LogInfo($"V17 migration: triage_flags.evidence column + closed {closed} dead-producer flags (upward_held/outlier_warn)");
   }
 
   /// <summary>
-  /// V18: dedupes open triage flags. DecideUpsert treated a legacy row's empty
-  /// evidence as "no open flag" and INSERTED a second row next to it (fixed in
-  /// the same commit), leaving duplicate open questions per
-  /// (item, hq, retainer, reason) key. One-shot: the keeper is the OLDEST row
-  /// ("held since" stays honest), it adopts the newest non-empty evidence +
-  /// detail from its group, and the younger duplicates are deleted — they are
-  /// bug artifacts describing the same open question, not player history.
-  /// Idempotent — a deduped table matches zero rows.
+  /// V18: dedupes open triage flags per <c>(item, hq, retainer, reason)</c> key, keeping
+  /// the oldest row while adopting the newest non-empty evidence and detail, and removes
+  /// younger duplicate open rows. Idempotent - a deduped table matches zero rows.
   /// </summary>
-  private static void MigrateV18(SqliteConnection connection)
+  private void MigrateV18(SqliteConnection connection)
   {
     // Keepers with a legacy '' snapshot adopt the best evidence in their group
     // (newest evidenced duplicate) before the duplicates are removed.
@@ -1181,53 +1182,35 @@ internal class GilStorageBootstrap
   }
 
   /// <summary>
-  /// V19: market memory + decision receipts (M4, [[Scrooge - Market Memory - Design]]).
-  /// Creates three new tables and one guarded column; the old listings table's shape
-  /// is NOT touched. This migration RETIRES the listings-table tripwire: writes to
-  /// market memory through the append-diff path below are expected and correct, while
-  /// ad hoc writes to the old listings table remain wrong.
+  /// V19: creates the market memory and receipt tables and adds <c>triage_flags.scope</c>
+  /// without altering the legacy <c>listings</c> table schema. Writes to market memory go
+  /// through the append-diff path; ad hoc writes to <c>listings</c> remain forbidden.
   ///
-  /// - market_board_snapshot: the current-board read model (the "cache of the last
-  ///   diff"). One row per live foreign/own board listing, keyed by soft identity
-  ///   (item, hq, retainer, qty); price mutable. The design's "snapshot table" - it
-  ///   did not exist per-listing before M4 (the board was in-memory only), so it is
-  ///   created here rather than repurposed.
-  /// - market_events: the append-only diff log (appeared/disappeared/price_moved),
-  ///   with observation-window columns (seen_after/seen_by - no foreign point
-  ///   timestamp), observer provenance (own_scan now, community is the 4.0 seam), and
-  ///   certainty tier + disappearance resolution (own upgrades to sold via GilTrack;
-  ///   foreign stays gone).
-  /// - decision_receipts: one row per pricing decision, all coordinates RELATIVE,
-  ///   carrying arm_id + item_category + stack coords from day one; the outcome join
-  ///   (time_to_clear / outcome_state) fills later, never at write time.
-  /// - triage_flags.scope: the container a lane_held flag points at (board vs
-  ///   inventory) so the zombie round only closes what the observing run can prove
-  ///   absent. Guarded ALTER; legacy rows default '' (Unknown = never zombie-closed).
+  /// - market_board_snapshot: current board read model per soft listing key (item, hq,
+  ///   retainer, qty) with mutable price.
+  /// - market_events: append-only diff log (appeared/disappeared/price_moved) carrying
+  ///   observation-window bounds (seen_after/seen_by), observer provenance, certainty tier,
+  ///   and disappearance resolution (own listings resolve via GilTrack confirmations).
+  /// - decision_receipts: one row per pricing decision using relative board coordinates,
+  ///   populated initially without outcomes; outcome columns fill asynchronously on close.
+  /// - triage_flags.scope: identifies whether a lane_held flag targets board vs inventory
+  ///   so stale-flag cleanup only closes flags whose container the run actually walked;
+  ///   existing rows default to empty (Unknown = never auto-closed).
   ///
-  /// Diffable + idempotent (V11 model): every CREATE is IF NOT EXISTS and the ALTER is
-  /// column-guarded, so a re-run is a no-op.
+  /// Idempotent: every CREATE uses IF NOT EXISTS and the ALTER checks column existence.
   /// </summary>
-  private static void MigrateV19(SqliteConnection connection)
+  private void MigrateV19(SqliteConnection connection)
   {
     MarketMemorySchema.ApplyV19(connection);
     LogInfo("V19 migration: market_board_snapshot + market_events + decision_receipts tables, triage_flags.scope column; listings-table tripwire retired");
   }
 
   /// <summary>
-  /// V23: two halves of the same regime-anchor substrate
-  /// ([[Scrooge - Lane Pricing - Design]], amendment).
-  ///
-  /// First, the cleanup: V13's quality split carried old quality-blind rows over
-  /// as NQ, so any item whose last pre-split sale was HQ got a phantom NQ twin -
-  /// identical price and timestamp to its HQ row - and those phantoms have fed
-  /// the lane's LastSale evidence ever since (138 in the live DB, all predating
-  /// V13's ship date; the live writer is quality-correct and produces none).
-  ///
-  /// Second, the tape: the sale_history table banks the MB history packet that
-  /// every pinch already receives and discards. Substrate only - no readers yet.
-  /// SQL lives in SaleHistorySchema (Dalamud-free, linked-source tested).
+  /// V23: deletes phantom NQ twins left behind by V13's quality-blind carry-over and
+  /// creates the <c>sale_history</c> table via <see cref="SaleHistorySchema"/>.
+  /// Dalamud-free and linked-source tested.
   /// </summary>
-  private static void MigrateV23(SqliteConnection connection)
+  private void MigrateV23(SqliteConnection connection)
   {
     var deleted = SaleHistorySchema.DeleteV13PhantomNqRows(connection);
     LogInfo($"V23: {deleted} phantom NQ rows deleted (V13 carry)");
@@ -1236,4 +1219,253 @@ internal class GilStorageBootstrap
     LogInfo("V23 migration: sale_history table - the banked tape of the board's settled sales");
   }
 
+  /// <summary>
+  /// V50: the market city on a retainer sale. The chat line ("...you put up for sale
+  /// in the Ishgard markets has sold for 1,237 gil (after fees)") is the only witness
+  /// to which city's tax the NET amount already paid; the history hook's packet has
+  /// no city, so a hook-first row stays empty. Reconciling a sale to its
+  /// decision_receipts.decided_price then yields a tax rate PER CITY instead of a
+  /// blended guess. Old rows: empty, honestly.
+  /// </summary>
+  private void MigrateV50(SqliteConnection connection)
+  {
+    SchemaGuards.EnsureColumns(connection, "transactions",
+      "market_city TEXT NOT NULL DEFAULT ''");
+  }
+
+  /// <summary>
+  /// V51: unifies vendor sales under <c>vendor_sale</c>. Removes <c>npc_sale</c> rows that
+  /// duplicate a <c>vendor_sale</c> row (same item and amount within 5 seconds) and renames
+  /// remaining manual <c>npc_sale</c> rows to <c>vendor_sale</c>.
+  /// </summary>
+  private void MigrateV51(SqliteConnection connection)
+  {
+    using var dedupe = new SqliteCommand(
+      @"DELETE FROM transactions
+        WHERE source = 'npc_sale'
+          AND EXISTS (
+            SELECT 1 FROM transactions v
+            WHERE v.source = 'vendor_sale'
+              AND v.item_id = transactions.item_id
+              AND v.amount = transactions.amount
+              AND ABS(v.timestamp - transactions.timestamp) <= 5
+          )",
+      connection);
+    var removed = dedupe.ExecuteNonQuery();
+
+    using var rename = new SqliteCommand(
+      "UPDATE transactions SET source = 'vendor_sale' WHERE source = 'npc_sale'",
+      connection);
+    var renamed = rename.ExecuteNonQuery();
+
+    LogInfo($"[GilTrack] V51: {removed} npc_sale twins of a vendor_sale removed, {renamed} hand-vendored npc_sale rows renamed vendor_sale");
+  }
+
+  /// <summary>
+  /// V52: adds the <c>context</c> witness column to <c>transactions</c> so unnamed gil
+  /// deltas record active game state; earlier rows default to empty string.
+  /// </summary>
+  private void MigrateV52(SqliteConnection connection)
+  {
+    SchemaGuards.EnsureColumns(connection, "transactions",
+      "context TEXT NOT NULL DEFAULT ''");
+  }
+
+  /// <summary>
+  /// V53: re-files catchall rows within 5 minutes of a retainer snapshot and of at least
+  /// 5,000 gil as <c>retainer_transfer</c>, recording the rule in <c>context</c>. Both
+  /// conditions guard against misclassifying small post-bell teleports.
+  /// </summary>
+  private void MigrateV53(SqliteConnection connection)
+  {
+    using var refile = new SqliteCommand(
+      @"UPDATE transactions
+        SET source = 'retainer_transfer',
+            context = 'V53 re-file: catchall within 300s of a retainer snapshot, amount >= 5000'
+        WHERE source = 'catchall'
+          AND amount >= 5000
+          AND EXISTS (
+            SELECT 1 FROM gil_snapshots g
+            JOIN retainer_snapshots r ON r.snapshot_id = g.id
+            WHERE ABS(g.timestamp - transactions.timestamp) <= 300
+          )",
+      connection);
+    var moved = refile.ExecuteNonQuery();
+    LogInfo($"[GilTrack] V53: {moved} catchall rows re-filed as retainer_transfer (bell within 5 min, >= 5,000 gil)");
+  }
+
+  /// <summary>
+  /// V54: re-files catchall rows matching a wallet snapshot reading within 24 hours as
+  /// <c>phantom_read</c> (transient zero reads diffed as wallet-sized deltas). Retained
+  /// for auditability and excluded from totals; <see cref="GameReads.PlayerGil"/> returns
+  /// null on zero reads so new phantoms cannot occur.
+  /// </summary>
+  private void MigrateV54(SqliteConnection connection)
+  {
+    using var refile = new SqliteCommand(
+      @"UPDATE transactions
+        SET source = 'phantom_read',
+            context = 'V54 re-file: catchall amount equals a wallet reading within 24h - a zero read diffed as a delta'
+        WHERE source = 'catchall'
+          AND amount >= 100000
+          AND EXISTS (
+            SELECT 1 FROM gil_snapshots g
+            WHERE g.player_gil = transactions.amount
+              AND ABS(g.timestamp - transactions.timestamp) <= 86400
+          )",
+      connection);
+    var moved = refile.ExecuteNonQuery();
+    LogInfo($"[GilTrack] V54: {moved} catchall rows re-filed as phantom_read (amount equals a wallet reading within a day)");
+  }
+
+  /// <summary>
+  /// V55: clears historical unwitnessed catchall rows in two passes:
+  /// (1) catchall spends followed within 0-2 seconds by a <c>zone_change</c> snapshot
+  /// re-file as <c>teleport</c>; (2) remaining empty-context catchall rows predate V52
+  /// and re-file as <c>catchall_legacy</c> (kept in Earned/Spent totals, off the open queue).
+  /// </summary>
+  private void MigrateV55(SqliteConnection connection)
+  {
+    using var teleports = new SqliteCommand(
+      @"UPDATE transactions
+        SET source = 'teleport',
+            context = 'V55 re-file: zone_change snapshot within 2s of the spend'
+        WHERE source = 'catchall'
+          AND direction = 'spent'
+          AND EXISTS (
+            SELECT 1 FROM gil_snapshots g
+            WHERE g.source = 'zone_change'
+              AND g.timestamp - transactions.timestamp BETWEEN 0 AND 2
+          )",
+      connection);
+    var named = teleports.ExecuteNonQuery();
+    using var legacy = new SqliteCommand(
+      @"UPDATE transactions
+        SET source = 'catchall_legacy',
+            context = 'V55 re-file: written before the V52 witness column; no witness, cannot be chased'
+        WHERE source = 'catchall' AND context = ''",
+      connection);
+    var shelved = legacy.ExecuteNonQuery();
+    LogInfo($"[GilTrack] V55: {named} catchall rows re-filed as teleport (zoned within 2s), {shelved} unwitnessed rows re-filed as catchall_legacy");
+  }
+
+  /// <summary>
+  /// V56: deduplicates finalized <c>retainer_sale</c> rows sharing item, timestamp,
+  /// quantity, amount, and counterparty across different retainer names, removing the later
+  /// duplicate while keeping the earlier row. Same-retainer same-second sales stay intact.
+  /// </summary>
+  private void MigrateV56(SqliteConnection connection)
+  {
+    using var dedupe = new SqliteCommand(
+      @"DELETE FROM transactions
+        WHERE id IN (
+          SELECT b.id FROM transactions a
+          JOIN transactions b ON b.id > a.id
+            AND a.source = 'retainer_sale' AND b.source = 'retainer_sale'
+            AND a.is_pending = 0 AND b.is_pending = 0
+            AND a.item_id = b.item_id AND a.quantity = b.quantity AND a.amount = b.amount
+            AND a.timestamp = b.timestamp AND a.counterparty = b.counterparty
+            AND a.retainer_name <> b.retainer_name
+        )",
+      connection);
+    var removed = dedupe.ExecuteNonQuery();
+    LogInfo($"[GilTrack] V56: {removed} doubled retainer_sale rows removed (same sale, different retainer name)");
+  }
+
+  /// <summary>
+  /// V57: creates <c>sale_witness</c> recording verbatim retainer-history packet entries,
+  /// keyed on packet fields plus <c>repeat_no</c> (the n-th identical entry in one packet)
+  /// so re-reads dedup while genuine same-second stacks are preserved.
+  /// </summary>
+  private void MigrateV57(SqliteConnection connection)
+  {
+    using var create = new SqliteCommand(
+      @"CREATE TABLE IF NOT EXISTS sale_witness (
+          id            INTEGER PRIMARY KEY AUTOINCREMENT,
+          received_at   INTEGER NOT NULL,
+          sale_ts       INTEGER NOT NULL,
+          item_id       INTEGER NOT NULL,
+          is_hq         INTEGER NOT NULL DEFAULT 0,
+          quantity      INTEGER NOT NULL,
+          total_gil     INTEGER NOT NULL,
+          buyer         TEXT    NOT NULL DEFAULT '',
+          retainer_seen TEXT    NOT NULL DEFAULT '',
+          repeat_no     INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_sale_witness_identity
+          ON sale_witness (sale_ts, item_id, is_hq, quantity, total_gil, buyer, repeat_no);",
+      connection);
+    create.ExecuteNonQuery();
+  }
+
+  /// <summary>
+  /// V59: drops legacy <c>segment_n</c>/<c>segment_cut</c> and shadow columns from
+  /// <c>decision_receipts</c> via <see cref="MarketMemorySchema.ApplyV59"/> and logs the
+  /// pre-drop counts.
+  /// </summary>
+  private void MigrateV59(SqliteConnection connection)
+  {
+    var retired = MarketMemorySchema.ApplyV59(connection);
+    LogInfo($"[GilTrack] V59: segment_n/segment_cut dropped ({retired.CutRows} receipts had a cut electorate), "
+      + $"shadow_price/shadow_seat/shadow_defense dropped ({retired.ShadowRows} receipts carried a banked shadow)");
+  }
+
+  /// <summary>
+  /// V60: the wallet audit gets a floor. The pre-seam history - witness rows no writer
+  /// booked, and the window-diff trackers' net rows the witness could never back (one row
+  /// covering several deductions) - kept the sitrep's <c>wallet</c> line from ever reading
+  /// zero. The floor is the clock the climb was handed, read as this rung runs (the archive
+  /// cutoff rule: the migration's own clock, never a literal date), so every install closes
+  /// its own history at the moment it climbs. The audit is read once before the floor is
+  /// written, so the log line says exactly what the closed set held. DDL in
+  /// <see cref="AuditFloorSchema.ApplyV60"/>.
+  /// </summary>
+  private void MigrateV60(SqliteConnection connection, IClock clock)
+  {
+    AuditFloorSchema.ApplyV60(connection);
+    var closing = WalletAudit.Read(connection);
+    var now = clock.UnixSeconds();
+    var wrote = AuditFloorSchema.SetFloor(connection, AuditFloorSchema.Wallet, now);
+    LogInfo($"[GilTrack] V60: wallet audit floor {(wrote ? "set at" : "already held; not moved by")} {now} - closed "
+      + $"{closing.Unexplained:N0} unexplained witness rows ({closing.UnexplainedGil:N0} gil) and "
+      + $"{closing.Unwitnessed:N0} book rows without a wallet move, over {closing.Changes:N0} witnessed changes");
+  }
+
+  /// <summary>
+  /// V61: the two weekly Challenge Log payouts the book misnamed re-file as <c>challenge_log</c>
+  /// (<see cref="ChallengeLogRefile"/> owns the rule). One log line per row, source before and
+  /// after, then the total, so the rung is a diff a reader can check against the table.
+  /// </summary>
+  private void MigrateV61(SqliteConnection connection)
+  {
+    var moved = ChallengeLogRefile.ApplyV61(connection);
+    foreach (var row in moved)
+      LogInfo($"[GilTrack] V61: #{row.Id} {row.From} -> challenge_log, {row.Amount:N0}; counterparty '{row.Counterparty}' -> '{row.Entry}', retainer '{row.RetainerName}' -> ''");
+    LogInfo($"[GilTrack] V61: {moved.Count} rows re-filed as challenge_log "
+      + $"({moved.FindAll(r => r.Entry == ChallengeLogRefile.VentureCapital).Count} {ChallengeLogRefile.VentureCapital}, "
+      + $"{moved.FindAll(r => r.Entry == ChallengeLogRefile.MyBigBreak).Count} {ChallengeLogRefile.MyBigBreak})");
+  }
+
+  /// <summary>
+  /// V58: creates <c>gil_witness</c> recording every frame-level wallet change alongside
+  /// territory, condition flags, open addons, and the last relevant chat line for auditability.
+  /// </summary>
+  private void MigrateV58(SqliteConnection connection)
+  {
+    using var create = new SqliteCommand(
+      @"CREATE TABLE IF NOT EXISTS gil_witness (
+          id        INTEGER PRIMARY KEY AUTOINCREMENT,
+          ts        INTEGER NOT NULL,
+          old_gil   INTEGER NOT NULL,
+          new_gil   INTEGER NOT NULL,
+          delta     INTEGER NOT NULL,
+          territory INTEGER NOT NULL DEFAULT 0,
+          flags     TEXT    NOT NULL DEFAULT '',
+          addons    TEXT    NOT NULL DEFAULT '',
+          last_line TEXT    NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_gil_witness_ts ON gil_witness (ts);",
+      connection);
+    create.ExecuteNonQuery();
+  }
 }

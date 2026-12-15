@@ -1,4 +1,3 @@
-using FFXIVClientStructs.FFXIV.Client.Game;
 
 namespace Scrooge;
 
@@ -30,7 +29,7 @@ internal sealed class ListableItem
   public bool Selected { get; set; }
 
   /// <summary>The inventory bag this item lives in (for the orchestrators).</summary>
-  public InventoryType Container { get; init; }
+  public uint Container { get; init; }
 
   /// <summary>Inventory slot index within <see cref="Container"/>.</summary>
   public int SlotIndex { get; init; }

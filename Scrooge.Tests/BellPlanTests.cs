@@ -206,4 +206,51 @@ public class FleetCapacityTests
     Assert.Contains("1 slot free", a!.Value.Text);
     Assert.DoesNotContain("1 slots", a.Value.Text);
   }
+
+  // ========================================================================
+  // The bell's two completions (ruled 2026-11-01)
+  // ========================================================================
+
+  [Fact]
+  public void Drained_WorkedTheWholeBag_AndLeftNothingUnlisted()
+  {
+    Assert.True(BellEnding.Drained.FullyObserved);
+    Assert.Null(BellEnding.Drained.Unlisted);
+  }
+
+  /// <summary>
+  /// A full fleet left items in the bag the run never worked, so its ending closes no
+  /// held flag: the zombie round's gate answers null, exactly as for any partial run.
+  /// </summary>
+  [Fact]
+  public void FleetFull_ClosesNoHeldFlag()
+  {
+    var ending = BellEnding.FleetFull(["Iron Ingot"], []);
+    var observed = new HashSet<uint> { 5057 };
+
+    Assert.False(ending.FullyObserved);
+    Assert.Null(RunLifecycle.HawkRoundInputs(ending.FullyObserved, observed));
+    Assert.Same(observed, RunLifecycle.HawkRoundInputs(BellEnding.Drained.FullyObserved, observed));
+  }
+
+  /// <summary>
+  /// One sentence for one fact, said in chat and in the transcript alike: the items that
+  /// needed a slot, count then names, and apart from them the vendor-routed ones, which
+  /// needed none and were left only because the bell ended.
+  /// </summary>
+  [Fact]
+  public void FleetFull_NamesWhatItLeftOnce_TheUnlistedAndTheUnvendoredApart()
+  {
+    Assert.Equal("3 items left unlisted, every sell list is full (20/20): Iron Ingot, Cotton Cloth, Iron Ingot",
+      BellEnding.FleetFull(["Iron Ingot", "Cotton Cloth", "Iron Ingot"], []).Unlisted);
+    Assert.Equal("1 item left unlisted, every sell list is full (20/20): Iron Ingot",
+      BellEnding.FleetFull(["Iron Ingot"], []).Unlisted);
+    Assert.Equal("1 item left unlisted, every sell list is full (20/20): Iron Ingot; "
+      + "2 vendor-routed items left unsold, the bell ended before vendoring them: Rusty Sword, Old Hat",
+      BellEnding.FleetFull(["Iron Ingot"], ["Rusty Sword", "Old Hat"]).Unlisted);
+    Assert.Equal("every sell list is full (20/20); "
+      + "1 vendor-routed item left unsold, the bell ended before vendoring it: Old Hat",
+      BellEnding.FleetFull([], ["Old Hat"]).Unlisted);
+    Assert.Equal("every sell list is full (20/20)", BellEnding.FleetFull([], []).Unlisted);
+  }
 }

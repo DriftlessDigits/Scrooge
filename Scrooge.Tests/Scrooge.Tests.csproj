@@ -43,41 +43,37 @@
          because the grammar IS the contract with the 4.0 reader - a key that gets
          renamed or reordered splits a tally, and nothing but a pin catches that. -->
     <Compile Include="..\Scrooge\UndercutPosture.cs" Link="Linked\UndercutPosture.cs" />
+    <Compile Include="..\Scrooge\FreshConfigDefaults.cs" Link="Linked\FreshConfigDefaults.cs" />
+    <Compile Include="..\Scrooge\ColdStartCard.cs" Link="Linked\ColdStartCard.cs" />
     <Compile Include="..\Scrooge\RoutingModels.cs" Link="Linked\RoutingModels.cs" />
     <Compile Include="..\Scrooge\PricingItem.cs" Link="Linked\PricingItem.cs" />
+    <Compile Include="..\Scrooge\Pacing.cs" Link="Linked\Pacing.cs" />
     <Compile Include="..\Scrooge\ListingAccounting.cs" Link="Linked\ListingAccounting.cs" />
     <Compile Include="..\Scrooge\SealRunway.cs" Link="Linked\SealRunway.cs" />
     <Compile Include="..\Scrooge\RoutingRules.cs" Link="Linked\RoutingRules.cs" />
-    <Compile Include="..\Scrooge\BoardPiles.cs" Link="Linked\BoardPiles.cs" />
-    <Compile Include="..\Scrooge\BoardConfidence.cs" Link="Linked\BoardConfidence.cs" />
+    <Compile Include="..\Scrooge\BoardKeys.cs" Link="Linked\BoardKeys.cs" />
     <Compile Include="..\Scrooge\StandingReAsk.cs" Link="Linked\StandingReAsk.cs" />
-    <Compile Include="..\Scrooge\DeferPile.cs" Link="Linked\DeferPile.cs" />
-    <!-- The ruled ledger's board (stage 1): the call-state model, pile grouping,
-         header aggregation, and the say-the-shared-reason-once rule. -->
-    <Compile Include="..\Scrooge\BoardLayout.cs" Link="Linked\BoardLayout.cs" />
+    <Compile Include="..\Scrooge\ReviewModel.cs" Link="Linked\ReviewModel.cs" />
     <Compile Include="..\Scrooge\RunLogLines.cs" Link="Linked\RunLogLines.cs" />
-    <!-- Movement 1 (2026-08-13): the run log's voice. Every sentence the log speaks
-         is composed here, so the wording has exactly one place to be red-penned and
-         exactly one place to be pinned. -->
+    <Compile Include="..\Scrooge\RunLogText.cs" Link="Linked\RunLogText.cs" />
     <Compile Include="..\Scrooge\RunLogVoice.cs" Link="Linked\RunLogVoice.cs" />
-    <!-- Movement 2 (2026-08-13): the state-first board. The sentence every hinge
-         pane opens with - where the item IS - before it offers a single exit. -->
-    <Compile Include="..\Scrooge\BoardStateLine.cs" Link="Linked\BoardStateLine.cs" />
     <Compile Include="..\Scrooge\BoardListings.cs" Link="Linked\BoardListings.cs" />
     <!-- The ruled ledger's On Market tab (stage 3): what "still listed" can honestly
          be derived from banked receipts, and the passive freshness piggyback. -->
     <Compile Include="..\Scrooge\OnMarket.cs" Link="Linked\OnMarket.cs" />
+    <Compile Include="..\Scrooge\OnMarketView.cs" Link="Linked\OnMarketView.cs" />
     <Compile Include="..\Scrooge\RouteTagMap.cs" Link="Linked\RouteTagMap.cs" />
     <!-- The board mirror (08-22): the last-seen board + banked tape as the triage
          case's raw-evidence view, badges reconstructed from the walk's own banked
          counts. Linked because the badge geometry and the header strings are pinned. -->
     <Compile Include="..\Scrooge\BoardMirror.cs" Link="Linked\BoardMirror.cs" />
-    <Compile Include="..\Scrooge\QueueDoctrine.cs" Link="Linked\QueueDoctrine.cs" />
     <Compile Include="..\Scrooge\DesynthSkillupColor.cs" Link="Linked\DesynthSkillupColor.cs" />
+    <Compile Include="..\Scrooge\DesynthPreviewPlan.cs" Link="Linked\DesynthPreviewPlan.cs" />
     <!-- Phase B of the Rattan Sofa arc (08-30): the melt run's category walk.
          Which filter categories the run owes a visit is a rule about bags, not
          about the game - linked so the armoury four can never sneak in. -->
     <Compile Include="..\Scrooge\MeltWalk.cs" Link="Linked\MeltWalk.cs" />
+    <Compile Include="..\Scrooge\ItemVariant.cs" Link="Linked\ItemVariant.cs" />
     <!-- How gil is written for the layers with no window - the spine composes its
          own prose, and the separators it uses are what the voice tests pin. -->
     <Compile Include="..\Scrooge\MoneyText.cs" Link="Linked\MoneyText.cs" />
@@ -86,19 +82,58 @@
          spelled the None/Vendor/Doman rule themselves; the Doman doubling drifting
          between the pinch and the Ledger's preview is what the link pins against. -->
     <Compile Include="..\Scrooge\PriceFloor.cs" Link="Linked\PriceFloor.cs" />
+    <Compile Include="..\Scrooge\VendorSalePricing.cs" Link="Linked\VendorSalePricing.cs" />
+    <Compile Include="..\Scrooge\HomeDataCenter.cs" Link="Linked\HomeDataCenter.cs" />
     <!-- What the pricing pass SAYS (review pricing split, 2026-08-16). The hold
          sentences are the rows a player comes back to, and they used to sit as private
          statics wedged between unsafe addon reads where nothing could reach them. -->
     <Compile Include="..\Scrooge\PricingVoice.cs" Link="Linked\PricingVoice.cs" />
+    <!-- Round capsule 5: the pricing pass's DECIDE - one snapshot in, one verdict out,
+         every effect named (the panel act, the receipt, the Look, the flags, the rows and
+         the chat lines in their finished words). The apply side stays in the pipeline;
+         this link is the decision's purity proof. -->
+    <Compile Include="..\Scrooge\RunMode.cs" Link="Linked\RunMode.cs" />
+    <Compile Include="..\Scrooge\PricingSnapshot.cs" Link="Linked\PricingSnapshot.cs" />
+    <Compile Include="..\Scrooge\PricingVerdict.cs" Link="Linked\PricingVerdict.cs" />
+    <Compile Include="..\Scrooge\PricingPass.cs" Link="Linked\PricingPass.cs" />
+    <Compile Include="..\Scrooge\ChatVoice.cs" Link="Linked\ChatVoice.cs" />
+    <!-- The one clock (round capsule 1): the interface and the live clock. The pure
+         core takes a clock or a now as an argument; the fake lives in the tests. -->
+    <Compile Include="..\Scrooge\Clock.cs" Link="Linked\Clock.cs" />
+    <!-- The game door (round capsule 3): the interface, its whole-state answers and the
+         lookups over them. The live door (LiveGame.cs) reads native memory and stays out;
+         tests hand the door a FakeGame, which lives here beside FakeClock. -->
+    <Compile Include="..\Scrooge\Game.cs" Link="Linked\Game.cs" />
+    <!-- The Actor (round capsule 6a): the interface and the item shapes its stages take.
+         The live Actor (LiveActor.cs) acts on native memory and stays out; tests hand the
+         Round a FakeActor, which lives here beside FakeGame. -->
+    <Compile Include="..\Scrooge\Actor.cs" Link="Linked\Actor.cs" />
+    <Compile Include="..\Scrooge\ListableItem.cs" Link="Linked\ListableItem.cs" />
+    <Compile Include="..\Scrooge\DesynthItem.cs" Link="Linked\DesynthItem.cs" />
+    <Compile Include="..\Scrooge\GcTurnInItem.cs" Link="Linked\GcTurnInItem.cs" />
+    <!-- Who holds the Actor's two Round window listeners: on with the first, off with the last. -->
+    <Compile Include="..\Scrooge\ListenerHolds.cs" Link="Linked\ListenerHolds.cs" />
+    <!-- The four main bags as lookups over the door's bag answer, and the router's bag
+         batch minus the game (BagRouting, the pure half of BoardCache.Refresh's walk). -->
+    <Compile Include="..\Scrooge\Bags.cs" Link="Linked\Bags.cs" />
+    <!-- Round capsule 4: the board feed (the market board's logic fed plain records; the
+         live adapter, MarketBoardHandler, stays out), the dice behind the Humanized write
+         and the write itself, and the network door with the Universalis parse behind it. -->
+    <Compile Include="..\Scrooge\BoardFeed.cs" Link="Linked\BoardFeed.cs" />
+    <Compile Include="..\Scrooge\Dice.cs" Link="Linked\Dice.cs" />
+    <Compile Include="..\Scrooge\UndercutWrite.cs" Link="Linked\UndercutWrite.cs" />
+    <Compile Include="..\Scrooge\Network.cs" Link="Linked\Network.cs" />
+    <Compile Include="..\Scrooge\UniversalisClient.cs" Link="Linked\UniversalisClient.cs" />
+    <Compile Include="..\Scrooge\UniversalisQueue.cs" Link="Linked\UniversalisQueue.cs" />
+    <Compile Include="..\Scrooge\ItemNameIndex.cs" Link="Linked\ItemNameIndex.cs" />
+    <!-- Round capsule 2: the run's elapsed time on the one clock's millisecond count
+         (the Ledger's final time and the pace it banks). -->
+    <Compile Include="..\Scrooge\RunTimer.cs" Link="Linked\RunTimer.cs" />
     <!-- The pricing spine, minus the game (08-02): segment -> lane -> community ->
          velocity -> rails -> Decide -> clamp, one composition for the pinch and
          the ledger's relist preview both. -->
     <Compile Include="..\Scrooge\LaneEvaluation.cs" Link="Linked\LaneEvaluation.cs" />
-    <Compile Include="..\Scrooge\RowMemoir.cs" Link="Linked\RowMemoir.cs" />
-    <!-- The rich detail pane (item 9): the four-score arithmetic in words, and
-         the receipt trail's selection, ordering and stamps. -->
-    <Compile Include="..\Scrooge\BoardDetail.cs" Link="Linked\BoardDetail.cs" />
-    <Compile Include="..\Scrooge\RegimeSegment.cs" Link="Linked\RegimeSegment.cs" />
+    <Compile Include="..\Scrooge\ListWrite.cs" Link="Linked\ListWrite.cs" />
     <Compile Include="..\Scrooge\StandingMemory.cs" Link="Linked\StandingMemory.cs" />
     <Compile Include="..\Scrooge\RunLifecycle.cs" Link="Linked\RunLifecycle.cs" />
     <Compile Include="..\Scrooge\MarketEvents.cs" Link="Linked\MarketEvents.cs" />
@@ -111,6 +146,29 @@
     <!-- The table_info reads every migration opens with, written once. -->
     <Compile Include="..\Scrooge\SchemaGuards.cs" Link="Linked\SchemaGuards.cs" />
     <Compile Include="..\Scrooge\GilStorageBootstrap.cs" Link="Linked\GilStorageBootstrap.cs" />
+    <!-- The startup retention sweep (2026-09-05): what the DB sheds and what it keeps
+         forever. Dalamud-free so "transactions survive Initialize" is a pinned claim. -->
+    <Compile Include="..\Scrooge\Retention.cs" Link="Linked\Retention.cs" />
+    <!-- The sitrep's growth line (file bytes + top tables by rows), pure SQL. -->
+    <Compile Include="..\Scrooge\DbFootprint.cs" Link="Linked\DbFootprint.cs" />
+    <!-- The retainer-sale chat line's grammar (V50 city), pure regex. -->
+    <Compile Include="..\Scrooge\RetainerSaleLine.cs" Link="Linked\RetainerSaleLine.cs" />
+    <!-- The "You sell ... for X gil." line - the one writer of vendor_sale (V51 ruling). -->
+    <Compile Include="..\Scrooge\VendorSaleLine.cs" Link="Linked\VendorSaleLine.cs" />
+    <Compile Include="..\Scrooge\MarketPurchaseLine.cs" Link="Linked\MarketPurchaseLine.cs" />
+    <Compile Include="..\Scrooge\RepairLine.cs" Link="Linked\RepairLine.cs" />
+    <Compile Include="..\Scrooge\SaleAudit.cs" Link="Linked\SaleAudit.cs" />
+    <Compile Include="..\Scrooge\WalletAudit.cs" Link="Linked\WalletAudit.cs" />
+    <Compile Include="..\Scrooge\AuditFloorSchema.cs" Link="Linked\AuditFloorSchema.cs" />
+    <Compile Include="..\Scrooge\ChallengeLogRefile.cs" Link="Linked\ChallengeLogRefile.cs" />
+    <Compile Include="..\Scrooge\FarePrompt.cs" Link="Linked\FarePrompt.cs" />
+    <!-- Gains and losses vs moves - the Earned vs Spent split (ruled 2026-09-05). -->
+    <Compile Include="..\Scrooge\GilSources.cs" Link="Linked\GilSources.cs" />
+    <Compile Include="..\Scrooge\BellSnapshotDedupe.cs" Link="Linked\BellSnapshotDedupe.cs" />
+    <!-- Today's net off the book since local midnight (ruled 2026-09-06). -->
+    <Compile Include="..\Scrooge\TodayNet.cs" Link="Linked\TodayNet.cs" />
+    <!-- The sitrep's field-fire list: which capture classes have ever produced a row. -->
+    <Compile Include="..\Scrooge\CaptureCoverage.cs" Link="Linked\CaptureCoverage.cs" />
     <Compile Include="..\Scrooge\MarketMemorySchema.cs" Link="Linked\MarketMemorySchema.cs" />
     <Compile Include="..\Scrooge\RoutingReceiptSchema.cs" Link="Linked\RoutingReceiptSchema.cs" />
     <!-- V46 (08-16): the ruling's link to the receipt it ruled against. Its own file
@@ -124,39 +182,98 @@
     <Compile Include="..\Scrooge\RipenessSensors.cs" Link="Linked\RipenessSensors.cs" />
     <Compile Include="..\Scrooge\FitCheck.cs" Link="Linked\FitCheck.cs" />
     <Compile Include="..\Scrooge\RoundPlan.cs" Link="Linked\RoundPlan.cs" />
+    <Compile Include="..\Scrooge\RoundScope.cs" Link="Linked\RoundScope.cs" />
     <Compile Include="..\Scrooge\BellPlan.cs" Link="Linked\BellPlan.cs" />
     <!-- Invariant B (unit 5 addendum): the act half executes exactly what was ruled -
          the hinge's commit snapshot and the one declared exception to it. -->
     <Compile Include="..\Scrooge\BellCommit.cs" Link="Linked\BellCommit.cs" />
-    <Compile Include="..\Scrooge\GatePlan.cs" Link="Linked\GatePlan.cs" />
     <!-- The ruled ledger's launch strip (stage 2a): the per-run stage skips, the
          one launch control's refusal reason, and the completion banner's tally. -->
     <Compile Include="..\Scrooge\LaunchStrip.cs" Link="Linked\LaunchStrip.cs" />
     <Compile Include="..\Scrooge\FlowPlan.cs" Link="Linked\FlowPlan.cs" />
     <Compile Include="..\Scrooge\StageRail.cs" Link="Linked\StageRail.cs" />
+    <!-- The Round's flow (round capsule 6a): fire a stage, hear it finish, offer the next.
+         RoundFlow takes the Actor, the Viewer and the clock as arguments and the rest
+         through IRoundHost; the conductor that hosts it live stays out. Linked with it:
+         the completion hub's core (its run-snapshot reporters, RunFlow.Reports.cs, stay
+         out), the board seam and the rows it hands over, the deck, and the hinge's commit. -->
+    <Compile Include="..\Scrooge\Rounds\RoundFlow.cs" Link="Linked\Rounds\RoundFlow.cs" />
+    <Compile Include="..\Scrooge\Rounds\IRoundHost.cs" Link="Linked\Rounds\IRoundHost.cs" />
+    <!-- Where the player stands (round capsule 6b): the stage's place, what holds the
+         player and the nearest bell, answered from the Viewer the flow is handed. -->
+    <Compile Include="..\Scrooge\Rounds\RoundLocation.cs" Link="Linked\Rounds\RoundLocation.cs" />
+    <Compile Include="..\Scrooge\Rounds\IRoundBoard.cs" Link="Linked\Rounds\IRoundBoard.cs" />
+    <Compile Include="..\Scrooge\Rounds\DeckState.cs" Link="Linked\Rounds\DeckState.cs" />
+    <Compile Include="..\Scrooge\Rounds\HingeCommit.cs" Link="Linked\Rounds\HingeCommit.cs" />
+    <Compile Include="..\Scrooge\RunFlow.cs" Link="Linked\RunFlow.cs" />
+    <Compile Include="..\Scrooge\Board\BoardRows.cs" Link="Linked\Board\BoardRows.cs" />
+    <Compile Include="..\Scrooge\GilModel.cs" Link="Linked\GilModel.cs" />
+    <Compile Include="..\Scrooge\GilHistorySeries.cs" Link="Linked\GilHistorySeries.cs" />
+    <Compile Include="..\Scrooge\CountingHouse.cs" Link="Linked\CountingHouse.cs" />
+    <Compile Include="..\Scrooge\RetainerSalesQuery.cs" Link="Linked\RetainerSalesQuery.cs" />
     <!-- The run-pace learning model (windows item 12, 2026-08-16). It was two
          hand-written EMA blends inside the Ledger window's end-of-run method with
          the 0.7/0.3 weights spelled twice; linked so the arithmetic that decides
          every quoted ETA is pinned rather than eyeballed. -->
     <Compile Include="..\Scrooge\PaceBank.cs" Link="Linked\PaceBank.cs" />
     <!-- Unit 5: the Accountant's pure half - where an entry point lands, what the
-         right pane is showing, and whether the hinge's Continue may be pressed. -->
+         right pane is showing, and each stage's fire verb. -->
     <Compile Include="..\Scrooge\AccountantPlan.cs" Link="Linked\AccountantPlan.cs" />
     <!-- SF-P1 (2026-08-15): what the IDLE Rounds screen says - the plan verticalized
          into stage rows, the one waiting-decisions count, and the last round's tally
          (with the struct that makes it survive the idle boundary). -->
     <Compile Include="..\Scrooge\IdlePlan.cs" Link="Linked\IdlePlan.cs" />
-    <!-- Task 2 (2026-08-15): the triage walk's pure layer. The pages a hinge arrival
-         composes into, and the tribunal case a Bag Call draws - including every
-         sentence the case speaks, which is the surface the live shake red-pens. -->
-    <Compile Include="..\Scrooge\TriageWalk.cs" Link="Linked\TriageWalk.cs" />
-    <Compile Include="..\Scrooge\TriageCase.cs" Link="Linked\TriageCase.cs" />
-    <!-- Task 3's seam: the board speaks RoutingExit, the walk speaks BoardPile, and
-         every translation between them (plus the provenance and referral rules the
-         case's honesty rests on) is pinned here rather than written inside an ImGui
-         method where nothing can reach it. -->
-    <Compile Include="..\Scrooge\TriageBridge.cs" Link="Linked\TriageBridge.cs" />
     <Compile Include="..\Scrooge\PortPlan.cs" Link="Linked\PortPlan.cs" />
+    <!-- Round capsule 6b: every player choice as data, and the one point they are made
+         through (the listener before the apply). The applier is the window's, and stays out. -->
+    <Compile Include="..\Scrooge\PlayerChoice.cs" Link="Linked\PlayerChoice.cs" />
+    <Compile Include="..\Scrooge\ChoicePoint.cs" Link="Linked\ChoicePoint.cs" />
+    <!-- Round capsule 7: the capsule itself - the folder, the label, the record stream
+         and its reader, and the book copy (SQLite online backup). The live owner that
+         points it at the plugin's book, settings and log (RoundRecorder) stays out. -->
+    <Compile Include="..\Scrooge\Recording\Capsule.cs" Link="Linked\Recording\Capsule.cs" />
+    <Compile Include="..\Scrooge\Recording\CapsuleReader.cs" Link="Linked\Recording\CapsuleReader.cs" />
+    <Compile Include="..\Scrooge\Recording\BookCopy.cs" Link="Linked\Recording\BookCopy.cs" />
+    <!-- Round capsule 7, part 2: the recording doors - the sink they write to (the slot
+         that holds the open capsule) and the Viewer, the dice and the network recorded,
+         each over the tests' fakes. The board feed records at the feed (linked above). -->
+    <Compile Include="..\Scrooge\Recording\CapsuleSink.cs" Link="Linked\Recording\CapsuleSink.cs" />
+    <Compile Include="..\Scrooge\Recording\OpeningState.cs" Link="Linked\Recording\OpeningState.cs" />
+    <Compile Include="..\Scrooge\Recording\DataCenterRecord.cs" Link="Linked\Recording\DataCenterRecord.cs" />
+    <Compile Include="..\Scrooge\Recording\RecordingGame.cs" Link="Linked\Recording\RecordingGame.cs" />
+    <Compile Include="..\Scrooge\Recording\RecordingDice.cs" Link="Linked\Recording\RecordingDice.cs" />
+    <Compile Include="..\Scrooge\Recording\RecordingNetwork.cs" Link="Linked\Recording\RecordingNetwork.cs" />
+    <!-- Round capsule 7: the shared change-only watch (the Viewer's domains, the Actor's Busy)
+         and the Actor recorded, over the tests' FakeActor. -->
+    <Compile Include="..\Scrooge\Recording\AnswerWatch.cs" Link="Linked\Recording\AnswerWatch.cs" />
+    <Compile Include="..\Scrooge\Recording\RecordingActor.cs" Link="Linked\Recording\RecordingActor.cs" />
+    <!-- Round capsule 7, part 3: the player's choices and the stage completions recorded,
+         each a listener on its seam (the choice point's Made, the hub's Completed). -->
+    <Compile Include="..\Scrooge\Recording\ChoiceRecorder.cs" Link="Linked\Recording\ChoiceRecorder.cs" />
+    <Compile Include="..\Scrooge\Recording\CompletionRecorder.cs" Link="Linked\Recording\CompletionRecorder.cs" />
+    <!-- Round capsule 7d: the pricing decision's door (the snapshot recorded, then decided)
+         and the pinch's sell list recorded (its row shape moved out of the live Viewer). -->
+    <Compile Include="..\Scrooge\Recording\PricingRecorder.cs" Link="Linked\Recording\PricingRecorder.cs" />
+    <Compile Include="..\Scrooge\Recording\SellListRecorder.cs" Link="Linked\Recording\SellListRecorder.cs" />
+    <Compile Include="..\Scrooge\Recording\SaleHistoryRecorder.cs" Link="Linked\Recording\SaleHistoryRecorder.cs" />
+    <Compile Include="..\Scrooge\Recording\SavedCapsules.cs" Link="Linked\Recording\SavedCapsules.cs" />
+    <Compile Include="..\Scrooge\Replaying\ReplaySession.cs" Link="Linked\Replaying\ReplaySession.cs" />
+    <Compile Include="..\Scrooge\Replaying\ReplayDataCenter.cs" Link="Linked\Replaying\ReplayDataCenter.cs" />
+    <Compile Include="..\Scrooge\Replaying\ReplaySaleHistory.cs" Link="Linked\Replaying\ReplaySaleHistory.cs" />
+    <Compile Include="..\Scrooge\Replaying\ReplayDoors.cs" Link="Linked\Replaying\ReplayDoors.cs" />
+    <Compile Include="..\Scrooge\Replaying\ReplayGame.cs" Link="Linked\Replaying\ReplayGame.cs" />
+    <Compile Include="..\Scrooge\Replaying\ReplayActor.cs" Link="Linked\Replaying\ReplayActor.cs" />
+    <Compile Include="..\Scrooge\Replaying\ReplaySwitch.cs" Link="Linked\Replaying\ReplaySwitch.cs" />
+    <Compile Include="..\Scrooge\Replaying\ReplayBoard.cs" Link="Linked\Replaying\ReplayBoard.cs" />
+    <Compile Include="..\Scrooge\Replaying\PassCheck.cs" Link="Linked\Replaying\PassCheck.cs" />
+    <Compile Include="..\Scrooge\Replaying\RecordedChoice.cs" Link="Linked\Replaying\RecordedChoice.cs" />
+    <Compile Include="..\Scrooge\Replaying\RoundReplay.cs" Link="Linked\Replaying\RoundReplay.cs" />
+    <Compile Include="..\Scrooge\Replaying\ChoiceWords.cs" Link="Linked\Replaying\ChoiceWords.cs" />
+    <Compile Include="..\Scrooge\Replaying\MeltChecks.cs" Link="Linked\Replaying\MeltChecks.cs" />
+    <Compile Include="..\Scrooge\Replaying\LineDiff.cs" Link="Linked\Replaying\LineDiff.cs" />
+    <Compile Include="..\Scrooge\Replaying\TriageWhy.cs" Link="Linked\Replaying\TriageWhy.cs" />
+    <Compile Include="..\Scrooge\SellListEntry.cs" Link="Linked\SellListEntry.cs" />
+    <Compile Include="..\Scrooge\SaleHistoryEntry.cs" Link="Linked\SaleHistoryEntry.cs" />
     <Compile Include="..\Scrooge\StandingBook.cs" Link="Linked\StandingBook.cs" />
     <!-- The weekly venture-burn measure: the bracketed window and its coverage gate. -->
     <Compile Include="..\Scrooge\VentureBurn.cs" Link="Linked\VentureBurn.cs" />
@@ -165,6 +282,7 @@
          the migration that widened the table - linked because "NULL is never imputed"
          is a rule about arithmetic and a rule about columns, and both are pinnable. -->
     <Compile Include="..\Scrooge\VentureStamp.cs" Link="Linked\VentureStamp.cs" />
+    <Compile Include="..\Scrooge\SealRateDisplay.cs" Link="Linked\SealRateDisplay.cs" />
     <Compile Include="..\Scrooge\VentureReturnsSchema.cs" Link="Linked\VentureReturnsSchema.cs" />
     <!-- V43 (08-15): the seals' other exit. The coffer_pulls table and the bag-count
          move that arms its capture - linked because "unreadable is not zero" is the
@@ -202,9 +320,9 @@
          the only reason the flatten/restore mapping - and the per-row write stamp the
          per-stage durations derive from - could not be pinned here. -->
     <Compile Include="..\Scrooge\RunLogEntries.cs" Link="Linked\RunLogEntries.cs" />
+    <Compile Include="..\Scrooge\RunLogSession.cs" Link="Linked\RunLogSession.cs" />
+    <Compile Include="..\Scrooge\RoundSummary.cs" Link="Linked\RoundSummary.cs" />
     <Compile Include="..\Scrooge\WalletHalt.cs" Link="Linked\WalletHalt.cs" />
-    <!-- The halt's twin at PLAN time: the same wallet read, asked before the errand. -->
-    <Compile Include="..\Scrooge\SealFit.cs" Link="Linked\SealFit.cs" />
     <Compile Include="..\Scrooge\VendorRider.cs" Link="Linked\VendorRider.cs" />
     <Compile Include="..\Scrooge\CofferLogic.cs" Link="Linked\CofferLogic.cs" />
     <!-- The melt scale's price ladder: the V27 table, the worklist, and the
@@ -212,6 +330,63 @@
     <Compile Include="..\Scrooge\MeltYieldPrices.cs" Link="Linked\MeltYieldPrices.cs" />
     <Compile Include="..\Scrooge\DesynthYield.cs" Link="Linked\DesynthYield.cs" />
     <Compile Include="..\Scrooge\DesynthYieldStore.cs" Link="Linked\DesynthYieldStore.cs" />
+    <!-- The gil capture seam (ratified 2026-10-15): the book's one front door - sign-in,
+         the booking record, the catchall wait, the wallet check. Pure on purpose. -->
+    <Compile Include="..\Scrooge\Capture\WalletChange.cs" Link="Linked\Capture\WalletChange.cs" />
+    <Compile Include="..\Scrooge\Capture\Booking.cs" Link="Linked\Capture\Booking.cs" />
+    <Compile Include="..\Scrooge\Capture\ICaptureLog.cs" Link="Linked\Capture\ICaptureLog.cs" />
+    <Compile Include="..\Scrooge\Capture\IClaimAdapter.cs" Link="Linked\Capture\IClaimAdapter.cs" />
+    <Compile Include="..\Scrooge\Capture\IBookingSink.cs" Link="Linked\Capture\IBookingSink.cs" />
+    <Compile Include="..\Scrooge\Capture\AdapterRegistry.cs" Link="Linked\Capture\AdapterRegistry.cs" />
+    <Compile Include="..\Scrooge\Capture\Arbiter.cs" Link="Linked\Capture\Arbiter.cs" />
+    <Compile Include="..\Scrooge\Capture\ISpan.cs" Link="Linked\Capture\ISpan.cs" />
+    <Compile Include="..\Scrooge\Capture\SpanAdapter.cs" Link="Linked\Capture\SpanAdapter.cs" />
+    <Compile Include="..\Scrooge\Capture\Replay.cs" Link="Linked\Capture\Replay.cs" />
+    <Compile Include="..\Scrooge\Capture\ListSink.cs" Link="Linked\Capture\ListSink.cs" />
+    <!-- The chat-line adapters: the armed claim both line orders share, the shell the
+         three line adapters derive from, and the five adapters' claim logic and booking
+         values. The Dalamud hookup is not linked. -->
+    <Compile Include="..\Scrooge\Capture\ArmedClaim.cs" Link="Linked\Capture\ArmedClaim.cs" />
+    <Compile Include="..\Scrooge\Capture\Adapters\LineAdapter.cs" Link="Linked\Capture\Adapters\LineAdapter.cs" />
+    <Compile Include="..\Scrooge\Capture\Adapters\VendorSaleAdapter.cs" Link="Linked\Capture\Adapters\VendorSaleAdapter.cs" />
+    <Compile Include="..\Scrooge\Capture\Adapters\TeleportAdapter.cs" Link="Linked\Capture\Adapters\TeleportAdapter.cs" />
+    <Compile Include="..\Scrooge\Capture\Adapters\NpcPurchaseAdapter.cs" Link="Linked\Capture\Adapters\NpcPurchaseAdapter.cs" />
+    <Compile Include="..\Scrooge\Capture\Adapters\FareAdapter.cs" Link="Linked\Capture\Adapters\FareAdapter.cs" />
+    <Compile Include="..\Scrooge\Capture\Adapters\RetainerSaleAdapter.cs" Link="Linked\Capture\Adapters\RetainerSaleAdapter.cs" />
+    <!-- The span adapters with state of their own: the board (open to close, named by its
+         "You purchase" lines) and the repair span (its "N items repaired." lines ride each
+         row as its quantity). The other window spans and the duty are plain SpanAdapter
+         instances. -->
+    <Compile Include="..\Scrooge\Capture\Adapters\BoardPurchaseAdapter.cs" Link="Linked\Capture\Adapters\BoardPurchaseAdapter.cs" />
+    <Compile Include="..\Scrooge\Capture\Adapters\RepairAdapter.cs" Link="Linked\Capture\Adapters\RepairAdapter.cs" />
+    <Compile Include="..\Scrooge\Capture\Adapters\ChallengeLogAdapter.cs" Link="Linked\Capture\Adapters\ChallengeLogAdapter.cs" />
+    <!-- The Challenge Log's completion line and the sheet's entries by name (the line is the claim). -->
+    <Compile Include="..\Scrooge\ChallengeLogLine.cs" Link="Linked\ChallengeLogLine.cs" />
+    <!-- The seam's composition root: the door, the fourteen adapters in claim order, the frame
+         and the reset. Its Dalamud side (LiveSeam) is not linked. -->
+    <Compile Include="..\Scrooge\Capture\CaptureSeam.cs" Link="Linked\Capture\CaptureSeam.cs" />
+    <!-- The teleport fee line and the NPC purchase price, moved out of the listener (the chat-line adapters). -->
+    <Compile Include="..\Scrooge\TeleportLine.cs" Link="Linked\TeleportLine.cs" />
+    <Compile Include="..\Scrooge\NpcPurchaseLine.cs" Link="Linked\NpcPurchaseLine.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The Board Pricing replay set: 382 EmptyBoard-on-a-live-board receipts, exported
+         from a copy of decision_receipts at ratification (2026-10-18). -->
+    <None Include="Fixtures\empty-board-replay.json" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Real gil_witness rows for the chat-line adapters' replay (gil capture seam):
+         vendor sales at the bell, a teleport on each side of its line, an NPC purchase, a
+         fare, and a catchall. -->
+    <None Include="Fixtures\seam3-witness-rows.json" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Real gil_witness rows for the span adapters' replay: two board drops with fee, the
+         changes inside one duty beside the one net row the old duty diff wrote, quest and
+         duty rewards. -->
+    <None Include="Fixtures\seam4-witness-rows.json" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Round capsule 4: a real board and its tape as market memory banked them (names
+         stood in), for the board feed; recorded Universalis replies (buyer names stood
+         in), for the network door and the parse behind it. -->
+    <None Include="Fixtures\board-feed-replay.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Fixtures\universalis-*.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

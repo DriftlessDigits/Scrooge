@@ -3,29 +3,18 @@ using System;
 namespace Scrooge;
 
 /// <summary>
-/// THE ONE HALT THAT CLEARS ITSELF (Drift, 2026-07-26, after spending seals by hand to
-/// unblock a round: <i>"it didn't auto-resume"</i>).
+/// Auto-clearing gate for the GC seal-wallet-full halt.
 ///
-/// <para>The turn-in stops when the seal wallet cannot hold the next item's reward -
-/// correctly; the game eats the overflow. That stop halts the round, and until now the
-/// halt sat there while the player did the one thing that fixes it (spend seals) right
-/// in front of it. Nothing was watching.</para>
+/// <para>Turn-in walks past heavier overflowing rows and stops only when no displayed
+/// approved row fits under the seal cap. Unlike server timeouts, stuck dialogs, or
+/// unreadable bags (which lack a reliable clearance sensor), the seal balance and cap are
+/// exact, directly sensed numbers: once enough room opens for the cheapest pending item to
+/// fit under the cap, the halt clears and turn-in re-offers.</para>
 ///
-/// <para><b>Why this halt and no other.</b> Drift's own words about the part of the round
-/// that already works: <i>"once I got to the right GC window, the process resumed."</i>
-/// A location gate is a SENSED condition that re-offers a stage when it clears, and the
-/// wallet is the same shape - a number the plugin can read, that the player changes
-/// deliberately, with an unambiguous "it's fine now". Most halts are not that: a server
-/// timeout, a stuck dialog, an unreadable inventory have no sensor that says "cleared",
-/// and re-offering on a guess would be the flow walking past a corpse. So this file is
-/// deliberately about ONE halt, and generalizing it is a design walk, not an edit.</para>
+/// <para><b>Initiation still stands.</b> The round was already pressed; clearing the
+/// gap once the wallet drains acts like arriving at the counter.</para>
 ///
-/// <para><b>Initiation still stands.</b> The round was pressed; a halt freezes it but
-/// does not un-press it. Clearing a gap the round itself named, when the plugin can see
-/// the gap is gone, is the same contract as arriving at the counter.</para>
-///
-/// <para>Pure and Dalamud-free: the shell reads the wallet and the pile, this answers
-/// "re-offer or stay put".</para>
+/// <para>Pure and Dalamud-free: callers supply wallet balance, cap, and pending floor.</para>
 /// </summary>
 internal static class WalletHalt
 {
@@ -61,16 +50,17 @@ internal static class WalletHalt
   /// is the same answer the run would reach on its own a second later.
   /// </param>
   /// <param name="lastAutoResumeSeals">
-  /// The wallet reading at the last auto-resume, or null if we have not auto-resumed.
+  /// The seal balance anchored at the last wallet halt or auto-resume, or null when unanchored.
   ///
-  /// <para>THE ANTI-SPIN. "The cheapest pending row fits" and "the row the run reaches
-  /// first fits" are not the same question, and only the run can answer the second - so
-  /// a resume can legitimately end in the same halt without turning anything in. The
-  /// flow tick runs at frame rate, and that pairing is a loop. Requiring the wallet to
-  /// have MOVED since the last auto-resume breaks it without a timer or an attempt
-  /// counter: the player spending seals moves it, and a partial run turning items in
-  /// moves it, so every case that deserves another try gets one and the case that does
-  /// not (nothing changed) gets none.</para>
+  /// <para>THE ANTI-SPIN. A pending item missing from the delivery list can be cheaper than
+  /// every displayed row, so a resume can legitimately end in the same halt without turning
+  /// anything in. Requiring either the seal balance or the seal cap to have moved since the
+  /// last halt or auto-resume breaks the frame-rate loop without timers or retry counters.</para>
+  /// </param>
+  /// <param name="lastAutoResumeMax">
+  /// The seal cap anchored alongside <paramref name="lastAutoResumeSeals"/>, or null when
+  /// comparing balance only. A rank-up that raises the cap clears the anchor even if the
+  /// held balance did not move.
   /// </param>
   internal static bool ShouldReoffer(
     bool roundActive,
@@ -79,13 +69,16 @@ internal static class WalletHalt
     uint? current,
     uint? max,
     int cheapestPending,
-    uint? lastAutoResumeSeals = null)
+    uint? lastAutoResumeSeals = null,
+    uint? lastAutoResumeMax = null)
   {
     if (!roundActive) return false;
     if (!IsWalletHalt(haltStage, haltMessage)) return false;
     if (current is not uint held || max is not uint cap) return false; // unreadable = stay put
     if (cheapestPending <= 0) return false;                            // nothing waiting to fit
-    if (lastAutoResumeSeals == held) return false;                     // nothing moved - don't spin
+    var sameBalance = lastAutoResumeSeals == held;
+    var sameCap = lastAutoResumeMax is null || lastAutoResumeMax == cap;
+    if (sameBalance && sameCap) return false;                          // wallet unchanged - don't spin
     return held + (uint)cheapestPending <= cap;
   }
 }

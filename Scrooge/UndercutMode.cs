@@ -27,7 +27,7 @@ public enum UndercutMode
 {
   /// <summary>Subtract a fixed gil amount from the lowest listing.</summary>
   FixedAmount = 0,
-  /// <summary>Match the lowest listing exactly — no undercut.</summary>
+  /// <summary>Match the lowest listing exactly - no undercut.</summary>
   GentlemansMatch = 2,
   /// <summary>Undercut by rounding down to a clean number. Interval scales with price.</summary>
   CleanNumbers = 3,
@@ -36,28 +36,12 @@ public enum UndercutMode
 }
 
 /// <summary>
-/// THE ONE-WAY FOLD off the retired Percentage mode (value 1). Percentage subtracted
-/// a share of whatever the lowest listing happened to ask, which made the written
-/// price a function of a stranger's ask rather than of the seat we chose - a
-/// prediction-era surface. Percentage retired by the doctrine sweep, 2026-08-15.
+/// One-way fold from the retired Percentage mode (ordinal 1) into
+/// <see cref="UndercutMode.FixedAmount"/>. Preserves <see cref="Configuration.UndercutAmount"/>
+/// as a small gil offset rather than guessing a new value.
 ///
-/// <para>The fold is structural, not procedural: it runs in the
-/// <see cref="Configuration.UndercutMode"/> setter, so a config from the wild that
-/// still carries the int 1 is normalized the moment Dalamud deserializes it and can
-/// never reach the mode arithmetic. Deserialization of an out-of-range enum int
-/// yields the raw value silently - nothing throws, nothing warns - so guarding at
-/// the door is the only guard that holds.</para>
-///
-/// <para>It lands on <see cref="UndercutMode.FixedAmount"/> with
-/// <see cref="Configuration.UndercutAmount"/> untouched. That is deliberate: the
-/// stored amount was a percent and is now read as gil, which for the values this
-/// mode allowed (1-99) is a small, safe pinch - the honest neighbour of what the
-/// player asked for, and never a deeper cut than the percentage would have taken.
-/// Anything cleverer would be us guessing at a knob the player can see and set.</para>
-///
-/// <para>Pure and public so the migration is testable with no game running, which
-/// is what this class is for - the failure it guards is invisible until a config in
-/// the wild loads.</para>
+/// <para>Enforced structurally in <see cref="Configuration.UndercutMode"/> so out-of-range
+/// deserialized ordinals normalize on load. Pure and public for testability.</para>
 /// </summary>
 public static class LegacyUndercutMode
 {

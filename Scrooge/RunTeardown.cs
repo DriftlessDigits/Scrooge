@@ -3,17 +3,11 @@ using System;
 namespace Scrooge;
 
 /// <summary>
-/// THE FAIL-CLOSED DEATH, written once - the sequence the bell run and the recon run
-/// both spelled out by hand, character for character apart from their own extra
-/// cleanup and their own name for the run.
+/// Shared fail-closed teardown sequence for run orchestrators.
 ///
-/// <para>The order in it is the whole point, and it is load-bearing twice over:
-/// <c>wasLive</c> is read BEFORE the lifecycle is cancelled (afterwards there is no
-/// way left to tell an already-dead run from one this call just killed, and a second
-/// death report overwrites the round's halt banner with the wrong gap); and
-/// <c>Plugin.CurrentRun</c> is handed over BEFORE it is cleared, because a run that
-/// died halfway still did everything up to the press and the rail's tally is about
-/// work done, not about how the run ended (RunFacts).</para>
+/// <para>Order is critical: <c>wasLive</c> is captured before cancelling the lifecycle
+/// so concurrent callers never emit duplicate death reports, and <c>Plugin.CurrentRun</c>
+/// is captured before clearing it so <see cref="RunFacts"/> records partial progress.</para>
 /// </summary>
 internal static class RunTeardown
 {
@@ -29,15 +23,16 @@ internal static class RunTeardown
   /// </param>
   /// <param name="extraCleanup">
   /// Everything the caller holds that this class knows nothing about: its queue, its
-  /// catchall block, its addon listeners. Runs after the handover and before the
+  /// addon listeners. Runs after the handover and before the
   /// report, so the death is announced over a torn-down executor.
   /// </param>
   internal static void Die(RunLifecycle run, RunKind kind, string reason, Action extraCleanup)
   {
     var wasLive = run.IsRunning;
-    run.Cancel(DateTime.UtcNow);
-    Plugin.Ledger.CancelRun();
+    run.Cancel(Plugin.Clock.UtcDateTime());
     var dying = Plugin.CurrentRun;
+    if (wasLive)
+      RunCoordinator.Cancel(dying);
     Plugin.CurrentRun = null;
     extraCleanup();
     if (wasLive)

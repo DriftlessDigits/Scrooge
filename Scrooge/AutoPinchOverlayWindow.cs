@@ -4,29 +4,25 @@ using ECommons;
 using ECommons.DalamudServices;
 using FFXIVClientStructs.FFXIV.Common.Math;
 using FFXIVClientStructs.FFXIV.Component.GUI;
+using Scrooge.Board;
+using Scrooge.Windows;
 using System;
-using System.Collections.Generic;
 
 namespace Scrooge;
 
 /// <summary>
-/// THE BELL'S OVERLAY: a decorationless, backgroundless Dalamud window that draws
-/// buttons and veils on top of the game's own retainer UI. Auto Pinch and Round on
-/// the roster, Auto Pinch on a sell list, a red stripe on banned rows, and the
-/// coloured veils over the Hawk window's inventory icons.
+/// Decorationless overlay window that draws buttons and status indicators over the game's
+/// retainer and inventory UI (Reprice and Round on the retainer list, Reprice and ban
+/// stripes on a retainer sell list, and routing veils over bag slots).
 ///
-/// <para>Drawing only. Every press hands straight to <see cref="PinchHost"/>, which
-/// owns the runs - the two used to be one class, which is how an ImGui draw method
-/// ended up as the plugin's last line of defence against a crash.</para>
-///
-/// <para>That defence still lives here, because this is still the draw path: the
-/// catch below tears every run at this bell down. What changed is that it no longer
-/// has to REMEMBER them one at a time (it got that wrong twice) - it names the gap
-/// and calls <see cref="PinchHost.AbortEverything"/>.</para>
+/// <para>Drawing only: actions delegate to <see cref="PinchHost"/>, except Cancel which routes
+/// through <see cref="PlayerChoice.CancelPinch"/>. Any draw-loop exception aborts all active
+/// runs via <see cref="PinchHost.AbortEverything"/> so the game is never left unstable.</para>
 /// </summary>
 internal sealed class AutoPinchOverlayWindow : Window
 {
   private readonly PinchHost _host;
+  private bool _pinchKeyWasDown;
 
   public AutoPinchOverlayWindow(PinchHost host)
     : base("Scrooge", ImGuiWindowFlags.NoDecoration | ImGuiWindowFlags.NoBackground | ImGuiWindowFlags.AlwaysUseWindowPadding | ImGuiWindowFlags.AlwaysAutoResize, true)
@@ -48,8 +44,13 @@ internal sealed class AutoPinchOverlayWindow : Window
   {
     try
     {
-      DrawForRetainerList();
-      DrawForRetainerSellList();
+      var keyDown = Plugin.Configuration.EnablePinchKey && Plugin.KeyState[Plugin.Configuration.PinchKey];
+      var pinchKeyPressed = keyDown && !_pinchKeyWasDown;
+      _pinchKeyWasDown = keyDown;
+
+      DrawForRetainerList(pinchKeyPressed);
+      DrawForRetainerSellList(pinchKeyPressed);
+      DrawInventoryOverlays();
     }
     catch (Exception ex)
     {
@@ -57,49 +58,44 @@ internal sealed class AutoPinchOverlayWindow : Window
       if (Plugin.Configuration.ShowErrorsInChat)
         Svc.Chat.PrintError($"Error while auto pinching: {ex.Message}");
 
-      // Every run at this bell comes down, and the death is reported in the words the
-      // player would recognize from the line above (review ruling S20 - the draw path
-      // must never be the thing that crashes the game, and a run this catch silently
-      // emptied the queue for must never be left for the stall watchdog to misname).
+      // Tear down all active runs and report the failure immediately so a cleared
+      // queue is never misattributed by the stall watchdog.
       _host.AbortEverything("a draw error took the pass down");
     }
   }
 
   /// <summary>Draws the Auto Pinch button on the retainer list (all retainers view).</summary>
-  private void DrawForRetainerList()
+  private void DrawForRetainerList(bool pinchKeyPressed)
   {
     unsafe
     {
       if (GenericHelpers.TryGetAddonByName<AtkUnitBase>("RetainerList", out var addon) && GenericHelpers.IsAddonReady(addon))
       {
-        // Hotkey support: start pinching if the configured key is held
-        if (Plugin.Configuration.EnablePinchKey && Plugin.KeyState[Plugin.Configuration.PinchKey])
-          _host.Pinch.PinchAllRetainers();
+        if (pinchKeyPressed && !_host.PinchBusy)
+          StartUnifiedRepriceListings();
 
         var node = addon->UldManager.NodeList[27]; // anchor node for button positioning
 
         if (node == null)
           return;
 
-        // Each overlay is wrapped in try/finally so an exception inside the
-        // button draw can never orphan ImGui style pushes — a leak here
-        // affects every other Dalamud window in the process.
         var position = AutoPinchOverlay.GetNodePosition(node);
         var scale = AutoPinchOverlay.GetNodeScale(node);
 
-        // Auto Pinch button — anchored to node, stays in original position
+        // Reprice button - launches unified RepriceListings via Round engine
+        float buttonWidth;
         var oldSize = AutoPinchOverlay.ImGuiSetup(node);
-        try { DrawAutoPinchButton(_host.Pinch.PinchAllRetainers); }
+        try
+        {
+          buttonWidth = CountingHouseUi.ButtonWidth("Reprice");
+          DrawRepriceButton(
+            StartUnifiedRepriceListings,
+            "Starts Reprice Listings through the Round engine. Flagged listings land in Review.");
+        }
         finally { AutoPinchOverlay.ImGuiPostSetup(oldSize); }
 
-        // Round button — opens the Round's own window (Movement 3). The bar is
-        // two doors since the trim (08-15): Round is the pipeline's front door,
-        // Auto Pinch the one-press price reset - the same PinchAllRetainers the
-        // round's pinch stage runs, not a separate pricer. Hawk Wares and Tally
-        // Sales came off: the bell run is the round's lister, and the pinch
-        // already opens Sale History at every retainer it visits, which is all
-        // Tally ever did.
-        var roundPos = new Vector2(position.X - 90f * scale.X, position.Y);
+        // Round button - sits cleanly beside Reprice at any UI scale.
+        var roundPos = new Vector2(position.X - buttonWidth - 6f * scale.X, position.Y);
         var roundOldSize = AutoPinchOverlay.ImGuiSetup(node, "###OpenRound", roundPos);
         try { DrawAccountantButton(); }
         finally { AutoPinchOverlay.ImGuiPostSetup(roundOldSize); }
@@ -108,14 +104,18 @@ internal sealed class AutoPinchOverlayWindow : Window
   }
 
   /// <summary>Draws the Auto Pinch button on a single retainer's sell list.</summary>
-  private void DrawForRetainerSellList()
+  private void DrawForRetainerSellList(bool pinchKeyPressed)
   {
     unsafe
     {
       if (GenericHelpers.TryGetAddonByName<AtkUnitBase>("RetainerSellList", out var addon) && GenericHelpers.IsAddonReady(addon))
       {
-        if (Plugin.Configuration.EnablePinchKey && Plugin.KeyState[Plugin.Configuration.PinchKey])
-          _host.Pinch.PinchAllRetainerItems();
+        if (pinchKeyPressed && !_host.PinchBusy && Plugin.CurrentRun == null)
+        {
+          Plugin.Accountant.EnsureRoundRestored();
+          if (!Plugin.Accountant.RoundLive)
+            _host.Pinch.PinchAllRetainerItems();
+        }
 
         var node = addon->UldManager.NodeList[17]; // anchor node for button positioning
 
@@ -123,8 +123,13 @@ internal sealed class AutoPinchOverlayWindow : Window
           return;
 
         var oldSize = AutoPinchOverlay.ImGuiSetup(node);
-        DrawAutoPinchButton(_host.Pinch.PinchAllRetainerItems);
-        AutoPinchOverlay.ImGuiPostSetup(oldSize);
+        try
+        {
+          DrawRepriceButton(
+            _host.Pinch.PinchAllRetainerItems,
+            "Reprices this retainer's sell list directly.");
+        }
+        finally { AutoPinchOverlay.ImGuiPostSetup(oldSize); }
 
         // Draw ban indicators on sell list rows
         if (Plugin.Configuration.BannedItemIds.Count > 0)
@@ -147,22 +152,12 @@ internal sealed class AutoPinchOverlayWindow : Window
     var listLength = listComponent->ListLength;
     if (listLength == 0) return;
 
-    // Match by icon ID — container slot order doesn't match UI display order.
-    // Build a set of banned icon IDs from Lumina, then check each row's AtkValue icon.
-    var itemSheet = Svc.Data.GetExcelSheet<Lumina.Excel.Sheets.Item>();
-    var bannedIcons = new HashSet<int>();
-    foreach (var id in Plugin.Configuration.BannedItemIds)
-    {
-      var baseId = id >= 1_000_000 ? id - 1_000_000 : id;
-      var baseIcon = (int)itemSheet.GetRow(baseId).Icon;
-      bannedIcons.Add(baseIcon);           // NQ
-      bannedIcons.Add(baseIcon + 1_000_000); // HQ
-    }
-
+    // Match by icon ID - container slot order doesn't match UI display order.
+    var bannedIcons = BoardCache.BannedIcons().AnyQuality;
     if (bannedIcons.Count == 0) return;
 
     var drawList = ImGui.GetBackgroundDrawList();
-    var banColor = ImGui.GetColorU32(new System.Numerics.Vector4(1f, 0.2f, 0.2f, 0.25f));
+    var banColor = ImGui.GetColorU32(ScroogeColors.BanStripe);
 
     for (var i = 0; i < listLength; i++)
     {
@@ -196,55 +191,89 @@ internal sealed class AutoPinchOverlayWindow : Window
     }
   }
 
-  // DrawInventoryOverlays is GONE with the manual Hawk view (ruled 2026-08-29):
-  // its whole body keyed on HawkWindow.IsOpen, which nothing could set true
-  // since the 08-15 bell-bar trim - the bag veils have been unreachable ever
-  // since, so the deletion matches the reality the player has been living in.
+  /// <summary>
+  /// Launches <see cref="RoundMode.RepriceListings"/> through the Round choice point,
+  /// or opens the Round window when a Round is already underway or paused.
+  /// </summary>
+  private static void StartUnifiedRepriceListings()
+  {
+    Plugin.Accountant.EnsureRoundRestored();
+    if (Plugin.Accountant.RoundLive)
+    {
+      Plugin.OpenRoundDoor();
+      return;
+    }
 
-  /// <summary>Draws Auto Pinch / Cancel button. Shows Cancel when busy.</summary>
-  /// <param name="specificPinchFunction">The pinch function to call (all retainers or single retainer's items).</param>
-  private void DrawAutoPinchButton(Action specificPinchFunction)
+    Plugin.Accountant.Choices.Make(new PlayerChoice.StartRound(RoundMode.RepriceListings));
+  }
+
+  /// <summary>
+  /// Draws live bag icon veils while the Hawk Wares front door is open:
+  /// green = included this Round, amber = Always Vendor, red = Banned,
+  /// blank = unchecked/skipped in <see cref="RoundScope"/>.
+  /// </summary>
+  private unsafe void DrawInventoryOverlays()
+  {
+    if (Plugin.Accountant is null || !Plugin.Accountant.IsOpen || Plugin.Accountant.RoundLive)
+      return;
+
+    if (GenericHelpers.TryGetAddonByName<AtkUnitBase>("ContextMenu", out var cm) && GenericHelpers.IsAddonReady(cm))
+      return;
+
+    var (includedIcons, vendorIcons) = Plugin.Accountant.GetInventoryVeilIconIds();
+
+    if (vendorIcons.Count > 0)
+      AutoPinchOverlay.DrawIconOverlays(vendorIcons, ScroogeColors.VeilVendor);
+
+    if (includedIcons.Count > 0)
+      AutoPinchOverlay.DrawIconOverlays(includedIcons, ScroogeColors.VeilIncluded);
+
+    var bannedIcons = BoardCache.BannedIcons().Exact;
+    if (bannedIcons.Count > 0)
+      AutoPinchOverlay.DrawIconOverlays(bannedIcons, ScroogeColors.VeilBanned);
+  }
+
+  /// <summary>Draws Reprice / Cancel button. Shows Cancel when busy.</summary>
+  /// <param name="specificPinchFunction">Action invoked when Reprice is pressed.</param>
+  /// <param name="idleTooltip">Tooltip displayed when idle.</param>
+  private void DrawRepriceButton(Action specificPinchFunction, string idleTooltip)
   {
     if (_host.PinchBusy)
     {
       if (ImGui.Button("Cancel"))
-        _host.CancelPinchRun("you cancelled it at the button");
+        Plugin.Accountant.Choices.Make(new PlayerChoice.CancelPinch());
       if (ImGui.IsItemHovered())
       {
         ImGui.BeginTooltip();
-        ImGui.SetTooltip("Cancels the auto pinching process");
+        ImGui.SetTooltip("Cancels the running listing check");
         ImGui.EndTooltip();
       }
     }
     else
     {
-      if (ImGui.Button("Auto Pinch"))
+      if (ImGui.Button("Reprice"))
         specificPinchFunction();
       if (ImGui.IsItemHovered())
       {
         ImGui.BeginTooltip();
-        ImGui.SetTooltip("Starts the pinch. Hands off the game while it runs - it is pressing your buttons.");
+        ImGui.SetTooltip(idleTooltip);
         ImGui.EndTooltip();
       }
     }
   }
 
   /// <summary>
-  /// Draws the Round button. Never disabled - the window it opens is a reading
-  /// surface, so a busy run is a reason to open it, not a reason it cannot be.
-  ///
-  /// <para>It OPENS, and no longer routes (Movement 3, superseding unit 5's ruling
-  /// that an idle press landed on the dashboard). One press at the bell lands on
-  /// Make the Rounds; the window keys its own content to the state of the errand.
-  /// Drift's receipt: "I just clicked it on the retainer screen".</para>
+  /// Draws the Round button. Never disabled because the Rounds window is a read-only
+  /// surface during active runs; clicking always opens the window directly and lets the
+  /// window adapt its contents to the current Round state.
   /// </summary>
   private void DrawAccountantButton()
   {
-    // Size-match "Auto Pinch" so the two remaining overlays space uniformly.
-    var buttonWidth = ImGui.CalcTextSize("Auto Pinch").X + ImGui.GetStyle().FramePadding.X * 2;
+    // Size-match "Reprice" so adjacent overlay buttons space uniformly.
+    var buttonWidth = CountingHouseUi.ButtonWidth("Reprice");
     if (ImGui.Button("Round", new Vector2(buttonWidth, 0)))
       Plugin.OpenRoundDoor();
     if (ImGui.IsItemHovered())
-      ImGui.SetTooltip("Opens the Round: the wizard if one is underway, and Make the Rounds if not. Nothing starts until you press it there.");
+      ImGui.SetTooltip("Opens the Rounds window. Nothing starts until you click Start Round.");
   }
 }

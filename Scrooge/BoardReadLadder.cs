@@ -1,77 +1,51 @@
-using ECommons;
 using ECommons.Automation.LegacyTaskManager;
 using ECommons.DalamudServices;
-using FFXIVClientStructs.FFXIV.Client.UI;
 using System;
 using System.Collections.Generic;
 
 namespace Scrooge;
 
 /// <summary>
-/// THE BOARD READ, as one chain: ask, then wait for the WHOLE board.
+/// Unified board-read task chain for every price-deciding path (pinch, bell, standing
+/// reprice, and runless Post'n'Pinch via <see cref="ActiveItem"/>): delays, opens
+/// Compare Prices, and polls await windows until the full board arrives.
 ///
-/// <para><b>Every door that DECIDES A PRICE off a board read comes through here</b>
-/// (ruled 2026-08-10, folded into unit 3; the last two hand-rolled spellings were
-/// folded in on 2026-08-16; the standing reprice leg - the last flat-wait on a
-/// price-deciding RUN path - folded in on 2026-08-29). One door still does not:
-/// the PostPinch hotkey's posted-item re-read flat-waits, because it is RUNLESS
-/// BY DESIGN (no CurrentRun/CurrentItem - it rides the pipeline's _hotKeyPrice
-/// fallback, and this ladder's waits read CurrentItem, so on that path they would
-/// no-op instantly and REGRESS the flat wait). Moving it here means giving the
-/// hotkey press run semantics or the ladder an item parameter - a design walk,
-/// not a sweep. Named rather than papered over. Until this ladder existed the bell run was the last flat-window
-/// door on the decision path: it fired Compare Prices, waited a single jittered
-/// <c>MarketBoardKeepOpenMS</c>, and priced on whatever had landed - with no completion
-/// check of any kind. That is the censored-read class the x-of-y work fixed for the
-/// pinch on 08-02, where 949 of 1,744 receipts had been deciding at depth exactly 10
-/// (the page boundary) while further pages for the same board were milliseconds
-/// out.</para>
+/// <para>Waiting for the full board gives lane pricing accurate depth context (competitor
+/// counts, crasher walls, and spread) instead of cutting off at page 1. Responsive items
+/// complete on window 0; slow boards escalate through 3s/5s/10s retry windows and check the
+/// client search proxy.</para>
 ///
-/// <para><b>What the censoring actually cost the bell, said honestly.</b> Packets
-/// arrive cheapest-first, so the undercut ANCHOR - the front of the line - was
-/// usually already in hand when the flat window expired, and most listings landed
-/// at a defensible price. What a page-1 read cannot see is DEPTH CONTEXT: how many
-/// competitors stand behind the anchor, whether the cheap rows are a wall or a lone
-/// crasher, how wide the foreign spread runs. Those are the operands the crasher
-/// step, the outnumbering test and the cluster spans are built from - so under
-/// server lag the bell was not usually mispricing, it was deciding those questions
-/// on a tenth of the evidence, silently, and banking receipts that claimed
-/// otherwise.</para>
-///
-/// <para>The ladder early-outs the instant the board completes, so a responsive
-/// item pays approximately nothing for the change: window 0 IS the old flat
-/// keep-open wait, jittered exactly as before. Only a slow board spends the 3s/5s/
-/// 10s escalation, and only a genuinely silent one spends all of it.</para>
-///
-/// <para><b>The single enqueue point.</b> The pinch used to spell the same three steps
-/// plus four windows twice more (its enqueue path and its insert-at-front path), which
-/// is three copies of one chain and three places for a window count to drift. Both now
-/// call <see cref="EnqueueBoardRead(Labels)"/> / <see cref="InsertBoardRead"/> with
-/// their own <see cref="Labels"/>, because the only thing that ever differed between
-/// the copies was what the task manager calls the steps.</para>
+/// <para>All callers share <see cref="EnqueueBoardRead(Labels)"/> and
+/// <see cref="InsertBoardRead"/>, varying only their <see cref="Labels"/> for task logging.</para>
 /// </summary>
 internal sealed class BoardReadLadder
 {
   private readonly TaskManager _taskManager;
   private readonly Func<int, int> _applyJitter;
   private readonly MarketBoardHandler _mbHandler;
-  private readonly Func<Dictionary<string, int?>> _cachedPricesAccessor;
+  private readonly Func<PricingItem?> _activeItemAccessor;
+  private readonly Func<Dictionary<string, int?>?> _cachedPricesAccessor;
+
+  /// <summary>The item currently under pricing (active run item, or transient Post'n'Pinch item).</summary>
+  private PricingItem? ActiveItem => _activeItemAccessor();
 
   /// <summary>
-  /// The per-run price cache, resolved through the pipeline that owns it (run cache or
-  /// the runless hotkey stub). Reached through a delegate rather than copied because
-  /// which dictionary is live changes with the run, and two readers of "the cache"
-  /// disagreeing about which one is live is the bug the accessor exists to prevent.
+  /// The per-run price cache, resolved through the pipeline that owns it (null outside
+  /// a run so runless <c>Post'n'Pinch</c> always reads the board fresh). Reached through
+  /// a delegate rather than copied because which dictionary is live changes with the run,
+  /// and two readers of "the cache" disagreeing about which one is live is the bug the
+  /// accessor exists to prevent.
   /// </summary>
-  private Dictionary<string, int?> CachedPrices => _cachedPricesAccessor();
+  private Dictionary<string, int?>? CachedPrices => _cachedPricesAccessor();
 
   internal BoardReadLadder(
     TaskManager taskManager, Func<int, int> applyJitter, MarketBoardHandler mbHandler,
-    Func<Dictionary<string, int?>> cachedPricesAccessor)
+    Func<PricingItem?> activeItemAccessor, Func<Dictionary<string, int?>?> cachedPricesAccessor)
   {
     _taskManager = taskManager;
     _applyJitter = applyJitter;
     _mbHandler = mbHandler;
+    _activeItemAccessor = activeItemAccessor;
     _cachedPricesAccessor = cachedPricesAccessor;
   }
 
@@ -79,12 +53,8 @@ internal sealed class BoardReadLadder
   internal const int MbLastWindow = 3;
 
   /// <summary>
-  /// What the task manager calls the three steps and the four windows, for ONE caller.
-  ///
-  /// <para>The only thing that ever differed between the hand-rolled copies of this
-  /// ladder. The names are load-bearing - they are what a stuck queue is read by in the
-  /// log - so they are reproduced byte for byte rather than unified: the orchestrators
-  /// name by run tag and item, the pinch names by slot index.</para>
+  /// Task names for the delay, compare, and await steps of one caller. Exact naming is
+  /// preserved for stuck-queue diagnostics in logs.
   /// </summary>
   internal readonly record struct Labels(string Delay, string Compare, string AwaitPrefix)
   {
@@ -137,17 +107,15 @@ internal sealed class BoardReadLadder
   /// </summary>
   internal unsafe bool? DelayMarketBoard()
   {
-    if (Plugin.CurrentRun?.CurrentItem?.Result == PricingResult.Skipped)
+    if (ActiveItem?.Result == PricingResult.Skipped)
       return true;
 
-    if (GenericHelpers.TryGetAddonByName<AddonRetainerSell>("RetainerSell", out var addon) && GenericHelpers.IsAddonReady(&addon->AtkUnitBase))
+    if (LiveGame.TryGetReadySellPanel(out var addon))
     {
-      var itemName = addon->ItemName->NodeText.ToString();
-      if (!CachedPrices.TryGetValue(itemName, out int? value) || value <= 0)
+      var itemName = LiveGame.SellPanelItemName(addon);
+      if (CachedPrices is not { } cache || !cache.TryGetValue(itemName, out int? value) || value <= 0)
       {
-        // Clean name for the log only - the cache key keeps the raw addon
-        // string, which is what the writer used (strings pass, 08-02: raw
-        // SeString bytes printed as "H%I&Kudzu ThreadIH").
+        // Log the clean item name while looking up the cache by the raw addon string.
         Svc.Log.Debug($"{Communicator.CleanItemName(itemName, out _)} has no cached price (or that price was <= 0), delaying next mb open");
         _taskManager.InsertDelayNext(_applyJitter(Plugin.Configuration.GetMBPricesDelayMS));
       }
@@ -159,31 +127,26 @@ internal sealed class BoardReadLadder
   }
 
   /// <summary>
-  /// Opens the "Compare Prices" MB window — unless we have a cached price,
+  /// Opens the "Compare Prices" MB window - unless we have a cached price,
   /// in which case we skip the MB entirely and use the cache.
   /// </summary>
   internal unsafe bool? ClickComparePrice()
   {
-    if (Plugin.CurrentRun?.CurrentItem?.Result == PricingResult.Skipped)
+    if (ActiveItem?.Result == PricingResult.Skipped)
       return true;
 
-    if (GenericHelpers.TryGetAddonByName<AddonRetainerSell>("RetainerSell", out var addon) && GenericHelpers.IsAddonReady(&addon->AtkUnitBase))
+    if (LiveGame.TryGetReadySellPanel(out var addon))
     {
-      var itemName = addon->ItemName->NodeText.ToString();
-      // The pinch inits its item with only a slot index; identity used to land
-      // at SetNewPrice - AFTER the await windows that need it. The proxy read
-      // verifies the board against the item UNDER PRICING, so an unstamped
-      // item read as "pricing 0" and refused every board it was owed (live
-      // 08-03, first post-reload pinch: 144 refusals, 35 false-censored
-      // decides). The compare click IS the ask - stamp identity here, where
-      // the addon is in hand. Idempotent: retry windows re-enter this method.
-      var currentItem = Plugin.CurrentRun?.CurrentItem;
+      var itemName = LiveGame.SellPanelItemName(addon);
+      // Stamp ItemId early from the sell panel name so proxy verification works on the
+      // first await window (idempotent across retries).
+      var currentItem = ActiveItem;
       if (currentItem != null && currentItem.ItemId == 0)
         currentItem.ItemId = Communicator.RawItemNameToItemPayload(itemName)?.ItemId ?? 0;
-      if (CachedPrices.TryGetValue(itemName, out int? value) && value > 0)
+      if (CachedPrices is { } cache && cache.TryGetValue(itemName, out int? value) && value > 0)
       {
         Svc.Log.Debug($"{itemName}: using cached price");
-        // Cache hit skips the MB query entirely — MBHandler never fires and the
+        // Cache hit skips the MB query entirely - MBHandler never fires and the
         // lane block skips (the item was lane-decided when first priced this run).
         if (currentItem != null)
         {
@@ -194,8 +157,10 @@ internal sealed class BoardReadLadder
       }
       else
       {
+        if (currentItem?.ItemId > 0)
+          _mbHandler.ExpectItem(currentItem.ItemId);
         Svc.Log.Debug($"Clicking compare prices");
-        ECommons.Automation.Callback.Fire(&addon->AtkUnitBase, true, 4);
+        LiveActor.OpenComparePrices(addon);
         return true;
       }
     }
@@ -212,46 +177,39 @@ internal sealed class BoardReadLadder
     _ => 10000,
   };
 
-  private static bool MbResponded(PricingItem item)
+  /// <summary>Whether the board answered this item's pass: a first-pass price, or any result. The pricing check's replay of the arm step asks it too.</summary>
+  internal static bool MbResponded(PricingItem item)
     => item.FinalPrice is > 0 || item.Result != PricingResult.Pending;
 
   /// <summary>
   /// Polls one MB await window. Returns true to advance (response arrived, or
   /// this window's budget elapsed), false to keep waiting this window. On the
   /// first tick of a retry window it re-fires the price request; on the final
-  /// window's exhaustion it sets MbTimedOut. Never returns null — a null would
+  /// window's exhaustion it sets MbTimedOut. Never returns null - a null would
   /// abort the whole task queue.
   /// </summary>
   internal bool? AwaitMarketBoardWindow(int window)
   {
-    var item = Plugin.CurrentRun?.CurrentItem;
+    var item = ActiveItem;
     if (item == null || item.Result == PricingResult.Skipped)
       return true;
-    // THE WHOLE BOARD, not the first answer (Drift, 08-02: "I'd rather have all
-    // of the data before making a decision"). A first-pass response used to end
-    // the wait at the first valid batch - the page boundary - which is how 949
-    // of 1,744 receipts decided at depth exactly 10 while pages for the same
-    // board were still milliseconds out. Now the wait also holds until the
-    // captured board matches the proxy's total; an unknown total reads as
-    // complete, so the pre-proxy behavior is the fallback, never a stall.
+    // Wait until both a first-pass response arrives and the captured board matches the
+    // proxy total; an unknown total treats as complete so missing proxy data never stalls.
     if (MbResponded(item) && _mbHandler.CurrentBoardComplete)
+    {
+      // Leave nothing armed behind. A deadline that outlives the read is a live
+      // wire for whichever door reuses this item next (the reprice does).
+      item.ResetBoardWait();
       return true;
+    }
 
-    var now = DateTime.UtcNow;
+    var now = Plugin.Clock.UtcDateTime();
     if (item.MbAwaitDeadline == DateTime.MinValue)
     {
-      // Arm this window. Two different moves, matched to what is missing
-      // (proved live 08-02 in every wrong configuration first):
-      //  - No response at all: re-fire the compare click, the original
-      //    silence insurance (best effort — if the sell addon isn't ready it
-      //    no-ops and we still wait).
-      //  - Responded but incomplete: READ, never request. The offerings
-      //    packet carries only page 1 and every re-request we tried just
-      //    ordered another copy; the game's own proxy holds the board's full
-      //    listing array, so the missing rows - if the client has them - are
-      //    already in memory. Zero server traffic (Drift: "I want a decision
-      //    based on full data" + "horrified that we've been making nonsense
-      //    page 1 requests").
+      // Arm this window based on what is still missing:
+      //  - No response at all: re-fire Compare Prices (best effort; no-ops if addon is not ready).
+      //  - Responded but incomplete: read missing rows from the client search proxy
+      //    without sending additional server requests.
       if (window > 0 && !MbResponded(item))
         ClickComparePrice();
       else if (MbResponded(item) && !_mbHandler.CurrentBoardComplete)
@@ -266,6 +224,15 @@ internal sealed class BoardReadLadder
 
     if (now < item.MbAwaitDeadline)
       return false;
+
+    // A board with zero total listings omits the offerings packet while still sending
+    // history. After the retry window confirms history arrived with zero listings, close
+    // the wait as an empty board instead of timing out.
+    if (!MbResponded(item) && window >= 1 && item.ItemId != 0 && _mbHandler.TryConfirmEmptyBoard(item.ItemId))
+    {
+      item.ResetBoardWait();
+      return true;
+    }
 
     // Window elapsed. A window that made PROGRESS (pages landed since it was
     // armed) re-arms itself instead of advancing - a 45-row board needs four

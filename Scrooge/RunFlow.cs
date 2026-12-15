@@ -1,43 +1,41 @@
 using System;
 using System.Collections.Generic;
-using ECommons.DalamudServices;
 
 namespace Scrooge;
 
 /// <summary>
-/// THE COMPLETION EVENT HUB (WALK unit 6) - the wiring half of <see cref="FlowPlan"/>.
-/// Every executor calls <see cref="Report"/> exactly once when its run ends, complete
-/// or aborted; every consequence of "a run ended" subscribes to <see cref="Completed"/>.
-/// One mechanism, six executors, four fixes hanging off it.
+/// Completion event hub - the wiring counterpart to <see cref="FlowPlan"/>.
+/// Every executor calls <see cref="Report"/> once when its run finishes or aborts;
+/// subscribers react via <see cref="Completed"/>.
 ///
-/// <para><b>Why a pump and not a direct invoke.</b> Completions are reported from
-/// wherever the run happened to die: inside a TaskManager task, from a framework
-/// watchdog tick, and - for the Cancel buttons - from inside an ImGui Draw. A
-/// subscriber's job is to re-read the world (bag scans, storage reads, round
-/// persistence), and doing that inline from a Draw would mutate the very collections
-/// the frame is iterating. So a report only ENQUEUES; <see cref="Pump"/> drains the
-/// queue once per framework tick, outside any ImGui frame and on the thread the
-/// game's own state is safe to read from. The cost is at most one frame of latency
-/// on a refresh nobody was watching yet.</para>
+/// <para><b>Why a pump rather than direct invoke.</b> Completions arrive from
+/// TaskManager tasks, watchdog ticks, and ImGui Draw (Cancel buttons). Enqueuing and
+/// draining in <see cref="Pump"/> once per framework tick keeps subscriber scans,
+/// storage reads, and persistence outside ImGui frame iteration.</para>
 ///
-/// <para><b>THE COMPLETION CARRIES ITS FACTS</b> (review ruling S1/S2, 2026-08-10).
-/// Because the pump is a tick late, a subscriber has no live run to interrogate: the
-/// executor that reported has already torn its run down. So the report takes the run
-/// itself and snapshots what it did (see <see cref="RunFacts"/>). Nothing downstream
-/// of here may read <c>Plugin.CurrentRun</c> - by the time it runs, that is somebody
-/// else's run or nobody's.</para>
+/// <para><b>Completions carry snapshotted facts.</b> Because <see cref="Pump"/> runs a
+/// tick after teardown, callers snapshot facts into <see cref="RunFacts"/> at report time
+/// so subscribers never read <c>Plugin.CurrentRun</c>.</para>
 ///
-/// <para><b>The first law.</b> Nothing here fires a run. Subscribers narrate,
-/// re-read, persist, and advance a cursor's OFFER; the round's next stage still
-/// waits on the human's press. A completion is an observation, not a trigger.</para>
+/// <para><b>Never auto-fires stages.</b> Subscribers narrate, refresh, persist, and
+/// update stage offers; advancing to the next stage still requires a player press.</para>
+///
+/// <para><b>Split across two files.</b> This file holds the test-linked hub; live
+/// <see cref="RunData"/> fact snapshotting helpers live in <c>RunFlow.Reports.cs</c>.</para>
 /// </summary>
-internal static class RunFlow
+internal static partial class RunFlow
 {
   private static readonly List<RunCompletion> _queue = [];
   private static bool _draining;
 
   /// <summary>Raised once per completed run, on the framework tick after it was reported.</summary>
   internal static event Action<RunCompletion>? Completed;
+
+  /// <summary>
+  /// Error logger invoked when a completion subscriber throws. The plugin wires it at
+  /// load; the default is a silent no-op so this hub stays test-linked.
+  /// </summary>
+  internal static Action<Exception, string> LogError = (_, _) => { };
 
   /// <summary>
   /// One run ended. Safe from anywhere: a task, a watchdog, a Draw, a dispose path.
@@ -49,32 +47,9 @@ internal static class RunFlow
     lock (_queue) _queue.Add(completion);
   }
 
-  /// <summary>
-  /// Convenience for the common shapes - and the seam where the completion picks up
-  /// its facts (review ruling S1/S2).
-  ///
-  /// <para><b><paramref name="run"/> is required, and that is the fix.</b> It is the
-  /// executor's OWN run, handed over while it is still alive; the reporter answers
-  /// "whose run was this" at the call, instead of a handler guessing a tick later off
-  /// a <c>Plugin.CurrentRun</c> the teardown has already nulled. Explicit
-  /// <c>run: null</c> is the honest answer for a refusal on the road - a stage that
-  /// never owned a queue processed nothing, and reading the facts off whatever run
-  /// happened to be live at that moment (a pinch, say, refusing recon its turn) would
-  /// credit one stage's work to another's tally.</para>
-  /// </summary>
-  internal static void ReportDone(RunKind kind, RunData? run)
-    => Report(RunCompletion.Done(kind, FactsOf(run)));
-
-  /// <summary>Convenience for the common shapes. See <see cref="ReportDone"/> on <paramref name="run"/>.</summary>
-  internal static void ReportDied(RunKind kind, string reason, RunData? run)
-    => Report(RunCompletion.Died(kind, reason, FactsOf(run)));
-
-  /// <summary>
-  /// The snapshot itself: the two facts the round's subscribers need after the run is
-  /// gone. Taken by value, so a teardown on the very next line cannot move them.
-  /// </summary>
-  private static RunFacts FactsOf(RunData? run)
-    => run is null ? RunFacts.None : new RunFacts(run.DesynthRunId, run.ItemsProcessed);
+  /// <summary>Convenience for a run-less refusal that never started an executor.</summary>
+  internal static void ReportDied(RunKind kind, string reason)
+    => Report(RunCompletion.Died(kind, reason, RunFacts.None));
 
   /// <summary>
   /// Drains the queue and raises <see cref="Completed"/> for each entry. Called once
@@ -106,7 +81,7 @@ internal static class RunFlow
           try { ((Action<RunCompletion>)handler)(completion); }
           catch (Exception ex)
           {
-            Svc.Log.Error(ex, $"[Flow] A run-completion subscriber threw on {completion.Kind}/{completion.Outcome}");
+            LogError(ex, $"[Flow] A run-completion subscriber threw on {completion.Kind}/{completion.Outcome}");
           }
         }
       }

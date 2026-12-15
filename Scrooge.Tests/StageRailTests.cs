@@ -163,7 +163,7 @@ public class StageRailTests
     var pinch = Row(rows, RoundStage.Pinch);
     Assert.Equal(527_000, pinch.EtaMs);
     Assert.Equal(EtaBasis.LiveRun, pinch.Basis);
-    Assert.Equal(" - ~9m", StageRail.EtaSuffix(pinch));
+    Assert.Equal("", StageRail.EtaSuffix(pinch));
   }
 
   [Fact]
@@ -211,12 +211,12 @@ public class StageRailTests
   }
 
   [Fact]
-  public void Build_AnArmedPinchWithNoBankedPaceStillSaysNoTimingYet()
+  public void Build_AnArmedPinchWithNoBankedPaceStillCarriesNullEta()
   {
     // The ask count is a load, not a rate. A pinch that has never run borrows nothing.
     var rows = BuildWithEmptyPinch(pinchListedAsks: 75);
     Assert.Null(Row(rows, RoundStage.Pinch).EtaMs);
-    Assert.Equal(" - no timing yet", StageRail.EtaSuffix(Row(rows, RoundStage.Pinch)));
+    Assert.Equal("", StageRail.EtaSuffix(Row(rows, RoundStage.Pinch)));
   }
 
   [Fact]
@@ -246,52 +246,43 @@ public class StageRailTests
   }
 
   [Fact]
-  public void Build_TheHingeWaitsOnYou_ItNeverPromisesAMeasurement()
+  public void Build_ReviewWaitsOnYouOnlyWhenCurrent_NeverWhenPendingOrHalted()
   {
-    // The hinge's time is a human reading his own board, and nothing in this codebase
-    // can ever write a pace for it (LedgerWindow.StageForRate banks a triage-flavoured
-    // run into BellRun by design). "No timing yet" there promised a number that would
-    // never arrive.
-    var rows = Build(rates: RoundPlan.Order.ToDictionary(s => s, _ => 1000f));
-    var hinge = Row(rows, StageRail.Hinge);
+    var rates = RoundPlan.Order.ToDictionary(s => s, _ => 1000f);
+    var currentRows = Build(current: StageRail.Hinge, rates: rates, liveRunEtaMs: 42_000);
+    var currentReview = Row(currentRows, StageRail.Hinge);
+    Assert.Equal(EtaBasis.WaitsOnYou, currentReview.Basis);
+    Assert.Null(currentReview.EtaMs);
+    Assert.Equal(" - waits on you", StageRail.EtaSuffix(currentReview));
 
-    Assert.Equal(EtaBasis.WaitsOnYou, hinge.Basis);
-    Assert.Null(hinge.EtaMs);
-    Assert.Equal(" - waits on you", StageRail.EtaSuffix(hinge));
-  }
-
-  [Fact]
-  public void Build_TheHingeSaysItWhereverItStands()
-  {
-    // Armed is armed: pending, current, or frozen over a halt, the answer is the same
-    // because the reason is the same. Only DONE and EMPTY silence the slot, exactly as
-    // they silence every other stage's.
-    foreach (var rows in new[]
+    foreach (var nonCurrent in new[]
     {
-      Build(rates: RoundPlan.Order.ToDictionary(s => s, _ => 1000f)),
-      Build(current: StageRail.Hinge, liveRunEtaMs: 42_000),
-      Build(halted: StageRail.Hinge),
+      Build(rates: rates),
+      Build(current: RoundStage.Recon, rates: rates),
+      Build(halted: StageRail.Hinge, rates: rates),
+      Build(done: [StageRail.Hinge], rates: rates),
+      Build(empty: [StageRail.Hinge], rates: rates),
     })
-      Assert.Equal(" - waits on you", StageRail.EtaSuffix(Row(rows, StageRail.Hinge)));
-
-    Assert.Equal("", StageRail.EtaSuffix(Row(Build(done: [StageRail.Hinge]), StageRail.Hinge)));
-    Assert.Equal("", StageRail.EtaSuffix(Row(Build(empty: [StageRail.Hinge]), StageRail.Hinge)));
+    {
+      var review = Row(nonCurrent, StageRail.Hinge);
+      Assert.NotEqual(EtaBasis.WaitsOnYou, review.Basis);
+      Assert.Equal("", StageRail.EtaSuffix(review));
+    }
   }
 
   [Fact]
-  public void EtaSuffix_IsTheOneVocabularyEverySurfaceSpeaks()
+  public void EtaSuffix_RetiresPerStageTimers_AndOnlySpeaksForActiveReview()
   {
-    // Three surfaces draw this rail - the run log, its copy-to-clipboard twin, and the
-    // Accountant's vertical rail through AccountantPlan.RailLine - and each had
-    // hand-rolled this conditional. One word, one place.
-    Assert.Equal(" - ~5m",
+    Assert.Equal("",
       StageRail.EtaSuffix(new RailRow(RoundStage.BellRun, RailState.Current, 4, 300_000)));
-    Assert.Equal(" - no timing yet",
+    Assert.Equal("",
       StageRail.EtaSuffix(new RailRow(RoundStage.BellRun, RailState.Pending, 4, null)));
     Assert.Equal("",
       StageRail.EtaSuffix(new RailRow(RoundStage.BellRun, RailState.Done, 0, null)));
     Assert.Equal("",
       StageRail.EtaSuffix(new RailRow(RoundStage.BellRun, RailState.Empty, 0, null)));
+    Assert.Equal(" - waits on you",
+      StageRail.EtaSuffix(new RailRow(RoundStage.Triage, RailState.Current, 3, null, EtaBasis.WaitsOnYou)));
   }
 
   [Fact]
@@ -368,21 +359,15 @@ public class StageRailTests
   }
 
   [Fact]
-  public void RemainingMs_AnOpenHingeHasNoTotal()
+  public void RemainingMs_PausesWhileReviewIsCurrent_AndSumsAcrossPendingReview()
   {
-    // SF-P2 RULING, HALF TWO - and it is a RULING, not the old accident it looks
-    // identical to. The header's claim is a DURATION, and "~12m of work left" over a
-    // round with an unbounded human pause sitting in the middle of it is a number the
-    // plugin cannot keep. Excluding the hinge by design was the live alternative (its
-    // own row says "waits on you", so nothing would be SILENTLY omitted) and it lost:
-    // the player reading a total is not auditing which stages the sum walked. The
-    // total returns the moment the hinge is behind him.
     var rates = RoundPlan.Order.ToDictionary(s => s, _ => 1000f);
-    Assert.Null(StageRail.RemainingMs(Build(rates: rates)));
+    // While Listings or Bag Scan is active and Review is merely Pending, overall
+    // remaining ETA sums all remaining machine stages.
+    Assert.Equal(50_000L, StageRail.RemainingMs(Build(current: RoundStage.Pinch, rates: rates)));
+    // Once Review becomes Current (waiting on the player), overall countdown pauses.
     Assert.Null(StageRail.RemainingMs(Build(current: StageRail.Hinge, rates: rates)));
     Assert.NotNull(StageRail.RemainingMs(Build(done: [StageRail.Hinge], rates: rates)));
-    // An EMPTY hinge is not an open one - a night with nothing to act on has nothing
-    // to check, the cursor skips it, and the total is owed as usual.
     Assert.NotNull(StageRail.RemainingMs(Build(empty: [StageRail.Hinge], rates: rates)));
   }
 
@@ -567,29 +552,69 @@ public class StageRailTests
   // ---- The rendered line (the run log and its Copy All twin) ----
 
   [Fact]
-  public void RowText_PendingStage_CarriesGlyphNounCountAndEta()
+  public void RowText_PendingStage_CarriesGlyphNameAndCountWithoutPerStageTimer()
   {
-    // The window and the clipboard read the same sentence, which is the whole
-    // reason the composition moved off the two ImGui methods that had it twice.
-    Assert.Equal(" . melt (4) - ~2m",
+    Assert.Equal(" . Desynth (4)",
       StageRail.RowText(new RailRow(RoundStage.Desynth, RailState.Pending, 4, 120_000)));
   }
 
   [Fact]
   public void RowText_EmptyStage_DropsTheCountAndSaysNothingToDo()
   {
-    Assert.Equal(" . melt  (nothing to do)",
+    Assert.Equal(" . Desynth  (nothing to do)",
       StageRail.RowText(new RailRow(RoundStage.Desynth, RailState.Empty, 0, null)));
   }
 
   [Fact]
-  public void RowText_TheHingeWaitsOnYouAndTheHaltShouts()
+  public void RowText_ActiveReviewWaitsOnYouAndHaltsShowCount()
   {
-    Assert.Equal(" > triage (3) - waits on you",
+    Assert.Equal(" > Review (3) - waits on you",
       StageRail.RowText(new RailRow(RoundStage.Triage, RailState.Current, 3, null,
         EtaBasis.WaitsOnYou)));
-    Assert.Equal(" ! bell (2) - no timing yet",
+    Assert.Equal(" ! Retainers (2)",
       StageRail.RowText(new RailRow(RoundStage.BellRun, RailState.Halted, 2, null)));
+  }
+
+  [Fact]
+  public void Build_RepriceMode_WalksOnlyRepriceOrder()
+  {
+    var rows = StageRail.Build(
+      countOf: _ => 5,
+      hasWork: _ => true,
+      isDone: _ => false,
+      current: RoundStage.Pinch,
+      halted: null,
+      msPerItem: _ => 1000f,
+      mode: RoundMode.RepriceListings);
+
+    Assert.Equal(RoundPlan.RepriceOrder, rows.Select(r => r.Stage).ToArray());
+  }
+
+  [Fact]
+  public void Build_FreezesCompletedStageCounts_UsingDoneCountOf()
+  {
+    var liveCount = 12;
+    var rowsBefore = StageRail.Build(
+      countOf: s => s == RoundStage.Recon ? liveCount : 0,
+      hasWork: _ => false,
+      isDone: s => s == RoundStage.Recon,
+      current: RoundStage.Desynth,
+      halted: null,
+      msPerItem: _ => 1000f,
+      doneCountOf: s => s == RoundStage.Recon ? 12 : 0);
+
+    liveCount = 99;
+    var rowsAfterBagChange = StageRail.Build(
+      countOf: s => s == RoundStage.Recon ? liveCount : 0,
+      hasWork: _ => false,
+      isDone: s => s == RoundStage.Recon,
+      current: RoundStage.Desynth,
+      halted: null,
+      msPerItem: _ => 1000f,
+      doneCountOf: s => s == RoundStage.Recon ? 12 : 0);
+
+    Assert.Equal(12, Row(rowsBefore, RoundStage.Recon).Count);
+    Assert.Equal(12, Row(rowsAfterBagChange, RoundStage.Recon).Count);
   }
 
   [Fact]
@@ -599,5 +624,24 @@ public class StageRailTests
     // saying nothing rather than by quoting a number it cannot back.
     Assert.Equal("Round", StageRail.HeaderText(null));
     Assert.Equal("Round - ~2m of work left", StageRail.HeaderText(120_000));
+  }
+
+  [Fact]
+  public void ModeHeaderText_PairsRoundModeWithRemainingTimeOrOmitsWhenNull()
+  {
+    Assert.Equal("Full Round · ~2m left", StageRail.ModeHeaderText(RoundMode.FullRound, 120_000));
+    Assert.Equal("Reprice Listings · ~1m left", StageRail.ModeHeaderText(RoundMode.RepriceListings, 60_000));
+    Assert.Equal("Full Round · ~<1m left", StageRail.ModeHeaderText(RoundMode.FullRound, 30_000));
+    Assert.Equal("Full Round", StageRail.ModeHeaderText(RoundMode.FullRound, null));
+    Assert.Equal("Reprice Listings", StageRail.ModeHeaderText(RoundMode.RepriceListings, null));
+  }
+
+  [Fact]
+  public void ReturnOnlyClockLine_ReportsReturnCountdownOnly_OrWaitingHaul()
+  {
+    Assert.Equal("Retainers return in ~23m", StageRail.ReturnOnlyClockLine(1380));
+    Assert.Equal("Retainers return in ~<1m", StageRail.ReturnOnlyClockLine(30));
+    Assert.Equal("Retainers are back - the haul is waiting", StageRail.ReturnOnlyClockLine(0));
+    Assert.Equal("Retainers are back - the haul is waiting", StageRail.ReturnOnlyClockLine(-10));
   }
 }

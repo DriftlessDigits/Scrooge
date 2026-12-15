@@ -1,18 +1,16 @@
 namespace Scrooge;
 
+/// <summary>Where the GC counter is, as the game sheets name it: the aetheryte to cast to, its territory, and its place name.</summary>
+internal readonly record struct PortDestination(uint AetheryteId, uint TerritoryId, string Name);
+
 /// <summary>What the deck should say about porting to the GC counter.</summary>
 internal enum PortVerdict
 {
   /// <summary>Offer the button. The human's click is the only thing that fires it.</summary>
   Offer,
   /// <summary>
-  /// Offer the button, with the bell in the way (2026-08-05): the player is still
-  /// in a retainer session the advisor knows how to close (OccupancyTransition,
-  /// unit 9), which is a STANDING Teleport block - the grace can never wait it
-  /// out, and every round ends in exactly this state. So the click closes the
-  /// session and then ports: one press, first law intact, and nothing closes a
-  /// window the human didn't ask cleared. Before this verdict the deck answered
-  /// "it answered 579" here, every night - accurate, and useless.
+  /// Offer a button that closes an open retainer-bell session (<see cref="OccupancyTransition"/>)
+  /// before casting Teleport, clearing the standing occupation block in one click.
   /// </summary>
   OfferBellClose,
   /// <summary>Nothing to say - the port isn't relevant yet. Draw nothing.</summary>
@@ -42,41 +40,19 @@ internal readonly record struct PortDecision(PortVerdict Verdict, string Message
 }
 
 /// <summary>
-/// PORT + ARRIVAL (WALK unit 7, spec ruled 2026-07-23) - the pure half.
+/// Pure teleport prompt planner for Grand Company turn-ins. Teleporting moves the camera,
+/// casts, and spends gil, so it is only offered as an explicit user-clicked button and never
+/// auto-triggered. Arrival triggers no run event; arriving at the counter clears
+/// <c>GcTurnInOrchestrator.AtExpertDelivery</c> naturally.
 ///
-/// <para>THE ONE PROMPT THE FLOW KEEPS. Everything else in the round is a stage
-/// button the human presses at a place he already walked to. A port is different:
-/// it YANKS the screen, it has a cast, and it costs gil. So it is offered, never
-/// taken - "We EARN what we make" means the teleport fires on the player's click
-/// of the offered button and on nothing else. No timer, no arrival trigger, no
-/// "the bell finished so off we go". This file decides what the OFFER says; it
-/// cannot fire anything, because it cannot reach the game.</para>
-///
-/// <para>ARRIVAL IS NOT A CLICK. The port drops the player at the aetheryte, not
-/// at the counter - he still walks the last yards, opens Expert Delivery, and
-/// presses the turn-in like any other stage. The turn-in's place precondition
-/// (GcTurnInOrchestrator.AtExpertDelivery) is what clears, and it clears by
-/// ARRIVING. That sensor already exists and already gates the stage, so unit 7
-/// adds no arrival state machine and no new run kind: a teleport is not a run, so
-/// nothing about it reports to RunFlow.</para>
-///
-/// Pure and Dalamud-free (linked into the test project): the shell reads the GC,
-/// the aetheryte sheet, the action status and the territory; this answers "offer,
-/// stay quiet, or refuse - and in what words."
+/// <para>Pure and Dalamud-free (linked into the test project).</para>
 /// </summary>
 internal static class PortPlan
 {
   /// <summary>
-  /// The GC HQ aetheryte for a <c>PlayerState.GrandCompany</c> id, or null when
-  /// the player has no Grand Company (id 0, or anything the sheet grows later).
-  ///
-  /// <para>Both halves verified against the game sheets rather than memory
-  /// (07-25): GrandCompany rows are 1 Maelstrom / 2 Order of the Twin Adder /
-  /// 3 Immortal Flames, and Aetheryte rows 8 / 2 / 9 are Limsa Lominsa Lower
-  /// Decks / New Gridania / Ul'dah - Steps of Nald. The ids are the only thing
-  /// hardcoded here - the NAME and the territory the shell shows come back out of
-  /// the Aetheryte sheet at read time, so a wrong id shows up as a wrong place
-  /// name instead of a silent mis-port.</para>
+  /// Maps <c>PlayerState.GrandCompany</c> (1 Maelstrom / 2 Order of the Twin Adder /
+  /// 3 Immortal Flames) to its GC HQ <c>Aetheryte</c> row ID (8 / 2 / 9), or null when
+  /// unaffiliated. Display names and territories are resolved from the Aetheryte sheet.
   /// </summary>
   internal static uint? AetheryteFor(byte grandCompany) => grandCompany switch
   {
@@ -115,14 +91,10 @@ internal static class PortPlan
   /// and ports - not a status code the player can do nothing with.
   /// </param>
   /// <param name="blockSettled">
-  /// The castability block has PERSISTED past the grace window (see
-  /// <see cref="GracePlan.AutoFireGraceMs"/>). False means it has only just started
-  /// and is probably the previous stage still tearing down - on 07-26 the turn-in's
-  /// port refused with "it answered 579" the instant the bell run completed, purely
-  /// because the retainer UI was still closing, and a later attempt from the same
-  /// blink answered 580. The CODE is not the signal and never was; the DURATION is,
-  /// which is why any nonzero answer is treated as transient and this flag - not a
-  /// status-code table - decides when to say it out loud.
+  /// True once a non-zero teleport action status has persisted past
+  /// <see cref="GracePlan.AutoFireGraceMs"/>; false while transient UI teardown (e.g.,
+  /// closing retainer windows) may still clear on its own. Any non-zero status is
+  /// treated as transient until duration confirms otherwise.
   /// </param>
   internal static PortDecision Decide(
     bool bellBehind,
@@ -145,24 +117,14 @@ internal static class PortPlan
       return new(PortVerdict.Refuse,
         "Can't port - expected a Grand Company to port to, but you haven't joined one.");
 
-    // The wrong-city case, ruled toward the WALK: inside the city the aetheryte is
-    // in, a port charges gil to move you a plaza. The deck keeps its walk line and
-    // says why there's no button, rather than selling a worse option honestly.
-    // "In town", not "in {destination}": the flag covers the whole city cluster
-    // (08-02, the Upper Decks offer), and the line must not claim a zone the
-    // player may not be standing in.
+    // Inside the destination city cluster (PlaceNameZone), walking beats paying a port fare;
+    // phrase as "in town" because multi-zone cities cover adjacent zones.
     if (inDestinationCity)
       return new(PortVerdict.WalkIsNearer,
         $"you're in town already - the walk to {destination} beats the fare");
 
-    // The bell session outranks the castability read: being occupied at the bell
-    // IS the reason Teleport refuses, it holds forever on its own, and the click
-    // can clear it. Checked before the castable branch so the standing block
-    // becomes an offer instead of a settled refusal wearing a status code.
-    // An OFFER carries no message line (ruled 08-23, the turn-in prompt trim): the
-    // button label says everything the sentence said, the pile count already rides
-    // the stage's own fire label, and the deck was three sentences deep at one
-    // decision. One number said once; the mechanism lives on the tooltip.
+    // Bell occupation outranks castability because an active bell session blocks Teleport
+    // permanently until closed; offer buttons carry empty message text (label suffices).
     if (bellCloseable)
       return new(PortVerdict.OfferBellClose, "");
 

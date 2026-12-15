@@ -40,7 +40,7 @@ public class BoardMirrorTests
       AnchorIsListing = anchor is not null,
       Census = new LaneCensus(
         Sellers: sellers, Seat: 1, PriorSeat: 0, Competitors: sellers - skipped - dreamers,
-        CompetitorFloor: null, CompetitorCeiling: null, AboveCeiling: dreamers,
+        CompetitorFloor: null, CompetitorCeiling: null, Dreamers: dreamers,
         BandLow: null, BandHigh: null, SaleCount: 5, PerDay: null, Median: null),
       Evidence = "test walk",
     };
@@ -175,6 +175,27 @@ public class BoardMirrorTests
   }
 
   [Fact]
+  public void HqItem_WithHqOnlyFalse_JudgesCombinedQueue_MatchingLivePricing()
+  {
+    // HQ item with HqPricing off: NQ rows sit IN the judged line alongside HQ rows.
+    var board = new[]
+    {
+      Row(50), Row(60),
+      Row(5_000, hq: true), Row(5_200, hq: true), Row(30_000, hq: true),
+    };
+    var m = BoardMirror.Compose(board, Now - 60, [], itemIsHq: true,
+      Decision(sellers: 5, skipped: 2, dreamers: 1,
+        crasherFloor: 50, crasherCeiling: 60, anchor: 5_000),
+      Now, hqOnly: false);
+
+    Assert.Equal(BoardMirror.MirrorCall.Crasher, m.Rows[0].Call);
+    Assert.Equal(BoardMirror.MirrorCall.Crasher, m.Rows[1].Call);
+    Assert.Equal(BoardMirror.MirrorCall.Competitor, m.Rows[2].Call);
+    Assert.Equal(BoardMirror.MirrorCall.Competitor, m.Rows[3].Call);
+    Assert.Equal(BoardMirror.MirrorCall.Dreamer, m.Rows[4].Call);
+  }
+
+  [Fact]
   public void NqItem_HqRowAtTheSameMoney_StandsAheadInTheLine()
   {
     // Decide's tie-break: at equal money the better quality is genuinely ahead.
@@ -243,5 +264,67 @@ public class BoardMirrorTests
     Assert.Equal("dreamer", BoardMirror.CallWord(BoardMirror.MirrorCall.Dreamer));
     Assert.Equal("off-lane", BoardMirror.CallWord(BoardMirror.MirrorCall.OffLane));
     Assert.Equal("", BoardMirror.CallWord(BoardMirror.MirrorCall.Unjudged));
+  }
+
+  [Fact]
+  public void SummaryLine_EmptyBoard_PlainEnglishNoEmDash()
+  {
+    var d = new LaneDecision
+    {
+      Outcome = LaneOutcome.EmptyBoard,
+      Anchor = 8_000,
+      AnchorIsListing = false,
+      Census = new LaneCensus(
+        Sellers: 0, Seat: 1, PriorSeat: 0, Competitors: 0,
+        CompetitorFloor: null, CompetitorCeiling: null, Dreamers: 0,
+        BandLow: 5_000, BandHigh: 8_000, SaleCount: 4, PerDay: 0.33, Median: 6_500),
+      Evidence = "raw",
+    };
+
+    var line = BoardMirror.SummaryLine(d);
+    Assert.Equal("No competing listings - priced at top of recent sales (8,000g). Recent sales: 5,000-8,000g (4 sales, ~0.33/day).", line);
+    Assert.DoesNotContain("\u2014", line);
+    Assert.DoesNotContain("disagree", line);
+  }
+
+  [Fact]
+  public void SummaryLine_CrazySkipped_NamesCrasherSpanAndAnchor()
+  {
+    var d = new LaneDecision
+    {
+      Outcome = LaneOutcome.CrazySkipped,
+      Anchor = 300,
+      AnchorIsListing = true,
+      CraziesSkipped = 2,
+      CrasherFloor = 35,
+      CrasherCeiling = 60,
+      Census = new LaneCensus(
+        Sellers: 6, Seat: 3, PriorSeat: 3, Competitors: 4,
+        CompetitorFloor: 300, CompetitorCeiling: 500, Dreamers: 0,
+        BandLow: 405, BandHigh: 900, SaleCount: 20, PerDay: 0.26, Median: 600),
+      Evidence = "raw",
+    };
+
+    var line = BoardMirror.SummaryLine(d);
+    Assert.Equal("Skipped 2 low balls (35-60g); undercut 300g. Recent sales: 405-900g (20 sales, ~0.26/day).", line);
+  }
+
+  [Fact]
+  public void SummaryLine_UndercutAndThinHistory_PlainEnglish()
+  {
+    var d = new LaneDecision
+    {
+      Outcome = LaneOutcome.Undercut,
+      Anchor = 4_975,
+      AnchorIsListing = true,
+      Census = new LaneCensus(
+        Sellers: 3, Seat: 1, PriorSeat: 0, Competitors: 3,
+        CompetitorFloor: 4_975, CompetitorCeiling: 5_200, Dreamers: 0,
+        BandLow: null, BandHigh: null, SaleCount: 1, PerDay: null, Median: null),
+      Evidence = "raw",
+    };
+
+    var line = BoardMirror.SummaryLine(d);
+    Assert.Equal("Undercut cheapest competitor (4,975g). Only 1 recent sale on record.", line);
   }
 }

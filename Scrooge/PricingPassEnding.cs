@@ -5,24 +5,22 @@ using System;
 namespace Scrooge;
 
 /// <summary>
-/// Everything the ending needs, read ONCE at the door of
-/// <see cref="ItemPricingPipeline.SetNewPrice"/> and carried here.
+/// Captures pricing-pass facts at entry to <see cref="ItemPricingPipeline.SetNewPrice"/>
+/// for <see cref="PricingPassEnding.Run"/>.
 ///
-/// <para><b>Explicit operands, and that is the whole point.</b> This block runs in a
-/// <c>finally</c>, which is the one place in the pass that also runs after the exception
-/// door has torn a recon run down - so a mode re-read here would answer "neither" and
-/// both mode guards below would fall open, booking a recon's would-have-asked price as
-/// gil on market on the one path where nothing at all happened (review ruling S9). The
-/// mode a pass ran under cannot change mid-pass, so a local is not a cache, it is the
-/// fact - and a record parameter is that local made unmissable.</para>
+/// <para>Passing mode and outcome flags explicitly matters because
+/// <see cref="PricingPassEnding.Run"/> executes in a <c>finally</c> block after an
+/// exception may already have torn down <c>Plugin.CurrentRun</c>; re-reading mode there
+/// would return null and let Recon passes fall into listing accounting.</para>
 /// </summary>
 /// <param name="Result">The item's final result, or Pending when there was no item.</param>
 /// <param name="Item">The item under pricing, if there was one (the hotkey door has none).</param>
 /// <param name="ItemPayload">Identity as the addon gave it, for the gil tracker.</param>
-/// <param name="ListingQuantity">Stack size on the panel — the multiplier on unit value.</param>
+/// <param name="ListingQuantity">Stack size on the panel - the multiplier on unit value.</param>
 /// <param name="IsReconRun">Recon books nothing: it listed nothing.</param>
 /// <param name="IsHawkRun">The hawk is excluded from GilTracker's ask accounting.</param>
 /// <param name="CachedRefused">A refused cached post read no board and posted nothing.</param>
+/// <param name="Crashed">The pass threw: it decided nothing, so the self-heal closes nothing.</param>
 /// <param name="MbHandler">The board captured this pass, for the market-memory diff.</param>
 internal readonly record struct PricingPassOperands(
   PricingResult Result,
@@ -32,19 +30,14 @@ internal readonly record struct PricingPassOperands(
   bool IsReconRun,
   bool IsHawkRun,
   bool CachedRefused,
+  bool Crashed,
   MarketBoardHandler MbHandler);
 
 /// <summary>
-/// THE ENDING OF ONE PRICING PASS (review pricing split, 2026-08-16): five independent
-/// jobs that run whatever happened above them - applied, held, banned, refused, or
-/// thrown - each behind its own guard so no one of them can cost the other four.
-///
-/// <para>In order: book the listing value (and true the receipt up to it), diff the
-/// captured board into market memory, collect a standing-listing item for later review,
-/// run the self-heal round on the item's triage flags, and count the item processed.
-/// They were five try/catch blocks inside a 117-line <c>finally</c>; they are the same
-/// five here, moved verbatim, with the pass's facts arriving as
-/// <see cref="PricingPassOperands"/> instead of as field reads.</para>
+/// Post-pass cleanup and accounting executed after every pricing pass (applied, held,
+/// banned, refused, or thrown) behind isolated guards so a failure in one step never
+/// blocks the others: listing value and receipt true-up, market-memory board diff,
+/// standing-item collection, flag self-heal, and processed counter increment.
 /// </summary>
 internal static class PricingPassEnding
 {
@@ -59,52 +52,23 @@ internal static class PricingPassEnding
     var listingQuantity = ops.ListingQuantity;
     var mbHandler = ops.MbHandler;
 
-    // Track listing value for run summary. Held results (upward hold, cap
-    // block...) keep the OLD price on the market — count that, never the
-    // rejected reprice target (the 58M troll-wall inflation).
-    //
-    // RECON BOOKS NONE OF IT. The operands would all be there and all be wrong:
-    // the sell panel opens pre-filled with the game's suggested ask, so
-    // CurrentListingPrice is a real number for an item that has never been on the
-    // market, and FinalPrice is what recon WOULD have asked. Running the accounting
-    // over those would report gil "on market" that nobody can buy, true-up the
-    // receipt's decided_price to a listing that does not exist, and (through
-    // GilTracker, which excludes only the hawk) file the whole thing as a real ask.
-    // The pass listed nothing; its total is zero.
-    //
-    // A REFUSED CACHED POST IS THE SAME SENTENCE (review ruling S7, 2026-08-12), and
-    // it used to be missing it. The refusal lands on NoData, NoData is a HELD result,
-    // and a held result books the CURRENT listing price - which on the bell's own
-    // door is the game's pre-filled suggestion for an item that was never listed.
-    // So a refusal booked the panel's guess as gil on market, filed it through
-    // GilTracker as a real ask, and stood ready to true a receipt up to it. Recon's
-    // guard was one door short; this is the same guard on both.
+    // Track listing value for run summary. Held results keep the current price on the
+    // market rather than any rejected reprice target. Recon passes and refused cached
+    // posts list nothing, so postedNothing zeros their value despite pre-filled panel asks.
     var listingValue = ListingAccounting.ListedUnitValue(
       result, currentItem?.FinalPrice, currentItem?.CurrentListingPrice,
       postedNothing: isReconRun || cachedRefused);
     if (listingValue > 0)
     {
-      Plugin.Ledger.AddListingValue(listingValue * listingQuantity);
+      Plugin.RunLog.AddListingValue(ListingAccounting.ListedStackValue(listingValue, listingQuantity));
       if (!isHawkRun && itemPayload != null)
         GilTracker.RecordFinalPrice(itemPayload.ItemId, listingValue, listingQuantity);
 
-      // The receipt's decided_price true-up (A12, walk #2): listingValue is
-      // already the honest answer to "what ask stands after this decision" -
-      // the applied write, or the old price a hold left on the market - which
-      // is exactly what decided_price claims to be. The insert could only
-      // bank the anchor; this is the write.
-      //
-      // THE RETAINER IS TRUED UP AT THE SAME MOMENT (review ruling S13, 2026-08-12):
-      // "if Karen is selling the item, that is what the data needs to say". A cached
-      // post lists against a receipt RECON wrote, and recon stood at whichever
-      // retainer had a free slot to borrow a panel from - while the bell picks its
-      // own retainer and swaps at 20/20. Every reader of that row keys on the pair:
-      // the On Market tab shows the lane by retainer, receipt retention prunes per
-      // (item, quality, retainer), and the sale confirm's PASS grade joins on it. A
-      // receipt left pointing at Dave while Karen holds the listing shows the row on
-      // the wrong shelf and never closes when it sells. Passed on every pass, not
-      // just cached ones - on a fresh spine the receipt was inserted with this same
-      // name a moment ago, so the correction is a no-op rather than a second path.
+      // Update the receipt's decided_price and retainer_name to match what actually stands
+      // on the market. Cached Hawk posts adopt a receipt written during Recon on whichever
+      // retainer slot was inspected, while Hawk lists onto the retainer with free capacity;
+      // keeping retainer_name aligned ensures On Market views, pruning, and sale-confirm
+      // joins match the listing retainer.
       if (currentItem?.ReceiptId is long receiptId)
       {
         try
@@ -116,12 +80,9 @@ internal static class PricingPassEnding
       }
     }
 
-    // Market memory (M4): diff the captured board against the stored snapshot and
-    // append events + refresh the snapshot - ONE write path. Runs at the pricing
-    // door for EVERY board packet that arrived this pass, even for items the pricer
-    // skipped/held (the observation was made, record it - ruling 3). Guarded on a
-    // real captured board so cache hits (no MB query) and empty passes no-op.
-    // Must run BEFORE ClearHistory wipes the captured board.
+    // Market memory: diff the captured board against the stored snapshot and append events
+    // for every live board packet that arrived this pass, even if the pricer skipped or held.
+    // Must run before ClearHistory wipes the captured board.
     if (mbHandler.BoardItemId != 0)
     {
       try
@@ -129,7 +90,7 @@ internal static class PricingPassEnding
         var boardId = mbHandler.BoardItemId;
         var snapshot = mbHandler.GetBoardSnapshot(boardId);
         if (snapshot.Count > 0)
-          GilStorage.ApplyBoardScan(boardId, snapshot, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+          GilStorage.ApplyBoardScan(boardId, snapshot, Plugin.Clock.UnixSeconds());
       }
       catch (Exception ex)
       {
@@ -139,28 +100,25 @@ internal static class PricingPassEnding
 
     mbHandler.ClearHistory(); // history + captured board are per-item
 
-    // Standing-listing collection — save skipped items for post-run review
-    if (currentItem != null && RunData.IsStandingResult(result))
+    // Standing-listing collection - save standing held/skipped items for post-run review
+    // (board pinch runs only; unlisted bag passes in Recon/Hawk never emit standing rows).
+    if (currentItem != null && !isReconRun && !isHawkRun && RunData.IsStandingResult(result))
       Plugin.CurrentRun?.StandingItems.Add(currentItem);
 
-    // Self-heal (M2): this pass processed the item, so any open flag on its
-    // (item, retainer) whose rule did NOT re-fire has resolved — close it.
-    // Skipped/Banned items were never really evaluated (mannequin, bound,
-    // ban list), so they neither raise nor heal. Dead-producer legacy flags
-    // (upward_held/outlier_warn) fall out here: nothing raises them, so the
-    // moment their item is pinched they round.
-    //
-    // A REFUSED CACHED POST JOINS THAT LIST (review ruling S7): it asked no board and
-    // ran no spine, so it evaluated nothing and has nothing to declare resolved.
-    // Closing a flag off it would tell the player we looked and the problem was gone.
-    // The whole predicate lives in ListingAccounting.Evaluated, where it is testable.
+    // Self-heal open flags whose rule did not re-fire: board passes match (item, hq, retainer),
+    // while bag passes (Recon/Hawk) heal inventory-scoped flags across retainers.
+    // Skipped, Banned, refused cached posts, and crashed passes did not evaluate the item
+    // and therefore close nothing; see ListingAccounting.Evaluated.
     if (currentItem != null && currentItem.ItemId != 0
-        && ListingAccounting.Evaluated(result, cachedRefused))
+        && ListingAccounting.Evaluated(result, cachedRefused, ops.Crashed))
     {
       try
       {
+        var scope = isReconRun || isHawkRun
+          ? StandingMemory.FlagScope.Inventory
+          : StandingMemory.FlagScope.Board;
         GilStorage.SelfHealStandingFlags(currentItem.ItemId, currentItem.IsHq,
-          currentItem.RetainerName, currentItem.RaisedFlagReasons);
+          currentItem.RetainerName, currentItem.RaisedFlagReasons, scope);
       }
       catch (Exception ex)
       {
@@ -168,7 +126,7 @@ internal static class PricingPassEnding
       }
     }
 
-    if (result != PricingResult.VendorSell)
-      Plugin.Ledger.IncrementProcessed();
+    if (ListingAccounting.EndingOwnsProcessedIncrement(result))
+      Plugin.RunLog.IncrementProcessed();
   }
 }

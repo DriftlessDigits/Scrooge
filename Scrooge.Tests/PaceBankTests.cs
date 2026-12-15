@@ -81,4 +81,27 @@ public class PaceBankTests
     Assert.Equal(1300f, update.Overall!.Value, 3);
     Assert.Null(update.Stage);
   }
+
+  [Theory]
+  [InlineData(0L)]
+  [InlineData(-500L)]
+  public void NonPositiveElapsedTimeTeachesNothingAndLeavesPriorUntouched(long elapsedMs)
+  {
+    const float prior = 4000f;
+    var stages = new Dictionary<string, float> { ["Pinch"] = prior };
+
+    var update = PaceBank.Record(
+      elapsedMs,
+      itemsProcessed: 10,
+      isGcRun: false,
+      isCofferRun: false,
+      stageKey: "Pinch",
+      overallPrior: prior,
+      stagePaces: stages);
+
+    Assert.False(update.Any);
+    Assert.Null(update.Overall);
+    Assert.Null(update.Stage);
+    Assert.Equal(prior, stages["Pinch"]);
+  }
 }

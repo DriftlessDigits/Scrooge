@@ -5,59 +5,77 @@ using System.Linq;
 namespace Scrooge;
 
 /// <summary>
-/// The full answer the pricing spine gives for one lane: the electorate that
+/// The full answer the pricing spine gives for one lane: the window that
 /// voted, the lane it built, the pace it read, and the decision it reached.
 /// Callers that only want the number read <see cref="Decision"/>; the receipt
-/// writer and the debug narration read the rest.
+/// writer reads the rest.
 /// </summary>
 internal readonly record struct LaneAnswer(
-  RegimeSegmentModel Segment,
+  IReadOnlyList<LaneSale> Window,
   LaneModel? Lane,
   double? Velocity,
   LaneDecision Decision);
 
 /// <summary>
-/// THE PRICING SPINE, MINUS THE GAME (extracted 08-02 for the listed-rows
-/// build). One composition, two callers: the live pinch (packet + captured
-/// board in hand) and the ledger's relist preview (banked tape + banked board
-/// snapshot). The steps and their order are the pipeline's, verbatim:
-/// quality-filter newest-first -> segment (A2: the electorate before the
-/// arithmetic) -> local lane -> community substitution when the local lane is
-/// too thin -> segment velocity (A5: one window, two readings) -> the
-/// cross-quality rail + the NQ premium rung operands -> Decide -> the Sarcenet
-/// clamp. Extracting it is what keeps the preview honest: a preview computed
-/// by a second, slightly different composition would drift, and a drifted
-/// preview is a contest nobody actually raised.
+/// The lane knobs as they stand at one read: the five settings the pinch and the
+/// banked composition both price under. <see cref="LaneEvaluation.Config"/> turns them
+/// into the <see cref="LaneConfig"/> the spine reads, once, for both callers.
+/// </summary>
+/// <param name="UpwardRepriceMultiplier">The dreamer line, as the knob stores it.</param>
+/// <param name="MinHistorySamples">The fewest sales a lane prices off.</param>
+/// <param name="HalfLifeDays">The item's sale-age half-life, already resolved for the item.</param>
+/// <param name="HqPremiumPercent">The HQ premium over the NQ going rate, in percent as the knob stores it (clamped to 0-100 here).</param>
+/// <param name="SeatBudget">How many seats the walk may step past.</param>
+internal readonly record struct LaneSettings(
+  float UpwardRepriceMultiplier, int MinHistorySamples, double HalfLifeDays, int HqPremiumPercent, int SeatBudget);
+
+/// <summary>What the lane's decision comes to at the write.</summary>
+internal enum AnchorOutcome
+{
+  /// <summary>The decision named no anchor: nothing is written here (the own-sales fallback may still price the item).</summary>
+  NoAnchor,
+  /// <summary>No lane anywhere: the decision held for thin history.</summary>
+  HeldThinHistory,
+  /// <summary>The anchor's write clears the floor: list at <see cref="AnchorVerdict.Price"/>.</summary>
+  Written,
+  /// <summary>The honest write is under the effective floor: no legal listing; <see cref="AnchorVerdict.Price"/> is the operand that lost.</summary>
+  BelowFloor,
+}
+
+/// <summary>The write for a decision's anchor: the outcome, and the price written or refused (0 when no price was made).</summary>
+internal readonly record struct AnchorVerdict(AnchorOutcome Outcome, int Price);
+
+/// <summary>
+/// Pure pricing spine composition shared by live pricing passes (captured board + sale
+/// tape) and banked relist previews (banked board snapshot + banked sale ring):
+/// 20-sale same-quality window, local lane, community fallback when local history is thin,
+/// window velocity (with fallback), optional cross-quality HQ conviction lane, optional
+/// NQ-plus-premium fallback, <see cref="LanePricing.Decide"/>, and local-clearing clamp
+/// for borrowed community anchors.
 ///
-/// <para>Pure - no game reads, no storage, no statics (the LanePricing mold,
-/// linked into Scrooge.Tests). Every input arrives as data; the callers own
-/// where the data came from and how fresh it is.</para>
+/// <para>Pure and Dalamud-free (linked into <c>Scrooge.Tests</c>); callers supply
+/// data and lazy provider delegates.</para>
 /// </summary>
 internal static class LaneEvaluation
 {
   /// <param name="localSales">The local ring for this item - both qualities, any order.</param>
   /// <param name="board">
-  /// The decision queue, own rows included (Decide excludes them itself). For an
-  /// NQ item this is the COMBINED physical board with each row's raw quality
-  /// flagged - one queue, the list a buyer actually walks (A12); for an HQ item
-  /// it stays HQ-only, because HQ-seeking buyers skip cheap NQ and that line is
-  /// theirs alone.
+  /// Decision queue including own rows (<see cref="LanePricing.Decide"/> filters own rows).
+  /// Combined quality for NQ items because buyers walk one physical queue, or HQ-only for
+  /// HQ items.
   /// </param>
   /// <param name="itemIsHq">
-  /// The quality of the ITEM being priced (A12) - the discriminator for which
-  /// board rows are cross-quality, and the gate on building the HQ conviction
-  /// lane. Distinct from <paramref name="hqPricing"/> on purpose: an HQ item
-  /// priced off its NQ lane (HQ toggle off) still faces no better quality.
+  /// Quality of the item being priced, used to flag cross-quality board rows and gate the
+  /// HQ conviction lane. Distinct from <paramref name="hqPricing"/> so an HQ item priced off
+  /// an NQ lane still treats HQ rows accurately.
   /// </param>
   /// <param name="communityProvider">
-  /// DC-scope settled sales, consulted ONLY when the local lane is too thin to
-  /// speak - a PROVIDER, not a list, so the caller's fetch-queueing side effect
-  /// fires exactly when the pipeline's always did: on need, never eagerly.
-  /// Null provider or null result = no community data; the lane stays local.
+  /// Lazy DC-scope settled sales provider invoked only when the local lane is too thin,
+  /// preserving on-demand fetch queuing. Null or null result keeps evaluation local.
   /// </param>
   /// <param name="fallbackVelocityProvider">
-  /// The pace when no LOCAL segment can report one: the packet's rate or the
-  /// almanac's, resolved by the caller - lazily, for the same reason.
+  /// Lazy pace provider (packet or community stats rate) consulted only when no local sale
+  /// window supplies velocity.
   /// </param>
   internal static LaneAnswer Evaluate(
     IReadOnlyList<LaneSale> localSales,
@@ -70,120 +88,162 @@ internal static class LaneEvaluation
     Func<double?>? fallbackVelocityProvider,
     long? currentPrice)
   {
-    // The electorate, before the arithmetic (A2): which of these sales still
-    // describe the market we are pricing into. Quality-matched and newest
-    // first - a regime is the newest RUN, so the segment walks backward from
-    // now. Sales outside the active segment are DEMOTED, not down-weighted;
-    // half-life keeps its unchanged job of smoothing within the segment (A6).
-    var laneSales = localSales.Where(s => s.IsHq == hqPricing)
-                              .OrderByDescending(s => s.Timestamp)
-                              .ToList();
-    var segment = RegimeSegment.Resolve(laneSales, cfg, now);
-    var lane = LanePricing.BuildLane(segment.Sales, hqPricing, cfg, now);
+    // Build local lane from the last twenty same-quality settled sales.
+    var window = LanePricing.Window(localSales, hqPricing);
+    var lane = LanePricing.BuildLane(window, hqPricing, cfg, now);
 
-    // Community fallback (lane design call #6): when the LOCAL lane is too thin
-    // to price, consult DC-scope SALE history as a labeled community lane
-    // before holding. Foreign listings never price anything, ever.
+    // Substitute DC-scope community sale history only when the local lane is too thin.
     if (lane == null || lane.SampleCount < cfg.MinHistorySamples)
     {
       var communitySales = communityProvider?.Invoke();
       if (communitySales != null)
       {
-        var communityLane = LanePricing.BuildLane(communitySales, hqPricing, cfg, now, LaneSource.Community);
+        var communityLane = LanePricing.BuildLane(
+          LanePricing.Window(communitySales, hqPricing), hqPricing, cfg, now, LaneSource.Community);
         if (communityLane != null && communityLane.SampleCount >= cfg.MinHistorySamples)
           lane = communityLane;
       }
     }
 
-    // Velocity is a property of the ACTIVE SEGMENT (A5): one window, two
-    // readings, so the anchor and the pace can never disagree. The fallback
-    // rate survives only where there is no local segment to read.
+    // Derive velocity from the same local sale window when present; otherwise use fallback.
     var velocity = lane?.Source == LaneSource.Local
-      ? RegimeSegment.VelocityPerDay(segment.Sales)
+      ? LanePricing.VelocityPerDay(window)
       : null;
     velocity ??= fallbackVelocityProvider?.Invoke();
 
-    // The HQ conviction lane (A12): what the better quality itself demonstrably
-    // clears, so the walk can tell an honestly cheap HQ from an HQ crasher.
-    // The SAME electorate discipline as every other lane - segment first, then
-    // build - because a conviction is a receipt, and receipts get no weaker
-    // standard than prices. LOCAL sales only, deliberately: stepping over a
-    // better item takes "swagger and receipts" (Drift, 2026-08-05), and the
-    // community's receipts are hearsay for that job. No HQ tape, no conviction
-    // - the row stays a competitor and we price under it, which is the old
-    // cross-quality cap surviving as the fail-closed default.
+    // Build local-only HQ conviction lane for NQ pricing so cross-quality HQ rows are
+    // only stepped over when supported by local HQ settled sales (fail closed otherwise).
     LaneModel? hqLane = null;
     if (!itemIsHq)
-    {
-      var hqSales = localSales.Where(s => s.IsHq)
-                              .OrderByDescending(s => s.Timestamp)
-                              .ToList();
-      if (hqSales.Count > 0)
-      {
-        var hqSegment = RegimeSegment.Resolve(hqSales, cfg, now);
-        hqLane = LanePricing.BuildLane(hqSegment.Sales, isHq: true, cfg, now);
-      }
-    }
+      hqLane = LanePricing.BuildLane(LanePricing.Window(localSales, isHq: true), isHq: true, cfg, now);
 
-    // Rung 2 of the premium ladder (Phase 3b): the HQ side of an item with no
-    // HQ tape of its own prices off its own NQ tape plus the premium. The NQ
-    // operand runs the SAME electorate pipeline, just on the other quality -
-    // a borrowed number gets no weaker discipline than the item's own.
+    // When HQ pricing is active and HQ history is silent, supply local NQ band top for
+    // NQ-plus-premium pricing.
     long? nqBandTop = null;
     if (hqPricing && !LanePricing.CanSpeak(lane, cfg))
     {
-      var nqSales = localSales.Where(s => !s.IsHq)
-                              .OrderByDescending(s => s.Timestamp)
-                              .ToList();
-      var nqSegment = RegimeSegment.Resolve(nqSales, cfg, now);
-      var nqLane = LanePricing.BuildLane(nqSegment.Sales, isHq: false, cfg, now);
-      // A lane that speaks always carries a band (LanePricing.BuildLane reads it
-      // off the median's own walk), so the band top IS the NQ line.
+      var nqLane = LanePricing.BuildLane(LanePricing.Window(localSales, isHq: false), isHq: false, cfg, now);
       if (LanePricing.CanSpeak(nqLane, cfg))
         nqBandTop = (long)Math.Round(nqLane!.BandHigh);
     }
 
-    // A10: the board is the operand and the tape is the witness.
     var decision = LanePricing.Decide(board, lane, velocity, cfg,
       currentPrice, hqLane, nqBandTop, itemIsHq);
 
-    // The Sarcenet clamp (Phase 3b): a borrowed answer may never price above
-    // everything that has actually cleared HERE.
+    // Clamp borrowed community anchors against the highest local settled sale of the target quality.
     long maxLocalSettled = 0;
     foreach (var s in localSales)
       if (s.IsHq == hqPricing && s.UnitPrice > maxLocalSettled)
         maxLocalSettled = s.UnitPrice;
     decision = LanePricing.ClampToLocalClearing(decision, lane?.Source, maxLocalSettled);
 
-    return new LaneAnswer(segment, lane, velocity, decision);
+    return new LaneAnswer(window, lane, velocity, decision);
   }
 
   /// <summary>
-  /// The honest relist NUMBER for a listed row's List cell (walk ruling 3,
-  /// 08-02): what the spine would write today, or null when no honest List
-  /// exit exists - a hold, or a number the floors refuse (refusing to price
-  /// crasher-chasing is A10's personality; the cell draws a DASH).
-  ///
-  /// <para>An anchor that is a listing to undercut previews as one gil under
-  /// it. The live pinch applies the configured undercut mode at the door; a
-  /// preview that reproduced the mode (including the humanized roll) would be
-  /// claiming a precision the door does not owe it. One gil under is the
-  /// strictest honest reading of "in front of that row".</para>
+  /// THE BANKED COMPOSITION'S PURE HALF: the spine over the banked ring and the banked
+  /// board snapshot, judged at <paramref name="clock"/>'s wall time. Overload defaulting
+  /// <c>hqPricing</c> to <paramref name="isHq"/> for callers that do not pass the HQ toggle.
   /// </summary>
-  /// <param name="floor">
-  /// THE ONE FLOOR LAW (ruled 2026-08-21), pre-resolved by the caller. The preview
-  /// asks the pinch's own question - does the honest ask clear
-  /// <c>max(minimum, mode floor)</c> - so a cell can never show a relist target the
-  /// pinch would then refuse.
-  /// </param>
+  internal static LaneAnswer EvaluateBanked(
+    IClock clock,
+    IReadOnlyList<SaleHistorySchema.BankedSale> salesRaw,
+    IReadOnlyList<MarketEvents.BoardListing> snapshot,
+    bool isHq,
+    LaneConfig cfg,
+    Func<IReadOnlyList<LaneSale>?>? communityProvider,
+    Func<double?>? fallbackVelocityProvider,
+    long? currentAsk)
+    => EvaluateBanked(clock, salesRaw, snapshot, isHq, hqPricing: isHq, cfg,
+      communityProvider, fallbackVelocityProvider, currentAsk);
+
+  /// <summary>
+  /// Pure banked composition with explicit <paramref name="hqPricing"/> parity: the board
+  /// stays combined unless <paramref name="hqPricing"/> is true, matching live pricing
+  /// (<c>settings.HqPricing &amp;&amp; isHq</c>).
+  /// </summary>
+  internal static LaneAnswer EvaluateBanked(
+    IClock clock,
+    IReadOnlyList<SaleHistorySchema.BankedSale> salesRaw,
+    IReadOnlyList<MarketEvents.BoardListing> snapshot,
+    bool isHq,
+    bool hqPricing,
+    LaneConfig cfg,
+    Func<IReadOnlyList<LaneSale>?>? communityProvider,
+    Func<double?>? fallbackVelocityProvider,
+    long? currentAsk)
+  {
+    var sales = salesRaw.Select(r => new LaneSale(r.UnitPrice, r.SaleTime, r.IsHq)).ToList();
+    var board = LaneListing.From(snapshot, hqPricing);
+
+    return Evaluate(
+      sales, board, itemIsHq: isHq, hqPricing: hqPricing, cfg, clock.UnixSeconds(),
+      communityProvider, fallbackVelocityProvider, currentAsk);
+  }
+
+  /// <summary>
+  /// Honest relist preview price for the Listed tab's List cell, or null when the spine
+  /// holds or the effective floor refuses the ask. Previews a listing anchor as 1 gil below
+  /// the target row without applying live undercut randomization.
+  /// </summary>
+  /// <param name="floor">Pre-resolved effective floor (<c>max(minimum, mode floor)</c>) matching live pricing.</param>
   internal static long? HonestRelist(in LaneDecision decision, EffectiveFloor floor)
+    => HonestAsk(decision) is long price && !floor.Refuses(price) ? price : null;
+
+  /// <summary>
+  /// The honest ask BEFORE the floor: one gil under a listing anchor (or a
+  /// cross-quality row, floored at 1 gil), the lane's own line otherwise; null on
+  /// a hold. The write (<see cref="ListWrite"/>) carries this so the router can ask
+  /// the floor question itself, with the floor it already resolved - the relist
+  /// preview above asks it here instead.
+  /// </summary>
+  internal static long? HonestAsk(in LaneDecision decision)
   {
     if (decision.Anchor is not long anchor || anchor <= 0)
       return null;
-    var price = decision.AnchorIsListing || decision.CrossQualityCapped
-      ? anchor - 1
+    return decision.AnchorIsListing || decision.CrossQualityCapped
+      ? LanePricing.StepUnder(anchor)
       : anchor;
-    if (price < 1) return null;
-    return floor.Refuses(price) ? null : price;
+  }
+
+  /// <summary>
+  /// The <see cref="LaneConfig"/> the spine prices under, from the lane knobs as they
+  /// stand. The pinch (<c>ItemPricingPipeline</c>) and the banked composition's caller
+  /// (<c>BoardCache.EvaluateBanked</c>) both build theirs here, so the two can never
+  /// read the knobs two ways.
+  /// </summary>
+  internal static LaneConfig Config(LaneSettings settings) => new()
+  {
+    DreamerMult = settings.UpwardRepriceMultiplier,
+    MinHistorySamples = settings.MinHistorySamples,
+    HalfLifeDays = settings.HalfLifeDays,
+    HqPremiumPct = Math.Clamp(settings.HqPremiumPercent, 0, 100) / 100.0,
+    SeatBudget = settings.SeatBudget,
+  };
+
+  /// <summary>
+  /// Applies the undercut delegate (for listing anchors) and effective floor check to a
+  /// <see cref="LaneDecision"/>. Returns <see cref="AnchorOutcome.HeldThinHistory"/> or
+  /// <see cref="AnchorOutcome.NoAnchor"/> without calling <paramref name="floor"/>;
+  /// cross-quality anchors force strictly-under pricing so NQ never matches a better HQ row.
+  /// </summary>
+  /// <param name="decision">The spine's decision.</param>
+  /// <param name="undercutListing">The undercut write for a foreign listing: (anchor price, cross-quality) to the written price.</param>
+  /// <param name="floor">The effective floor, read when the write needs it.</param>
+  internal static AnchorVerdict WriteAnchor(LaneDecision decision, Func<int, bool, int> undercutListing, Func<EffectiveFloor> floor)
+  {
+    if (decision.Outcome == LaneOutcome.HeldThinHistory)
+      return new AnchorVerdict(AnchorOutcome.HeldThinHistory, 0);
+    if (decision.Anchor is not long anchor)
+      return new AnchorVerdict(AnchorOutcome.NoAnchor, 0);
+
+    var anchorInt = (int)Math.Min(anchor, int.MaxValue);
+    var price = decision.AnchorIsListing
+      ? undercutListing(anchorInt, decision.CrossQualityCapped)
+      : anchorInt;
+
+    return floor().Refuses(price)
+      ? new AnchorVerdict(AnchorOutcome.BelowFloor, price)
+      : new AnchorVerdict(AnchorOutcome.Written, price);
   }
 }

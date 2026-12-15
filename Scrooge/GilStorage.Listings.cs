@@ -32,7 +32,7 @@ internal static partial class GilStorage
   }
 
   /// <summary>
-  /// Inserts or replaces a listing. All columns must be specified —
+  /// Inserts or replaces a listing. All columns must be specified -
   /// INSERT OR REPLACE deletes the old row first, so missing columns
   /// would get default values instead of the old data.
   /// </summary>
@@ -67,7 +67,7 @@ internal static partial class GilStorage
       WHERE retainer_name = @ret AND item_id = @iid",
       _connection);
     cmd.Parameters.AddWithValue("@price", newPrice);
-    cmd.Parameters.AddWithValue("@now", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+    cmd.Parameters.AddWithValue("@now", Plugin.Clock.UnixSeconds());
     cmd.Parameters.AddWithValue("@ret", retainerName);
     cmd.Parameters.AddWithValue("@iid", (long)itemId);
     cmd.ExecuteNonQuery();
@@ -75,7 +75,7 @@ internal static partial class GilStorage
 
   /// <summary>
   /// Deletes all listings for a retainer. Called BEFORE UpsertListing
-  /// calls in SnapshotListings — the upserts re-insert current items.
+  /// calls in SnapshotListings - the upserts re-insert current items.
   /// first_seen is preserved because SnapshotListings reads it via
   /// GetFirstSeen() before this delete runs.
   /// </summary>
@@ -91,7 +91,7 @@ internal static partial class GilStorage
   /// <summary>
   /// Gets the last sale for each (item, quality) ever sold via retainer.
   /// Reads from the last_sale_prices table (survives transaction pruning).
-  /// SoldAfterDays is how long the listing sat before selling — null for
+  /// SoldAfterDays is how long the listing sat before selling - null for
   /// sales reconciled before V13 started capturing it.
   /// </summary>
   internal static Dictionary<(uint ItemId, bool IsHq), (int Price, long Timestamp, int? SoldAfterDays)> GetLastSalePrices()
@@ -109,7 +109,7 @@ internal static partial class GilStorage
 
   /// <summary>
   /// Last sale price for one item at one quality, or null when that variant
-  /// has never sold via retainer. NQ and HQ are separate evidence — an NQ
+  /// has never sold via retainer. NQ and HQ are separate evidence - an NQ
   /// sale says nothing about the HQ price.
   /// </summary>
   internal static int? GetLastSalePrice(uint itemId, bool isHq)
@@ -142,7 +142,7 @@ internal static partial class GilStorage
   /// <summary>
   /// Upserts the last sale price for an item variant. Called on every retainer
   /// sale. soldAfterDays (listing sit time, when known) only overwrites when
-  /// provided — a sale without sit-time evidence keeps the previous value.
+  /// provided - a sale without sit-time evidence keeps the previous value.
   /// </summary>
   internal static void UpsertLastSalePrice(uint itemId, bool isHq, int unitPrice, long timestamp, int? soldAfterDays = null)
   {
@@ -162,7 +162,7 @@ internal static partial class GilStorage
   }
 
   /// <summary>
-  /// first_seen per (item, quality) currently listed on a retainer — oldest
+  /// first_seen per (item, quality) currently listed on a retainer - oldest
   /// wins when the same variant is listed in multiple slots. Read by
   /// GilTracker.SnapshotListings BEFORE the delete/re-insert so disappeared
   /// (= likely sold) listings can carry their sit time to sale reconciliation.

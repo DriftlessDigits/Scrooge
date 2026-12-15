@@ -21,8 +21,8 @@ internal static partial class GilStorage
   ///
   /// <para>The stamp is nullable on purpose: a capture must never be lost to a
   /// failed sheet or struct read, so an unstamped call writes NULLs and the row
-  /// still counts as a venture. Token arithmetic reads stamped rows only, and pre-V42
-  /// history is never imputed (ruled 08-15).</para>
+  /// still counts as a venture. Token arithmetic reads stamped rows only; pre-V42
+  /// history is never imputed.</para>
   /// </summary>
   internal static void InsertVentureReturn(long capturedAt, string retainerName,
       uint itemId, int quantity, bool isHq,
@@ -46,7 +46,7 @@ internal static partial class GilStorage
 
   /// <summary>
   /// Venture returns captured in the last N days, newest first. The three V42
-  /// stamp columns ride along nullable — NULL is "captured before the stamp
+  /// stamp columns ride along nullable - NULL is "captured before the stamp
   /// existed, or the stamp read failed", and callers must not fill it in.
   /// </summary>
   internal static List<(long CapturedAt, string Retainer, uint ItemId, int Quantity, bool IsHq,
@@ -54,7 +54,7 @@ internal static partial class GilStorage
       GetVentureReturns(int sinceDays)
   {
     var rows = new List<(long, string, uint, int, bool, uint?, int?, string?)>();
-    var cutoff = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - sinceDays * 86400L;
+    var cutoff = Durations.DaysAgo(Plugin.Clock.UnixSeconds(), sinceDays);
     using var cmd = new SqliteCommand(
       @"SELECT captured_at, retainer_name, item_id, quantity, is_hq,
                venture_id, venture_cost, venture_category
@@ -94,18 +94,13 @@ internal static partial class GilStorage
   }
 
   /// <summary>
-  /// Coffer pulls captured in the last N days, newest first (V43).
-  ///
-  /// <para>Deliberately unread in 3.0 - the window reader ships with the writer so
-  /// the table is whole, but nothing values or advises off it until the data has
-  /// baked (ruled 08-15). It exists here rather than being added later so a 3.1
-  /// reader inherits a shape that was pinned the day the rows started arriving.</para>
+  /// Coffer pulls captured in the last <paramref name="sinceDays"/> days, newest first (V43).
   /// </summary>
   internal static List<(long OpenedAt, uint ContainerItemId, uint PulledItemId, int Quantity, bool IsHq, long? KeptAt)>
       GetCofferPulls(int sinceDays)
   {
     var rows = new List<(long, uint, uint, int, bool, long?)>();
-    var cutoff = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - sinceDays * 86400L;
+    var cutoff = Durations.DaysAgo(Plugin.Clock.UnixSeconds(), sinceDays);
     using var cmd = new SqliteCommand(
       @"SELECT opened_at, container_item_id, pulled_item_id, quantity, is_hq, kept_at
         FROM coffer_pulls WHERE opened_at >= @cutoff
@@ -127,7 +122,7 @@ internal static partial class GilStorage
   /// </summary>
   internal static ((long Ts, int Tokens) First, (long Ts, int Tokens) Last)? GetVentureTokenSpan(int sinceDays)
   {
-    var cutoff = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - sinceDays * 86400L;
+    var cutoff = Durations.DaysAgo(Plugin.Clock.UnixSeconds(), sinceDays);
     using var cmd = new SqliteCommand(
       @"SELECT timestamp, venture_tokens FROM gil_snapshots
         WHERE venture_tokens IS NOT NULL AND timestamp >= @cutoff
@@ -159,8 +154,8 @@ internal static partial class GilStorage
   /// </summary>
   internal static int? MeasureWeeklyVentureBurn()
   {
-    var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-    var weekAgo = now - 7 * 86400;
+    var now = Plugin.Clock.UnixSeconds();
+    var weekAgo = Durations.DaysAgo(now, 7);
 
     // The bracket seed: the counter at the last look AT OR BEFORE the window
     // opened. See VentureBurn - without it, a quiet morning at the window's
@@ -190,5 +185,18 @@ internal static partial class GilStorage
       rows.Add((reader.GetInt64(0), reader.GetInt32(1)));
 
     return VentureBurn.Measure(seed, rows, now, weekAgo);
+  }
+
+  /// <summary>Most recent venture-token stock and timestamp recorded in gil_snapshots, or null when unavailable.</summary>
+  internal static (int Tokens, long Timestamp)? GetLatestVentureTokens()
+  {
+    if (!StorageAvailable) return null;
+    using var cmd = new SqliteCommand(
+      @"SELECT venture_tokens, timestamp FROM gil_snapshots
+        WHERE venture_tokens IS NOT NULL
+        ORDER BY timestamp DESC LIMIT 1",
+      _connection);
+    using var reader = cmd.ExecuteReader();
+    return reader.Read() ? (reader.GetInt32(0), reader.GetInt64(1)) : null;
   }
 }

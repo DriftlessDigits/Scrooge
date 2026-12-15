@@ -6,55 +6,44 @@ using System.Linq;
 namespace Scrooge;
 
 /// <summary>
-/// Decision memory for triage flags — the pure core (RoutingRules/LanePricing
-/// mold: no game reads, no storage, no statics, linked into Scrooge.Tests).
+/// Decision memory for triage flags - pure core (no game reads, no storage, no
+/// statics; linked into Scrooge.Tests).
 ///
 /// Two jobs, one lifecycle:
 ///
 /// 1. SELF-HEAL. A held flag is a question awaiting the player's judgment. When
 ///    a later run processes the same (item, retainer) and the rule that raised
-///    the flag does NOT fire again, the condition is resolved — the flag closes
+///    the flag does NOT fire again, the condition is resolved - the flag closes
 ///    itself. The triage inbox shows only live problems; a flag's timestamp
-///    means "last confirmed," never "first seen and never revisited." Dead-
-///    producer reasons (upward_held / outlier_warn, whose code left with the
-///    lane rewrite) are never re-raised by anything, so a processing pass over
-///    their item always rounds them.
+///    means "last confirmed," never "first seen and never revisited." Legacy
+///    dead-producer reasons (upward_held / outlier_warn) are never re-raised,
+///    so processing their item always closes them.
 ///
-/// 2. EVIDENCE KEY. A player's decision is evidence, and evidence-unchanged
+/// 2. EVIDENCE KEY. A player's decision is evidence, and unchanged evidence
 ///    means never re-ask. A held flag carries a snapshot of the world it was
 ///    raised against (the standing listing, the sale count, the newest sale,
 ///    the cheapest competitor). Re-flagging compares the live snapshot to the
-///    stored one and only churns the row when the world actually moved — a
+///    stored one and only churns the row when the world actually moved - a
 ///    silent no-op otherwise, so a stuck-thin item does not reset its "held
 ///    since" clock every pinch.
 /// </summary>
 internal static class StandingMemory
 {
   /// <summary>
-  /// Flag reasons whose producer code was deleted in the lane rewrite (branch
-  /// 1). Nothing raises these anymore, so any open one is stale by definition —
-  /// the self-heal round closes it the moment its item is processed, and the
-  /// V17 migration one-shots the strays whose item never gets pinched again.
+  /// Retired flag reasons no longer emitted by live pricing. Open rows close on
+  /// the next item pass via self-heal (legacy database rows are closed during schema migration).
   /// </summary>
   internal static readonly IReadOnlySet<string> DeadReasons =
     new HashSet<string>(StringComparer.Ordinal) { "upward_held", "outlier_warn" };
 
   /// <summary>
-  /// Flag classes the PINCH PASS DOES NOT OWN - raised elsewhere (the Ledger's
-  /// standing-lane scorer), against evidence a pricing pass never looks at.
+  /// Flag reasons owned outside the pinch pass (e.g. the Ledger's standing-lane
+  /// scorer) against evidence pinch never evaluates.
   ///
-  /// <para>Self-heal's contract is "this pass re-evaluated the rule and it did
-  /// not fire, so the condition resolved". A pass that never asks the question
-  /// has not answered it, and closing on that silence would delete a live flag
-  /// the moment its item was pinched - which is every flag of this class, within
-  /// one run of being raised.</para>
-  ///
-  /// <para>The exemption is only half a contract, and the other half is not
-  /// optional: THE RAISER MUST CLOSE ITS OWN, or this list is just a licence to
-  /// mint immortal flags (see V36, and the migration it cost to bury them). For
-  /// melt_beats_ask that half lives in <see cref="BoardListings.MeltContestsToClose"/>,
-  /// run over the whole standing book every time the ledger refreshes. Nothing
-  /// belongs on this list until its closer exists.</para>
+  /// <para>Because pinch never checks these rules, pinch silence is not resolution;
+  /// omitting them from pinch self-heal prevents prematurely closing live flags.
+  /// Each foreign reason requires its own closer (for <c>melt_beats_ask</c>,
+  /// <see cref="BoardListings.MeltContestsToClose"/> runs on every ledger refresh).</para>
   /// </summary>
   internal static readonly IReadOnlySet<string> ForeignReasons =
     new HashSet<string>(StringComparer.Ordinal) { BoardListings.MeltBeatsAskReason };
@@ -66,8 +55,8 @@ internal static class StandingMemory
   /// <summary>
   /// Given every open flag on one (item, retainer) and the set of reasons that
   /// actually fired this pass, returns the ids to close. A flag survives only
-  /// when its rule re-fired; everything else — resolved live reasons and dead-
-  /// producer reasons alike — heals. Pure: the caller supplies the rows and
+  /// when its rule re-fired; everything else - resolved live reasons and dead-
+  /// producer reasons alike - heals. Pure: the caller supplies the rows and
   /// performs the close, so the decision stays testable without storage.
   ///
   /// <para>Except <see cref="ForeignReasons"/>: silence is only evidence of
@@ -90,14 +79,14 @@ internal static class StandingMemory
 
   /// <summary>
   /// The world a held decision was made against. Serialized onto the flag row
-  /// so the next pass can ask "did anything change?" — the four cases (manual
+  /// so the next pass can ask "did anything change?" - the four cases (manual
   /// price, undercut, new sales, nothing) all read out of these four numbers.
   /// </summary>
   internal readonly record struct EvidenceSnapshot(
-    long ListingPrice,       // the standing anchor — our live listing IS the decision record
+    long ListingPrice,       // the standing anchor - our live listing IS the decision record
     int SaleCount,           // history depth the hold was judged against
     long LatestSaleUnix,     // newest settled sale seen (0 = none)
-    long CheapestCompetitor) // cheapest foreign board listing (0 = none) — the undercut probe
+    long CheapestCompetitor) // cheapest foreign board listing (0 = none) - the undercut probe
   {
     /// <summary>
     /// Compact, stable, diffable serialization for the evidence column
@@ -131,30 +120,29 @@ internal static class StandingMemory
   /// <summary>How the world moved between a stored snapshot and the live one.</summary>
   internal enum EvidenceChange
   {
-    /// <summary>Every field identical — the same unanswered question. Silent.</summary>
+    /// <summary>Every field identical - the same unanswered question. Silent.</summary>
     Unchanged,
-    /// <summary>Only the listing moved: the player set a price. That live listing IS the decision record — don't re-ask.</summary>
+    /// <summary>Only the listing moved: the player set a price. That live listing IS the decision record - don't re-ask.</summary>
     ManualPrice,
-    /// <summary>A competitor undercut since the decision. Ordinary lane pinch follows it (guards extremes) — no new flag.</summary>
+    /// <summary>A competitor undercut since the decision. Ordinary lane pinch follows it (guards extremes) - no new flag.</summary>
     Undercut,
-    /// <summary>History grew past MinHistorySamples: the lane can price it normally now — no hold, no flag.</summary>
+    /// <summary>History grew past MinHistorySamples: the lane can price it normally now - no hold, no flag.</summary>
     NewSalesResolved,
     /// <summary>New sales arrived but the lane is still thin: the evidence moved, so re-ask (the world changed).</summary>
     NewSalesContradict,
   }
 
   /// <summary>
-  /// Classifies the move from a prior snapshot to the current one, exactly the
-  /// four cases the decision-memory spec names (plus "nothing changed"). The
-  /// order is deliberate: new sales are the loudest signal (history is the
-  /// model), then a fresh undercut, then a bare manual reprice, then silence.
+  /// Classifies the change from a prior snapshot to the current one. New sales
+  /// take precedence (history is the model), followed by a fresh undercut, then a
+  /// manual reprice, and otherwise unchanged.
   /// </summary>
   internal static EvidenceChange Classify(EvidenceSnapshot prior, EvidenceSnapshot current, int minHistorySamples)
   {
     if (current == prior)
       return EvidenceChange.Unchanged;
 
-    // History grew — a new settled sale, or the sample count climbed. This is
+    // History grew - a new settled sale, or the sample count climbed. This is
     // the strongest evidence, so it's judged first: enough samples to price
     // means the lane takes over (no flag); still thin means the world moved
     // under a still-open question, so re-ask.
@@ -174,36 +162,32 @@ internal static class StandingMemory
       return EvidenceChange.Undercut;
 
     // Nothing but the listing moved: the player repriced by hand. The live
-    // listing is the standing anchor now — the decision is recorded, don't nag.
+    // listing is the standing anchor now - the decision is recorded, don't nag.
     if (current.ListingPrice != prior.ListingPrice)
       return EvidenceChange.ManualPrice;
 
     // Something moved that none of the above name (e.g. a competitor cleared
-    // out, or the listing dropped to 0). Nothing actionable changed — silent.
+    // out, or the listing dropped to 0). Nothing actionable changed - silent.
     return EvidenceChange.Unchanged;
   }
 
   /// <summary>What UpsertStandingFlag should do with an evidence-keyed flag.</summary>
   internal enum FlagAction
   {
-    /// <summary>No open flag yet for this key — write a fresh one.</summary>
+    /// <summary>No open flag yet for this key - write a fresh one.</summary>
     Insert,
-    /// <summary>Evidence unchanged (or only the standing decision moved) — leave the row untouched.</summary>
+    /// <summary>Evidence unchanged (or only the standing decision moved) - leave the row untouched.</summary>
     Silent,
-    /// <summary>The world moved under an open question — refresh detail/prices/evidence and re-stamp "confirmed".</summary>
+    /// <summary>The world moved under an open question - refresh detail/prices/evidence and re-stamp "confirmed".</summary>
     Refresh,
   }
 
   /// <summary>
-  /// The upsert gate for an evidence-keyed flag. Null stored evidence means no
-  /// open row exists → Insert. A non-null but unparseable value (pre-V17 legacy
-  /// rows carry '', corruption is conceivable) means an open row EXISTS without
-  /// a usable snapshot → Refresh, adopting that row and stamping evidence into
-  /// it. Insert here would file the same question twice (the 07-16 soak found
-  /// exactly those duplicate pairs). Otherwise the change kind decides: only a
-  /// genuinely moved world (new sales) re-asks; a manual reprice or an
-  /// unchanged world stays silent so the "held since" clock and the inbox stay
-  /// honest.
+  /// Upsert decision for an evidence-keyed flag. Null stored evidence means no
+  /// open row exists (Insert). A non-null unparseable value (empty legacy row or
+  /// corrupt snapshot) refreshes the existing row in place rather than inserting a
+  /// duplicate. Otherwise only new sales refresh; unchanged worlds, manual reprices,
+  /// and undercuts stay silent.
   /// </summary>
   internal static FlagAction DecideUpsert(string? storedEvidence, EvidenceSnapshot current, int minHistorySamples)
   {
@@ -218,32 +202,27 @@ internal static class StandingMemory
     {
       EvidenceChange.NewSalesResolved => FlagAction.Refresh,
       EvidenceChange.NewSalesContradict => FlagAction.Refresh,
-      _ => FlagAction.Silent, // Unchanged, ManualPrice, Undercut — the question is unchanged
+      _ => FlagAction.Silent, // Unchanged, ManualPrice, Undercut - the question is unchanged
     };
   }
 
   /// <summary>
-  /// The per-item no-op guard for triage batch chains: a step runs only when the
-  /// item still carries a real queued action and has not marked itself Skipped
-  /// (sold since flagging). QueuedAction is a CONTRACT - every path that queues an
-  /// item for chain execution must stamp its action, or the whole chain silently
-  /// no-ops step by step (the 2026-07-18 batch-reprice regression: vendor/pull
-  /// stamped it, reprice never did, and four reprices "completed" without ever
-  /// touching a price).
+  /// Per-item no-op guard for triage batch chains: steps only run when the item
+  /// carries a queued action and has not been marked Skipped. Every queuing path must
+  /// stamp <c>QueuedAction</c> so the chain executes rather than skipping silently.
   /// </summary>
   internal static bool ItemSkipped(StandingAction queuedAction, PricingResult result)
     => queuedAction == StandingAction.None || result == PricingResult.Skipped;
 
   // =========================================================================
-  // Zombie flag heal (M4)
+  // Stale-flag cleanup
   // =========================================================================
 
   /// <summary>
-  /// The container a lane_held flag points at - and therefore the run type that can
-  /// prove its item absent. A pinch observes the market BOARD (the retainer's live
-  /// listings); a Hawk run observes the retainer's sell INVENTORY (unlisted items a
-  /// pinch never sees). <see cref="Unknown"/> is a pre-M4 flag whose container was
-  /// never recorded: absence is unprovable, so it is never zombie-closed.
+  /// Container scope a <c>lane_held</c> flag belongs to. Pinch observes live market
+  /// listings (<see cref="Board"/>); Hawk runs observe unlisted sell-list inventory
+  /// (<see cref="Inventory"/>). Legacy flags without recorded scope (<see cref="Unknown"/>)
+  /// never auto-close as gone because absence cannot be proved.
   /// </summary>
   internal enum FlagScope { Unknown, Board, Inventory }
 
@@ -263,21 +242,32 @@ internal static class StandingMemory
     _ => "",
   };
 
-  /// <summary>An open lane_held flag as the zombie round sees it.</summary>
+  /// <summary>
+  /// Whether an open flag represents a standing listing currently on the market on its
+  /// retainer. Inventory-scoped bag holds never surface as standing listings; board and
+  /// legacy flags surface only while that (item, HQ, retainer) lane is present in the
+  /// standing book (when a retainer scan exists).
+  /// </summary>
+  internal static bool IsStandingBoardFlag(string? scope, bool hasRetainerScan, bool listedOnRetainer)
+  {
+    if (ParseScope(scope) == FlagScope.Inventory)
+      return false;
+
+    return !hasRetainerScan || listedOnRetainer;
+  }
+
+  /// <summary>An open lane_held flag checked during stale-flag cleanup.</summary>
   internal readonly record struct ZombieFlagRow(long Id, uint ItemId, FlagScope Scope);
 
   /// <summary>
-  /// Whether a run may close ONE open lane_held flag as item_gone. The rule fails
-  /// toward OPEN flags at every branch - it closes only when the run genuinely
-  /// observed the flag's own container and the item was absent from it:
+  /// Whether a run may close one open <c>lane_held</c> flag as <c>item_gone</c>.
+  /// Fails toward keeping flags open and closes only when the run observed the
+  /// flag's own container and the item was absent:
   ///
-  /// - Unknown scope → leave open. A pre-M4 flag's container is unprovable.
-  /// - Run walked a different container than the flag points at → leave open. This
-  ///   is the Molybdenum trap: a pinch (board) run must never close an inventory
-  ///   flag for an unlisted item it structurally cannot see.
-  /// - Item still present in what the run observed → leave open. It was merely
-  ///   skipped (mannequin/bound/banned) or re-held, not gone.
-  /// - Otherwise → close as item_gone.
+  /// - Unknown scope -> leave open (container unprovable).
+  /// - Scope mismatch -> leave open (a pinch board run cannot observe unlisted inventory flags).
+  /// - Item present -> leave open (skipped or re-held, not gone).
+  /// - Otherwise -> close as <c>item_gone</c>.
   /// </summary>
   internal static bool ShouldCloseAsItemGone(FlagScope runScope, FlagScope flagScope, bool itemObservedPresent)
   {
@@ -288,7 +278,7 @@ internal static class StandingMemory
   }
 
   /// <summary>
-  /// The batch zombie round (pure/tested; the storage layer reads rows and stamps the
+  /// Batch stale-flag cleanup (pure/tested; the storage layer reads rows and stamps the
   /// closes). Given the container this run walked and the set of item ids it actually
   /// observed in that container, returns the ids of open lane_held flags to close as
   /// item_gone. A flag pointing at a container this run did not walk, or whose item was

@@ -1,16 +1,15 @@
 using ECommons.DalamudServices;
 using FFXIVClientStructs.FFXIV.Client.Game;
-using FFXIVClientStructs.FFXIV.Client.UI.Agent;
-using FFXIVClientStructs.FFXIV.Client.UI.Misc;
 using Lumina.Excel.Sheets;
 using System.Collections.Generic;
 
 namespace Scrooge;
 
 /// <summary>
-/// Snapshots the items currently visible in AgentSalvage.ItemList into a list
+/// Snapshots the items currently visible in the desynthesis agent's list into a list
 /// of <see cref="DesynthItem"/>, cross-referenced with inventory state and
-/// gearset membership.
+/// gearset membership - all of it the Viewer's answers (<see cref="IGame.Salvage"/>,
+/// <see cref="IGame.Bag"/>, <see cref="IGame.GearsetItemIds"/>).
 ///
 /// Read-only. No mutations to game state.
 /// </summary>
@@ -31,39 +30,30 @@ internal static class DesynthInventoryScanner
   };
 
   /// <summary>
-  /// Scans current desynth state. Returns an empty list if AgentSalvage is null
+  /// Scans current desynth state. Returns an empty list if the agent is unreadable
   /// or has no items. Caller is responsible for any UI refresh logic.
   /// </summary>
-  internal static unsafe List<DesynthItem> Scan()
+  internal static List<DesynthItem> Scan()
   {
     var result = new List<DesynthItem>();
 
-    var agent = AgentSalvage.Instance();
-    if (agent == null) return result;
+    if (Plugin.Game.Salvage is not { } salvage) return result;
 
     // Snapshot of gearset item ids (HQ-aware: stored as itemId+1M for HQ)
     var gearsetIds = SnapshotGearsetItemIds();
 
     var itemSheet = Svc.Data.GetExcelSheet<Item>();
-    var im = InventoryManager.Instance();
-    if (im == null) return result;
 
-    int count = (int)agent->ItemCount;
-    for (int i = 0; i < count; i++)
+    // SalvageListItem.ItemId is a game-internal ID that doesn't map to the
+    // Lumina Item sheet directly (e.g. 60170 for "Augmented Crystarium
+    // Greatsword"). The door sources the canonical Item.RowId from the actual
+    // inventory slot each row points at; a row whose slot the game would not
+    // hand over (or an unreadable inventory) carries no item and is no row.
+    foreach (var row in salvage.Rows)
     {
-      var entry = agent->ItemList[i];
+      if (row.Item is not { ItemId: not 0 } slot) continue;
 
-      // SalvageListItem.ItemId is a game-internal ID that doesn't map to the
-      // Lumina Item sheet directly (e.g. 60170 for "Augmented Crystarium
-      // Greatsword"). Source the canonical Item.RowId from the actual
-      // InventoryItem at the slot the agent points to.
-      var slotContainer = im->GetInventoryContainer(entry.InventoryType);
-      if (slotContainer == null) continue;
-      var slot = slotContainer->GetInventorySlot((int)entry.InventorySlot);
-      if (slot == null || slot->ItemId == 0) continue;
-
-      if (BuildItem(slot, entry.InventoryType, (int)entry.InventorySlot,
-            itemSheet, gearsetIds, hidden: false) is { } item)
+      if (BuildItem(slot, itemSheet, gearsetIds, hidden: false) is { } item)
         result.Add(item);
     }
 
@@ -71,48 +61,33 @@ internal static class DesynthInventoryScanner
   }
 
   /// <summary>
-  /// The hidden half of the pile (decision walk, 2026-08-30): pile variants that
-  /// live in the bags but NOT in the salvage agent's current list - the window's
-  /// filter shows one category at a time, and melt-routed furniture hides outside
-  /// the default. Read straight from InventoryManager (bag containers only; melt
-  /// is bags-only), through the same builder as the visible scan, so protections,
-  /// the ban list, and the color law hold identically. Rows come back with
-  /// <see cref="DesynthItem.Hidden"/> set - the preview renders them checkable
-  /// and the run's category walk melts the checked ones.
+  /// Scans melt-routed pile variants sitting in bags outside the salvage agent's current
+  /// category filter. Uses the same builder and protections as the visible scan and marks
+  /// returned items with <see cref="DesynthItem.Hidden"/> so the category walk can melt
+  /// checked items after switching filters.
   /// </summary>
-  internal static unsafe List<DesynthItem> ScanHiddenPile(
+  internal static List<DesynthItem> ScanHiddenPile(
     HashSet<(uint ItemId, bool IsHq)> pile, List<DesynthItem> visible)
   {
     var result = new List<DesynthItem>();
     if (pile.Count == 0) return result;
 
-    var im = InventoryManager.Instance();
-    if (im == null) return result;
+    if (Plugin.Game.Bag is not { } bag) return result;
     var itemSheet = Svc.Data.GetExcelSheet<Item>();
     var gearsetIds = SnapshotGearsetItemIds();
 
-    var visibleSlots = new HashSet<(InventoryType, int)>();
+    var visibleSlots = new HashSet<(uint, int)>();
     foreach (var v in visible)
       visibleSlots.Add((v.Container, v.SlotIndex));
 
-    InventoryType[] bags =
-      [InventoryType.Inventory1, InventoryType.Inventory2,
-       InventoryType.Inventory3, InventoryType.Inventory4];
-    foreach (var bag in bags)
+    foreach (var slot in bag.Slots)
     {
-      var container = im->GetInventoryContainer(bag);
-      if (container == null) continue;
-      for (int s = 0; s < container->Size; s++)
-      {
-        var slot = container->GetInventorySlot(s);
-        if (slot == null || slot->ItemId == 0) continue;
-        if (visibleSlots.Contains((bag, s))) continue;
-        bool isHq = (slot->Flags & InventoryItem.ItemFlags.HighQuality) != 0;
-        if (!pile.Contains((slot->ItemId, isHq))) continue;
+      if (slot.ItemId == 0) continue;
+      if (visibleSlots.Contains((slot.Container, slot.Index))) continue;
+      if (!pile.Contains((slot.ItemId, slot.IsHq))) continue;
 
-        if (BuildItem(slot, bag, s, itemSheet, gearsetIds, hidden: true) is { } item)
-          result.Add(item);
-      }
+      if (BuildItem(slot, itemSheet, gearsetIds, hidden: true) is { } item)
+        result.Add(item);
     }
 
     return result;
@@ -122,47 +97,32 @@ internal static class DesynthInventoryScanner
   /// One inventory slot into one preview row - the shared half of both scans.
   /// Null = not a row (not in the Item sheet, or banned).
   /// </summary>
-  private static unsafe DesynthItem? BuildItem(InventoryItem* slot,
-    InventoryType container, int slotIndex,
-    Lumina.Excel.ExcelSheet<Item> itemSheet, HashSet<uint> gearsetIds, bool hidden)
+  private static DesynthItem? BuildItem(BagSlot slot,
+    Lumina.Excel.ExcelSheet<Item> itemSheet, IReadOnlySet<uint> gearsetIds, bool hidden)
   {
-    uint nqId = slot->ItemId;
-    bool isHq = (slot->Flags & InventoryItem.ItemFlags.HighQuality) != 0;
+    uint nqId = slot.ItemId;
+    bool isHq = slot.IsHq;
 
     // Some inventory entries (event items, collectables, special tokens)
-    // aren't in the regular Item sheet — skip rather than crash.
+    // aren't in the regular Item sheet - skip rather than crash.
     if (!itemSheet.HasRow(nqId)) return null;
     var luminaItem = itemSheet.GetRow(nqId);
 
-    // SB100 and equipped materia are skipped here as protections, but
-    // they're also gil opportunities — see "Materia harvest sibling" in
-    // the spec's Out-of-scope section. v1 protects only; a future
-    // sibling feature extracts.
-    //
-    // Spiritbond is stored as 0..10000 in SpiritbondOrCollectability.
-    // For non-collectable equipment this field IS spiritbond.
-    bool sb100 = slot->SpiritbondOrCollectability >= 10000;
-    bool hasMateria = false;
-    for (int m = 0; m < 5; m++)
-    {
-      if (slot->Materia[m] != 0) { hasMateria = true; break; }
-    }
+    // Spiritbond is stored as 0..10000; 100% spiritbond and attached materia protect the item.
+    bool sb100 = slot.Spiritbond >= 10000;
+    bool hasMateria = slot.HasMateria;
 
-    // Gearset check: by id+HQ. Conservative — flags both copies if you have
-    // two of the same item, even though only one is in a gearset.
-    uint gearsetKey = isHq ? nqId + 1_000_000u : nqId;
+    // Gearset check by id+HQ: conservative, flagging duplicate copies if one is in a gearset.
+    uint gearsetKey = ItemVariant.Encode(nqId, isHq);
     bool isInGearset = gearsetIds.Contains(gearsetKey);
 
-    // THE BAN LIST HOLDS HERE TOO (ruled 2026-08-23). "Leave it alone" covered
-    // listing, repricing, and the GC, but the salvage scan had no filter - a
-    // banned item was selectable and meltable, and Select All would take it.
-    // Same id+HQ key convention as the ban list itself.
+    // Enforce the ban list (id+HQ encoding) so banned items are never selectable for desynth.
     if (Plugin.Configuration.BannedItemIds.Contains(gearsetKey)) return null;
 
     byte classJob = (byte)luminaItem.ClassJobRepair.RowId;
     string abbrev = ClassJobAbbrev.TryGetValue(classJob, out var a) ? a : "ALL";
 
-    float playerLevel = GameSafe.GetDesynthLevel(classJob);
+    float playerLevel = Plugin.Game.DesynthLevel(classJob);
     int itemLevel = (int)luminaItem.LevelItem.RowId;
     var color = DesynthSkillup.Classify(playerLevel, itemLevel, GameSafe.MaxDesynthLevel());
 
@@ -177,7 +137,7 @@ internal static class DesynthInventoryScanner
     {
       ItemId = nqId,
       Name = luminaItem.Name.ToString(),
-      Quantity = slot->Quantity,
+      Quantity = slot.Quantity,
       IsHq = isHq,
       ClassJobId = classJob,
       ClassAbbrev = abbrev,
@@ -187,8 +147,8 @@ internal static class DesynthInventoryScanner
       IsSpiritbond100 = sb100,
       HasMateria = hasMateria,
       RequiresUntradableConfirm = requiresUntradableConfirm,
-      Container = container,
-      SlotIndex = slotIndex,
+      Container = slot.Container,
+      SlotIndex = slot.Index,
       Selected = false,
       Hidden = hidden,
     };
@@ -196,28 +156,14 @@ internal static class DesynthInventoryScanner
 
   /// <summary>
   /// Returns the set of (itemId+1M for HQ, itemId for NQ) ids referenced by
-  /// any saved gearset. Conservative match key — see scanner notes.
-  /// Shared with the routing window's protection scan.
+  /// any saved gearset, empty when the gearset module is unreadable (logs a warning).
+  /// Conservative match key; the router's bag batch reads the same answer through
+  /// <see cref="BagRouting.Variants"/>.
   /// </summary>
-  internal static unsafe HashSet<uint> SnapshotGearsetItemIds()
+  private static IReadOnlySet<uint> SnapshotGearsetItemIds()
   {
-    var ids = new HashSet<uint>();
-    var module = RaptureGearsetModule.Instance();
-    if (module == null) return ids;
-
-    for (int i = 0; i < 100; i++) // gearset count cap
-    {
-      var entry = module->GetGearset(i);
-      if (entry == null || !entry->Flags.HasFlag(RaptureGearsetModule.GearsetFlag.Exists))
-        continue;
-
-      foreach (var slot in entry->Items)
-      {
-        if (slot.ItemId == 0) continue;
-        ids.Add(slot.ItemId);
-      }
-    }
-
-    return ids;
+    if (Plugin.Game.GearsetItemIds is { } ids) return ids;
+    Svc.Log.Warning("[Melt] gearset module unreadable - this scan marks no row as in a gearset");
+    return new HashSet<uint>();
   }
 }

@@ -10,7 +10,7 @@ namespace Scrooge;
 ///
 /// <para>A receipt is written when the router rules; an override is written when the
 /// player disagrees with it. Keeping both means the router can be graded against the
-/// person using it instead of against itself. Pull intents are the queued half — a
+/// person using it instead of against itself. Pull intents are the queued half - a
 /// destination remembered until the item is actually pulled.</para>
 /// </summary>
 internal static partial class GilStorage
@@ -31,15 +31,13 @@ internal static partial class GilStorage
   /// and by the Ledger's bag and standing rows. Confirmations write here too -
   /// the read side is what separates agreement from disagreement.
   ///
-  /// <para>SINCE V46 the row also names the RECEIPT it ruled against
-  /// (<see cref="StandingReceiptId"/>). Nothing reads the link yet; it exists so
-  /// the 4.0 scoreboard can put a ruling and the four scores it was made over in
-  /// one sentence without joining on item and timestamp proximity.</para>
+  /// <para>Links <see cref="StandingReceiptId"/> so overrides join directly to the
+  /// standing routing receipt and scores without heuristic timestamp matching.</para>
   /// </summary>
   internal static void InsertRoutingOverride(uint itemId, bool isHq, int ilvl,
       string routerVerdict, string routerReason, string playerVerdict)
   {
-    var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    var now = Plugin.Clock.UnixSeconds();
     using var cmd = new SqliteCommand(
       @"INSERT INTO routing_overrides
           (created_at, item_id, is_hq, ilvl, router_verdict, router_reason, player_verdict, receipt_id)
@@ -82,71 +80,6 @@ internal static partial class GilStorage
     return cmd.ExecuteScalar() is long id ? id : null;
   }
 
-  /// <summary>
-  /// Override counts per router verdict class - the read side of the Ledger's
-  /// confidence refinement (design Section 4: "manual decisions teach"). Counts
-  /// only genuine DISAGREEMENTS (player_verdict != router_verdict); confirmations
-  /// are recorded in the same table but do not demote a class. v0-simple by
-  /// design: the tier refinement is a single override-count threshold, the
-  /// maturation path (measured quantities) is post-3.0.
-  ///
-  /// <para>Storage failure is the caller's to swallow - an unreadable override
-  /// history is no history, and the confidence tier simply goes unrefined. The
-  /// Accountant's LoadOverrideCounts catches and hands back an empty map; this
-  /// method itself makes no such promise, and the doc used to say it did.</para>
-  /// </summary>
-  internal static Dictionary<string, int> GetRoutingOverrideCounts()
-  {
-    var counts = new Dictionary<string, int>(StringComparer.Ordinal);
-    // DISTINCT items, not rows: one item re-ruled across evidence flips is a
-    // player changing their mind, not a doctrine pattern - two rows from the
-    // same hat must not demote a whole verdict class (finding 13: the Facet
-    // Choker's two rulings zeroed a 64-item Churn bulk).
-    // Which disagreements are doctrine evidence at all is the pure core's call
-    // (BoardConfidence.CountsTowardDemotion): only market-boundary crossings
-    // count; off-market value reshuffles are standing-rule applications.
-    // Assent clears dissent (Drift's 07-19 ruling): a crossing only stands until
-    // the player's next executed, unoverridden act of the class's own action -
-    // trust demonstrated at the bell forgives the disagreements before it. The
-    // fold and the standing test live in the pure core (BoardConfidence);
-    // this just feeds it the executed-receipt facts.
-    var assents = new List<(string Exit, string ExecutedAction, long CreatedAt)>();
-    using (var assentCmd = new SqliteCommand(
-      @"SELECT exit, executed_action, MAX(created_at)
-        FROM routing_receipts
-        WHERE player_overrode = 0 AND executed_action IS NOT NULL
-        GROUP BY exit, executed_action",
-      _connection))
-    using (var assentReader = assentCmd.ExecuteReader())
-    {
-      while (assentReader.Read())
-        assents.Add((assentReader.GetString(0), assentReader.GetString(1), assentReader.GetInt64(2)));
-    }
-    var lastAssent = BoardConfidence.LastAssentByClass(assents);
-
-    var distinctItems = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
-    using var cmd = new SqliteCommand(
-      @"SELECT router_verdict, player_verdict, item_id || '_' || is_hq, created_at
-        FROM routing_overrides
-        WHERE player_verdict <> router_verdict",
-      _connection);
-    using var reader = cmd.ExecuteReader();
-    while (reader.Read())
-    {
-      var routerVerdict = reader.GetString(0);
-      if (!BoardConfidence.CountsTowardDemotion(routerVerdict, reader.GetString(1)))
-        continue;
-      if (!BoardConfidence.CrossingStands(reader.GetInt64(3), lastAssent, routerVerdict))
-        continue;
-      if (!distinctItems.TryGetValue(routerVerdict, out var items))
-        distinctItems[routerVerdict] = items = new HashSet<string>(StringComparer.Ordinal);
-      items.Add(reader.GetString(2));
-    }
-    foreach (var (verdict, items) in distinctItems)
-      counts[verdict] = items.Count;
-    return counts;
-  }
-
   // =========================================================================
   // Routing receipts (V20) - decisions with their alternatives
   // =========================================================================
@@ -159,12 +92,9 @@ internal static partial class GilStorage
   /// evidence flipped the verdict) always writes; verdict stability across
   /// evidence phases is one of the reads this table exists to answer.
   ///
-  /// <para>SINCE V44 the melt score arrives with its provenance
-  /// (<paramref name="scores"/>'s <see cref="MeltGrade"/>) and the row's skillup
-  /// standing (<paramref name="skillupColor"/>, null when the item is not
-  /// skillup-eligible). Both were in hand at the call site and dropped on the floor
-  /// here, which left melt_score a number with no units - the one thing the 4.0
-  /// skillup-crossover derivation cannot work around.</para>
+  /// <para>Includes melt score provenance (<paramref name="scores"/>'s
+  /// <see cref="MeltGrade"/>) and skillup standing (<paramref name="skillupColor"/>,
+  /// null when ineligible) so <c>melt_score</c> carries units alongside its value.</para>
   /// </summary>
   internal static void InsertRoutingReceipt(uint itemId, bool isHq, int ilvl,
     string exit, string reason, bool isReview, string confidenceTier,
@@ -173,7 +103,7 @@ internal static partial class GilStorage
     int? ventureStock, int? weeklyBurn, string evidencePhase,
     DesynthSkillupColor? skillupColor)
   {
-    var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    var now = Plugin.Clock.UnixSeconds();
     using (var dupe = new SqliteCommand(
       @"SELECT 1 FROM routing_receipts
         WHERE item_id = @iid AND is_hq = @hq AND exit = @exit AND created_at >= @since
@@ -234,13 +164,10 @@ internal static partial class GilStorage
   /// Flags the latest receipt for an item as player-overridden (a ruling moved it
   /// off the router's exit).
   ///
-  /// <para>UNBOUNDED IN TIME, unlike <see cref="StandingReceiptId"/>'s otherwise
-  /// identical pick: this flag feeds the confidence tier's assent read, whose
-  /// behaviour is not this batch's to change, so it keeps flagging the newest
-  /// receipt however old. The consequence is worth knowing rather than hiding -
-  /// on a variant whose only receipt predates the standing window, the flag lands
-  /// and the override row's receipt_id is NULL. Read as what each says: the flag
-  /// is "this variant has been overruled", the link is "THIS decision was".</para>
+  /// <para>Unbounded in time (unlike <see cref="StandingReceiptId"/>): confidence assent
+  /// checks flag the newest receipt regardless of age. Thus on variants whose latest
+  /// receipt predates the standing window, the flag still updates while the override's
+  /// <c>receipt_id</c> remains NULL.</para>
   /// </summary>
   internal static void MarkRoutingReceiptOverridden(uint itemId, bool isHq)
   {
@@ -276,22 +203,21 @@ internal static partial class GilStorage
   }
 
   /// <summary>
-  /// The player's most recent ruling per (item, HQ, router verdict) - the read side
-  /// of persistent Ledger rulings. Keyed on the router's verdict so a ruling sticks
-  /// exactly as long as it answers the SAME question: if the router's verdict for
-  /// the item later changes, the key misses and the Ledger honestly re-asks.
+  /// The player's most recent persisted override per (item_id, is_hq) paired with its unix timestamp,
+  /// stored as dated read-only context on Principle B Review and never auto-applied over fresh routing.
   /// </summary>
-  internal static Dictionary<(uint ItemId, bool IsHq, string RouterVerdict), string> GetLatestRoutingRulings()
+  internal static Dictionary<(uint ItemId, bool IsHq), (string PlayerVerdict, long CreatedAt)> GetLatestRoutingRulingsWithDate()
   {
-    var rulings = new Dictionary<(uint, bool, string), string>();
+    var rulings = new Dictionary<(uint, bool), (string, long)>();
     using var cmd = new SqliteCommand(
-      @"SELECT item_id, is_hq, router_verdict, player_verdict, MAX(created_at)
+      @"SELECT item_id, is_hq, player_verdict, MAX(created_at)
         FROM routing_overrides
-        GROUP BY item_id, is_hq, router_verdict",
+        GROUP BY item_id, is_hq",
       _connection);
     using var reader = cmd.ExecuteReader();
     while (reader.Read())
-      rulings[((uint)reader.GetInt64(0), reader.GetInt32(1) != 0, reader.GetString(2))] = reader.GetString(3);
+      rulings[((uint)reader.GetInt64(0), reader.GetInt32(1) != 0)] =
+        (reader.GetString(2), reader.GetInt64(3));
     return rulings;
   }
 
@@ -300,53 +226,21 @@ internal static partial class GilStorage
   // ==========================================================================
 
   /// <summary>
-  /// Banks (or re-banks) a pull-for-X ruling for an item variant. Written at
-  /// stage-spend time, BEFORE the retrieve - a ruling banked after a retrieve
-  /// that crashed mid-chain would be a ruling lost. Re-staging overwrites:
-  /// the newest verb is the standing answer.
+  /// Banks (or re-banks) a pull-for-Melt or pull-for-GC ruling for an item variant.
+  /// Written on pull completion so re-staging overwrites with the newest verb.
   /// </summary>
   internal static void UpsertPullIntent(uint itemId, bool isHq, string destination)
-  {
-    using var cmd = new SqliteCommand(
-      @"INSERT INTO pull_intents (item_id, is_hq, destination, staged_at, consumed_at)
-        VALUES (@iid, @hq, @dest, @now, NULL)
-        ON CONFLICT(item_id, is_hq) DO UPDATE SET
-          destination = @dest, staged_at = @now, consumed_at = NULL",
-      _connection);
-    cmd.Parameters.AddWithValue("@iid", (long)itemId);
-    cmd.Parameters.AddWithValue("@hq", isHq ? 1 : 0);
-    cmd.Parameters.AddWithValue("@dest", destination);
-    cmd.Parameters.AddWithValue("@now", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-    cmd.ExecuteNonQuery();
-  }
+    => PullIntentSchema.Upsert(Connection, itemId, isHq, destination, Plugin.Clock.UnixSeconds());
 
-  /// <summary>All unconsumed pull intents, keyed by variant. The bag scan is the one reader.</summary>
+  /// <summary>All unconsumed pull intents, keyed by item variant.</summary>
   internal static Dictionary<(uint ItemId, bool IsHq), string> GetOpenPullIntents()
-  {
-    var intents = new Dictionary<(uint, bool), string>();
-    using var cmd = new SqliteCommand(
-      "SELECT item_id, is_hq, destination FROM pull_intents WHERE consumed_at IS NULL",
-      _connection);
-    using var reader = cmd.ExecuteReader();
-    while (reader.Read())
-      intents[((uint)reader.GetInt64(0), reader.GetInt32(1) != 0)] = reader.GetString(2);
-    return intents;
-  }
+    => PullIntentSchema.GetOpen(Connection);
 
   /// <summary>
-  /// Stamps an intent consumed - the item landed in the bags and the ruling was
-  /// applied. One-shot by design: the NEXT time this variant is pulled it is a
-  /// new question.
+  /// Stamps an open pull intent consumed once the item is executed or explicitly
+  /// overridden in Review. When <paramref name="expectedDestination"/> is set,
+  /// only intents for that destination are closed.
   /// </summary>
-  internal static void ConsumePullIntent(uint itemId, bool isHq)
-  {
-    using var cmd = new SqliteCommand(
-      @"UPDATE pull_intents SET consumed_at = @now
-        WHERE item_id = @iid AND is_hq = @hq AND consumed_at IS NULL",
-      _connection);
-    cmd.Parameters.AddWithValue("@iid", (long)itemId);
-    cmd.Parameters.AddWithValue("@hq", isHq ? 1 : 0);
-    cmd.Parameters.AddWithValue("@now", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-    cmd.ExecuteNonQuery();
-  }
+  internal static void ConsumePullIntent(uint itemId, bool isHq, string? expectedDestination = null)
+    => PullIntentSchema.Consume(Connection, itemId, isHq, Plugin.Clock.UnixSeconds(), expectedDestination);
 }

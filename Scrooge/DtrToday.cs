@@ -7,14 +7,9 @@ using System;
 namespace Scrooge;
 
 /// <summary>
-/// The one glanceable number, in the server info bar: today's total-gil
-/// delta ("$ Today: +214,000"). The abbreviated "+214k" this example used to
-/// show has not been the format since the entry moved onto
-/// <see cref="Windows.Format.SignedGil"/> - separators always, no k/M
-/// shortening. One DTR slot, ever - the glanceability rule
-/// from the UI pass; goals and ventures stay out of the bar. Click opens
-/// the dashboard. Refreshes on a 30s gate off the same rollup the money
-/// line uses.
+/// Server info bar entry displaying today's net gil delta since local midnight
+/// (<see cref="TodayNet.ComputeTodayNet"/>) formatted via <see cref="Windows.Format.SignedGil"/>
+/// with full separators. Clicking opens the dashboard; refreshes on a 30s gate.
 /// </summary>
 internal sealed class DtrToday : IDisposable
 {
@@ -37,9 +32,9 @@ internal sealed class DtrToday : IDisposable
 
   private void OnUpdate(Dalamud.Plugin.Services.IFramework _)
   {
-    if (DateTime.UtcNow - _lastRefresh < TimeSpan.FromSeconds(30))
+    if (Plugin.Clock.UtcDateTime() - _lastRefresh < TimeSpan.FromSeconds(30))
       return;
-    _lastRefresh = DateTime.UtcNow;
+    _lastRefresh = Plugin.Clock.UtcDateTime();
 
     if (!Plugin.Configuration.EnableDtrToday)
     {
@@ -47,19 +42,18 @@ internal sealed class DtrToday : IDisposable
       return;
     }
 
-    long? delta = null;
-    try { delta = Windows.GilWindow.ComputeTodayDelta(); }
-    catch { /* storage unavailable - hide rather than lie */ }
-
-    if (delta is not long d)
+    long net;
+    try { net = TodayNet.ComputeTodayNet(GilStorage.Connection, Plugin.Clock); }
+    catch
     {
+      // Storage unavailable - hide rather than lie.
       _entry.Shown = false;
       return;
     }
 
     _entry.Shown = true;
     _entry.Text = new SeStringBuilder()
-      .AddText($"$ Today: {Windows.Format.SignedGil(d)}")
+      .AddText($"$ Today: {Windows.Format.SignedGil(net)}")
       .Build();
   }
 }

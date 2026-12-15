@@ -11,5 +11,5 @@
   "InternalName": "Scrooge",
   "IconUrl": "https://raw.githubusercontent.com/DriftlessDigits/DalamudPluginRepo/main/plugins/Scrooge/images/icon.png",
   "ImageUrls": [],
-  "Changelog": "Melt reaches the whole pile. Items routed to melt that the desynthesis window hides behind its category filter now appear in the preview as their own rows, tagged hidden; check them and the run cycles the filter, melts exactly what you checked, and puts the filter back. The button counts everything it will spend. Materiel Container pulls now bank whichever way the game orders the bag change and the chat line, and a pull you kept instead of selling can be marked as such. Seat numbers read as price rank - matching the cheapest ask still counts as first."
+  "Changelog": "Simplified Scrooge across every surface: a single-screen Review workspace with inline market details and reversible decisions, a 4-room Gil Dashboard (Pulse, Retainers & Listings, Ventures & Desynth, Activity), 4 everyday Settings tabs with Advanced folded away, unified Reprice Listings and Full Round modes with clickable Round Summary highlights, built-in ilvl desynth baselines for fresh installs, and a unified Post'n'Pinch hotkey pricing pipeline."
 }

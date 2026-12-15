@@ -17,7 +17,7 @@ internal enum DesynthSkillupColor
 
 /// <summary>
 /// Pure logic for computing the SimpleTweaks-style skillup color for a desynth
-/// target. The PlayerState skill read lives in GameSafe.GetDesynthLevel and the
+/// target. The PlayerState skill read lives in the Viewer (GameReads.DesynthLevel) and the
 /// ladder's top in GameSafe.MaxDesynthLevel — this file stays game-free so the
 /// test project can link it.
 /// </summary>

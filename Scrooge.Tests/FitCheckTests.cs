@@ -68,7 +68,11 @@ public class FitCheckTests
     Assert.Equal(FitVerdict.BoardFresh, fit.Verdict);
     Assert.True(fit.SkipPinch);
     Assert.False(fit.RequiresConfirm);
-    Assert.Contains("skips the re-check", fit.Message);
+    Assert.Equal("Board read is fresh (under 4h) - skips re-check", fit.Message);
+
+    var underTwoHours = FitCheck.AtPress(10 * MinMs, 30 * Min, 20 * Min, TimeSpan.FromHours(2));
+    Assert.Equal("Board read is fresh (under 2h) - skips re-check", underTwoHours.Message);
+    Assert.DoesNotContain("20m", underTwoHours.Message);
   }
 
   [Fact]

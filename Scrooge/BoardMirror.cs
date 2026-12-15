@@ -5,27 +5,16 @@ using System.Linq;
 namespace Scrooge;
 
 /// <summary>
-/// THE BOARD MIRROR (Drift, 08-22: "recreate the listing interface a bit, just
-/// within triage"): the last-seen board and the banked sale tape for one item,
-/// composed into the same two tables the game's own item detail shows - except
-/// every listing row wears the WALK'S OWN CALL beside it. Built for the shakeout:
-/// the case page speaks verdicts, and this is the raw evidence behind them,
-/// badge-for-badge against the engine's actual read.
+/// Pure composer for the triage board mirror: presents the last-seen board and banked sale
+/// tape alongside each listing's <see cref="LaneDecision"/> call.
 ///
-/// <para><b>The badges are receipts, not a second judgment.</b> The walk banks its
-/// queue arithmetic on the decision it returns - the stepped prefix's size
-/// (<see cref="LaneDecision.CraziesSkipped"/>), the census
-/// (<see cref="LaneCensus.AboveCeiling"/>, <see cref="LaneCensus.Sellers"/>) - and
-/// crashers are always the sorted queue's prefix, dreamers always its suffix, by
-/// construction. So the labels here are pure arithmetic over (the same sorted
-/// queue, the decision's own counts): no threshold is re-read, no test is re-run,
-/// and the two-compositions drift the LaneEvaluation extraction exists to prevent
-/// cannot start here. The one guard is honesty's: if the foreign row count does
-/// not match the census the decision was taken against, every badge reads
-/// Unjudged rather than guessing which board the walk saw.</para>
+/// <para><b>Badges reflect the recorded decision directly.</b> Using
+/// <see cref="LaneDecision.CraziesSkipped"/> and <see cref="LaneCensus.Dreamers"/> /
+/// <see cref="LaneCensus.Sellers"/>, crashers form the foreign prefix and dreamers form
+/// the foreign suffix in buyer order without re-running pricing thresholds. When the foreign
+/// count or geometry does not match the decision, rows render as Unjudged.</para>
 ///
-/// <para>Pure - no game reads, no storage, no statics (the LanePricing mold,
-/// linked into Scrooge.Tests).</para>
+/// <para>Pure and Dalamud-free; linked into <c>Scrooge.Tests</c>.</para>
 /// </summary>
 internal static class BoardMirror
 {
@@ -41,7 +30,7 @@ internal static class BoardMirror
     Crasher,
     /// <summary>The real queue - the line a buyer actually walks.</summary>
     Competitor,
-    /// <summary>Above the ceiling rail - wishful asks the walk cannot cut in front of.</summary>
+    /// <summary>Above the 3x flag line - asking past 3x recent sales. Still in line; the walk may undercut ahead of one.</summary>
     Dreamer,
     /// <summary>Not in the judged line: an NQ row while the HQ lane is being priced (A12).</summary>
     OffLane,
@@ -68,39 +57,35 @@ internal static class BoardMirror
 
   /// <summary>
   /// Composes the mirror. <paramref name="decision"/> is the walk's verdict over
-  /// THIS banked board (the LedgerCache preview seam - one composition, now three
+  /// THIS banked board (the BoardCache preview seam - one composition, now three
   /// callers); null means no walk could run and every row reads Unjudged.
+  /// <paramref name="hqOnly"/> overrides whether NQ rows sit off-lane (defaults to
+  /// <paramref name="itemIsHq"/> when omitted; live parity passes <c>HqPricing &amp;&amp; isHq</c>).
   /// </summary>
   internal static MirrorModel Compose(
     IReadOnlyList<MarketEvents.BoardListing> snapshot, long scanAt,
     IReadOnlyList<SaleHistorySchema.BankedSale> sales, bool itemIsHq,
-    LaneDecision? decision, long nowUnix)
+    LaneDecision? decision, long nowUnix, bool? hqOnly = null)
   {
     // The buyer's order, exactly as Decide sorts its queue: price ascending, ties
     // broken toward the better quality (at equal money every buyer takes the
     // better item first). Own rows keep their seat in the same line - the game
     // shows them there, and so do we.
     var rows = snapshot
-      .OrderBy(l => l.UnitPrice)
-      .ThenByDescending(l => l.IsHq && !itemIsHq)
+      .OrderBy(static l => l, LanePricing.BuyerOrder(itemIsHq))
       .ToList();
 
-    // The judged line (A12): combined for an NQ item, HQ-only for an HQ item -
-    // the same filter the preview seam feeds Evaluate. Rows outside it are
-    // OffLane by definition, whatever the walk said.
-    var inLane = rows.Select(l => itemIsHq ? l.IsHq : true).ToList();
+    // The judged line (A12): combined when hqOnly is false, HQ-only when true
+    // (defaults to itemIsHq when omitted). Rows outside it are OffLane by
+    // definition, whatever the walk said.
+    var filterHq = hqOnly ?? itemIsHq;
+    var inLane = rows.Select(l => LaneListing.InLane(l.IsHq, filterHq)).ToList();
     var foreignPrices = rows.Where((l, i) => inLane[i] && !l.IsOwn)
       .Select(l => l.UnitPrice).ToList();
     var foreignInLane = foreignPrices.Count;
 
-    // The honesty guard: badge off the decision's banked counts only when the
-    // decision was taken against THIS board - headcount AND geometry (ruled
-    // 08-23, docket #2: the Pastel Green Dye board shuffled under a banked
-    // decision whose seller count happened to collide, and a 2-gil seat
-    // inherited "competitor" from a walk that never saw it). A count is a
-    // coincidence; the banked crasher span and anchor row are an identity.
-    // Any doubt and every badge reads Unjudged - a guessed badge is worse
-    // than no badge.
+    // Verify both foreign seller count and recorded geometry before badging rows;
+    // a count collision on a changed board must fall back to Unjudged rather than mislabel rows.
     var judged = false;
     var skipped = 0;
     var dreamers = 0;
@@ -108,7 +93,7 @@ internal static class BoardMirror
     {
       judged = true;
       skipped = d.CraziesSkipped;
-      dreamers = d.Census.AboveCeiling;
+      dreamers = d.Census.Dreamers;
     }
 
     var calls = new List<MirrorRow>(rows.Count);
@@ -124,7 +109,7 @@ internal static class BoardMirror
       {
         // Crashers are the foreign prefix, dreamers the foreign suffix - the
         // walk's own geometry (both walks stop at the first row they keep, and
-        // the rail is a price line the sort has already grouped).
+        // the flag line is a price line the sort has already grouped).
         call = foreignSeen < skipped ? MirrorCall.Crasher
           : foreignSeen >= foreignInLane - dreamers ? MirrorCall.Dreamer
           : MirrorCall.Competitor;
@@ -158,14 +143,8 @@ internal static class BoardMirror
   }
 
   /// <summary>
-  /// The identity half of the honesty guard (docket #2): the decision's banked
-  /// geometry replayed against the snapshot's foreign in-lane prices, in buyer
-  /// order. Three checks, each only as strong as what the decision banked:
-  /// a step's span must still stand at the front (crasher floor AND ceiling at
-  /// their exact seats - a step that banked no span cannot prove itself and
-  /// fails closed), and a listing anchor must still be the first kept row's ask.
-  /// Decisions with no row identity at all (empty-board and premium prices)
-  /// pass on whatever they did bank - the headcount gate still applies above.
+  /// Verifies the decision's crasher floor/ceiling and anchor price against the snapshot's
+  /// foreign in-lane prices in buyer order. Decisions without row identity pass on count alone.
   /// </summary>
   private static bool GeometryMatches(LaneDecision d, IReadOnlyList<long> foreign)
   {
@@ -181,6 +160,66 @@ internal static class BoardMirror
       if (skipped >= foreign.Count || foreign[skipped] != anchor) return false;
     }
     return true;
+  }
+
+  /// <summary>
+  /// Plain-English one-line pricing summary for the Board Mirror footer,
+  /// built directly from the structured decision fields.
+  /// </summary>
+  internal static string SummaryLine(LaneDecision decision)
+  {
+    var action = decision.Outcome switch
+    {
+      LaneOutcome.EmptyBoard when decision.Anchor is long a
+        => $"No competing listings - priced at top of recent sales ({a:N0}g).",
+      LaneOutcome.EmptyBoard
+        => "No competing listings on the board.",
+      LaneOutcome.PremiumFromNq when decision.Anchor is long a
+        => $"No HQ listings or HQ sales - priced from NQ sales with HQ markup ({a:N0}g).",
+      LaneOutcome.HeldThinHistory
+        => "No competing listings and too few recent sales to price automatically.",
+      LaneOutcome.CrazySkipped => FormatCrasherSkip(decision),
+      LaneOutcome.Undercut when decision.Anchor is long a
+        => $"Undercut cheapest competitor ({a:N0}g).",
+      _ => "Board evaluated.",
+    };
+
+    var census = decision.Census;
+    string sales;
+    if (census.BandLow is double lo && census.BandHigh is double hi && census.SaleCount > 0)
+    {
+      var low = (long)Math.Round(lo);
+      var high = (long)Math.Round(hi);
+      var range = low == high ? $"{low:N0}g" : $"{low:N0}-{high:N0}g";
+      var pace = census.PerDay is double v ? $", ~{v:0.##}/day" : "";
+      sales = $"Recent sales: {range} ({census.SaleCount} sale{(census.SaleCount == 1 ? "" : "s")}{pace}).";
+    }
+    else if (census.SaleCount == 0)
+    {
+      sales = "No recent sales on record.";
+    }
+    else
+    {
+      sales = $"Only {census.SaleCount} recent sale{(census.SaleCount == 1 ? "" : "s")} on record.";
+    }
+
+    return $"{action} {sales}";
+  }
+
+  private static string FormatCrasherSkip(LaneDecision decision)
+  {
+    var n = Math.Max(1, decision.CraziesSkipped);
+    var span = decision.CrasherFloor is long lo
+      ? (decision.CrasherCeiling is long hi && hi != lo ? $" ({lo:N0}-{hi:N0}g)" : $" ({lo:N0}g)")
+      : "";
+    var lowBalls = $"{n} low ball{(n == 1 ? "" : "s")}{span}";
+    if (decision.Anchor is long a)
+    {
+      return decision.AnchorIsListing
+        ? $"Skipped {lowBalls}; undercut {a:N0}g."
+        : $"Skipped {lowBalls}; priced at top of recent sales ({a:N0}g).";
+    }
+    return $"Skipped {lowBalls}.";
   }
 
   /// <summary>The badge's one word, spelled once.</summary>

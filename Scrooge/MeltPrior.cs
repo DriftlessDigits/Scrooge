@@ -21,44 +21,22 @@ internal readonly record struct MeltPrior(
   int BandCeiling,
   int Attempts,
   int SourceItems,
-  bool Widened)
+  bool Widened,
+  bool IsBuiltIn = false)
 {
   /// <summary>How the band names itself in narration - "ilvl 650-699".</summary>
   internal string BandLabel => $"ilvl {BandFloor}-{BandCeiling}";
 }
 
 /// <summary>
-/// THE MELT PRIOR (Drift, 07-25): <i>"we should have enough melt data to give a
-/// generic value potential, yea? ... there is likely some correlation to item
-/// level too."</i>
+/// Item-level-banded desynth value estimator for equipment lacking per-item melt
+/// history. Computes pooled gil-per-attempt (<c>sum(YieldValue) / sum(Attempts)</c>)
+/// across <see cref="BandWidth"/>-ilvl bands so high-volume items dominate over outliers,
+/// avoiding automatic forfeit to GC turn-in when item-specific desynth data is absent.
 ///
-/// <para><b>The forfeit this kills.</b> Gear with no melt history scored melt as
-/// null, so the turn-in exit won every comparison it entered - not because seals
-/// were worth more, but because the other side of the scale was empty. The
-/// 07-25 lap proved it: 25 verdicts carried the discounted seal rate and 17 were
-/// still hand-overridden to melt. Drift melts that gear whether or not the plugin
-/// has ever seen it melted. So above nothing at all, melt gets a real number.</para>
-///
-/// <para><b>The estimator.</b> Bands of <see cref="BandWidth"/> ilvl. The value
-/// is the band's realized gil-per-attempt: total yield value over total attempts,
-/// pooled across every source item in the band. Pooling by attempt (not averaging
-/// the per-item averages) is deliberate - a band's answer should be dominated by
-/// the items actually melted in volume, not by one lucky single-attempt outlier
-/// carrying equal weight.</para>
-///
-/// <para><b>Never invented.</b> A band below <see cref="MinBandAttempts"/> is not
-/// a band, it is an anecdote. It widens to its two neighbours once and re-tests;
-/// if the widened window is still short, there is NO prior and melt stays null -
-/// the turn-in wins by forfeit, honestly, because we genuinely do not know.</para>
-///
-/// <para>Quality-blind on purpose: a melt does not care whether the gear was HQ,
-/// and splitting the bands by quality would halve every count for a distinction
-/// the yields do not show.</para>
-///
-/// <para>Pure and Dalamud-free (linked into the test project). The shell supplies
-/// the observations - the same <c>ReadSourceSummary</c> rollup the per-item melt
-/// value is built from, with ilvl attached from the sheet - and this answers what
-/// a band is worth and whether it may say so.</para>
+/// <para>Requires at least <see cref="MinBandAttempts"/> attempts (widening once to the
+/// two neighboring bands, then falling back to built-in equipment baselines, or returning
+/// null if inapplicable). Quality-blind, pure, and Dalamud-free (linked into tests).</para>
 /// </summary>
 internal sealed class MeltPriorTable
 {
@@ -77,6 +55,36 @@ internal sealed class MeltPriorTable
   /// under which a "band average" is one player's afternoon.
   /// </summary>
   internal const int MinBandAttempts = 5;
+
+  private const int MaxBuiltInBandFloor = 750;
+
+  /// <summary>
+  /// Anonymized 50-ilvl equipment desynth baselines (gil per attempt), used only when
+  /// the player's own desynth history has fewer than <see cref="MinBandAttempts"/> in
+  /// both the band and its 3-band widened window.
+  /// </summary>
+  private static readonly IReadOnlyDictionary<int, long> BuiltInBaselines = new Dictionary<int, long>
+  {
+    [0] = 1_050,
+    [50] = 2_000,
+    [100] = 1_500,
+    [150] = 1_200,
+    [200] = 1_700,
+    [250] = 1_400,
+    [300] = 1_450,
+    [350] = 1_500,
+    [400] = 1_350,
+    [450] = 1_800,
+    [500] = 1_700,
+    [550] = 2_050,
+    [600] = 2_550,
+    [650] = 1_300,
+    [700] = 1_850,
+    [750] = 2_750,
+  };
+
+  /// <summary>An empty personal table that still resolves the built-in 16-band equipment baselines.</summary>
+  internal static readonly MeltPriorTable Empty = new(new Dictionary<int, (int, long, int)>());
 
   private readonly Dictionary<int, (int Attempts, long Value, int Items)> _bands;
 
@@ -116,10 +124,10 @@ internal sealed class MeltPriorTable
   }
 
   /// <summary>
-  /// What an item of this ilvl can be expected to melt for, or null when the
-  /// evidence does not reach. A zero-value band returns null too: yields we could
-  /// not price are not yields worth nothing, and "expected 0 gil" would lose every
-  /// comparison exactly as loudly as the forfeit this exists to end.
+  /// What an equipment item of this ilvl can be expected to melt for: (1) own personal
+  /// band >= 5 attempts, (2) widened 3-band personal window >= 5 attempts, or (3) the
+  /// built-in 16-band baseline. Returns null for ilvl &lt;= 0 or when a personal band
+  /// has enough attempts whose mat yields are all unpriced (0 gil).
   /// </summary>
   internal MeltPrior? For(int ilvl)
   {
@@ -129,17 +137,30 @@ internal sealed class MeltPriorTable
     if (_bands.TryGetValue(band, out var own) && own.Attempts >= MinBandAttempts)
       return Made(band, band + BandWidth - 1, own, widened: false);
 
-    // Widen ONCE to the neighbours. A band that still cannot clear the floor with
-    // 150 ilvl of company has no business naming a number.
+    // Widen ONCE to the neighbours, then fall back to the built-in gear baseline.
     var attempts = 0; long value = 0; var items = 0;
     for (var b = band - BandWidth; b <= band + BandWidth; b += BandWidth)
       if (b >= 0 && _bands.TryGetValue(b, out var acc))
         { attempts += acc.Attempts; value += acc.Value; items += acc.Items; }
 
-    if (attempts < MinBandAttempts) return null;
-    var floor = band - BandWidth < 0 ? 0 : band - BandWidth;
-    return Made(floor, band + BandWidth * 2 - 1, (attempts, value, items), widened: true);
+    if (attempts >= MinBandAttempts)
+    {
+      var floor = band - BandWidth < 0 ? 0 : band - BandWidth;
+      return Made(floor, band + BandWidth * 2 - 1, (attempts, value, items), widened: true);
+    }
+
+    var builtInBand = band > MaxBuiltInBandFloor ? MaxBuiltInBandFloor : band;
+    return BuiltInBaselines.TryGetValue(builtInBand, out var baseline)
+      ? new MeltPrior(baseline, builtInBand, builtInBand + BandWidth - 1, 0, 0, Widened: false, IsBuiltIn: true)
+      : null;
   }
+
+  /// <summary>
+  /// Equipment-and-desynthability gated lookup so fish, furnishings, and non-desynthable
+  /// items never borrow the gear baseline.
+  /// </summary>
+  internal MeltPrior? For(int ilvl, bool isEquipment, bool isDesynthable)
+    => isEquipment && isDesynthable ? For(ilvl) : null;
 
   private static MeltPrior? Made(int floor, int ceiling, (int Attempts, long Value, int Items) acc, bool widened)
   {

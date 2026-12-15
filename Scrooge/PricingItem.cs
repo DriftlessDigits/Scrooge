@@ -6,7 +6,7 @@ namespace Scrooge;
 /// <summary>User-assigned action for a triage item.</summary>
 public enum StandingAction
 {
-  /// <summary>No action selected — item stays in the list.</summary>
+  /// <summary>No action selected - item stays in the list.</summary>
   None,
   /// <summary>Pull from MB and vendor-sell to NPC.</summary>
   Vendor,
@@ -15,105 +15,68 @@ public enum StandingAction
   /// <summary>Reprice on the MB with price guards bypassed.</summary>
   Reprice,
   /// <summary>
-  /// Pull from MB, then melt - the pull happens at the retainer, the melt at
-  /// the NEXT desynth stop, and the ruling persists the retainer->bag crossing
-  /// (walk ruling 2, 08-02: the router never re-asks an answered question).
+  /// Pull from MB, then melt - the pull runs at the retainer, the melt at the
+  /// next desynth stop, and the queued pull intent persists across the retainer-to-bag
+  /// transition.
   /// </summary>
   Melt,
   /// <summary>Pull from MB, then GC turn-in - same contract as Melt.</summary>
   Gc,
 }
 
-/// <summary>
-/// The result of evaluating a single item's price during a run.
-/// Replaces sentinel values (-1, -2, -3) and boolean flag side-channels
-/// (VendorSellPending, _needsHistoryFetch, ItemWasListed).
-/// </summary>
+/// <summary>Result state of evaluating a single item's price during a pricing pass.</summary>
 public enum PricingResult
 {
   /// <summary>Not yet processed.</summary>
   Pending,
-  /// <summary>Price was set successfully (pinch run — existing listing repriced).</summary>
+  /// <summary>Price was set successfully (pinch run - existing listing repriced).</summary>
   Applied,
   /// <summary>New listing placed successfully (hawk run).</summary>
   Listed,
   /// <summary>Item skipped (mannequin, or other non-priceable state).</summary>
   Skipped,
   /// <summary>
-  /// THE ONE FLOOR VERDICT (ruled 2026-08-21): the honest ask lands under the
-  /// effective floor - <c>max(MinimumListingPrice, PriceFloor.For(mode, vendor))</c> -
-  /// so no legal listing exists for this item at this price.
-  ///
-  /// <para>BelowMinimum was folded in here. It was the same verdict reached by the
-  /// other of the two floor rules, and carrying two members meant every consumer had
-  /// to remember to handle both - which four of them did not. Persisted rows carrying
-  /// the legacy string fold to this on read, the way "upward_held" folds to LaneHeld.</para>
+  /// Candidate ask falls below the effective floor -
+  /// <c>max(MinimumListingPrice, PriceFloor.For(mode, vendor))</c> - so no legal
+  /// listing exists at this price. Legacy persisted rows carrying <c>below_minimum</c>
+  /// fold to this value on read.
   /// </summary>
   BelowFloor,
   /// <summary>No MB listings found (was sentinel -1).</summary>
   NoData,
-  /// <summary>Price increase exceeds MaxPriceIncreasePercentage cap. No longer
-  /// produced since clamp-and-climb (07-26) - the cap steps instead of skipping.
-  /// Kept for persisted rows that carry it.</summary>
+  /// <summary>
+  /// Legacy persisted result kept for historical rows; capped price increases
+  /// now step upward and record <see cref="Applied"/> instead of blocking.
+  /// </summary>
   CapBlocked,
-  // UndercutTooDeep is GONE (3.1 sweep). The deep-cut guard was delisted 08-23
-  // (inert at its 100 default; the lane owns crasher defense) and its warn row,
-  // confirm flow, and this state died with it.
-  // UpwardHeld is GONE (cleanup pass). Its own-sales guard was deleted with the
-  // lane rewrite on 2026-07-13 and nothing has set the state since; the only way
-  // to reach it was rehydrating a legacy persisted flag, and those fold to
-  // LaneHeld on read now. The lane ceiling carries the 3x discipline.
   /// <summary>
   /// Lane held: history too thin to build a lane (local and community).
   /// Pinch keeps the price and flags; a Hawk run does not auto-list.
-  /// Never act on a guess wearing numbers.
   /// </summary>
   LaneHeld,
-  /// <summary>Below floor + auto vendor sell enabled — will vendor-sell.</summary>
+  /// <summary>Below floor + auto vendor sell enabled - will vendor-sell.</summary>
   VendorSell,
-  /// <summary>Item is on the ban list — observed but not repriced.</summary>
+  /// <summary>Item is on the ban list - observed but not repriced.</summary>
   Banned,
   /// <summary>
-  /// The PLAYER contested his own standing listing from the On Market tab
-  /// (walk unit 4, 08-02) - no pinch produced this row, and its reason card
-  /// must say so instead of wearing a pricing verdict nobody reached.
-  /// </summary>
-  PlayerContest,
-  /// <summary>
-  /// The ROUTER contested a standing ask because melting it measurably pays
-  /// more (ruled 2026-08-06): own-ledger desynths of this exact item return more per
-  /// attempt than the board is being asked for. Informational - the row lands
-  /// in the inbox proposing Melt, and the player answers it like any contest.
+  /// Standing ask contested because own-ledger desynths of this item pay more per
+  /// attempt than the current market ask; routes an informational proposal to triage.
   /// </summary>
   MeltBeatsAsk,
   /// <summary>
-  /// RECON banked the decision and cancelled the panel (Rounds unit 2). The spine
-  /// ran in full and its answer is in <c>decision_cache</c>; no price was written
-  /// and nothing was listed.
+  /// Recon evaluated the item through the pricing spine, banked the decision into
+  /// <c>decision_cache</c>, and cancelled the panel without writing or listing.
   ///
-  /// <para>Its own verdict rather than a reused one, because every other value here
-  /// is a claim about a LISTING - applied, listed, held, skipped - and recon's
-  /// listing does not exist. Reporting a reconned item as Listed would put gil on
-  /// the run's board total that is not on the market; reporting it as Skipped would
-  /// say the pass learned nothing, when learning was the whole errand.</para>
-  ///
-  /// <para><b>NOTHING BRANCHES ON THIS VALUE, and that is worth saying out loud</b>
-  /// (the minors batch, 2026-08-12). It is a LABEL - the item's honest final state,
-  /// read by the run log and by anyone debugging a pass. The behaviour it looks like
-  /// it guards is guarded elsewhere: recon books no gil because the accounting is
-  /// told <c>postedNothing: isReconRun</c>, and recon lists nothing because the recon
-  /// tail returns before <c>ApplyPriceDecision</c> can be reached at all. Do not add a
-  /// rule that reads this enum and assume it is load-bearing today; wire the fact you
-  /// actually mean.</para>
+  /// <para>Exists solely as an honest reporting state for logs and diagnostics; listing
+  /// prevention is enforced structurally by <see cref="PricingPass.Decide"/> returning
+  /// before the act path and passing <c>postedNothing: isReconRun</c> to accounting.</para>
   /// </summary>
   Reconned,
 }
 
 /// <summary>
-/// Represents a single item being evaluated during a pinch or hawk run.
-/// Holds all identity, pricing, and result state for the item.
-/// Replaces scattered fields across ItemPricingPipeline, MarketBoardHandler,
-/// and per-item state that was previously reconstructed from UI scraping.
+/// Holds all identity, pricing, and result state for a single item being evaluated
+/// during a pricing pass.
 /// </summary>
 internal class PricingItem
 {
@@ -159,79 +122,54 @@ internal class PricingItem
   /// <summary>Outcome of the pricing evaluation. Set by the pipeline, read by orchestrators.</summary>
   public PricingResult Result { get; set; } = PricingResult.Pending;
 
-  /// <summary>Price change percentage (old → new). Populated for CapBlocked results.</summary>
+  /// <summary>Maximum price-increase step percentage recorded when a capped rise applies.</summary>
   public float? PriceChangePercent { get; set; }
 
   /// <summary>The final price that was applied (if Result is Applied or Listed).</summary>
   public int? FinalPrice { get; set; }
 
   /// <summary>
-  /// This decision's receipt row, banked at insert so the applied price can be
-  /// TRUED UP once it exists (A12, walk #2): the receipt is written when only
-  /// the anchor is known, and the anchor is not the write.
+  /// Inserted <c>decision_receipts</c> row ID for this decision, stored so
+  /// post-application true-up can record the final applied price and retainer.
   /// </summary>
   public long? ReceiptId { get; set; }
 
-  // ReceiptLaneMedian lived here until the doctrine sweep (2026-08-15). It was the
-  // true-up's denominator for position_in_lane, and that ratio's writer is retired -
-  // the true-up now corrects the absolute price and the retainer, neither of which
-  // needs a lane.
-
   /// <summary>
-  /// The candidate price a guard REJECTED - kept so the narration can render the
-  /// number that actually lost the comparison. Three producers, one meaning:
+  /// Candidate price rejected by a guard or deferred by the raise cap, kept so
+  /// narration reports the compared operand rather than the raw board read:
   /// <list type="bullet">
-  ///   <item>floor / minimum on the LANE path - FinalPrice is nulled on rejection,
-  ///     and MbPrice is the board read, which can sit far ABOVE the rejected lane
-  ///     candidate; rendering it produced the Mossy Stone Daggers lie ("MB/ea at
-  ///     121 gil &lt; 21 gil vendor"). Null on the board path, where MbPrice IS
-  ///     the compared operand.</item>
-  ///   <item>the price-increase CAP - the blocked PROPOSAL, never applied. MbPrice
-  ///     is the board read the proposal was built from and can sit far BELOW it;
-  ///     rendering it produced "Cap (306 -&gt; 200, 880%)", a raise narrated as a
-  ///     cut (07-24).</item>
+  ///   <item>On the floor-rejection path, holds the rejected lane or own-sale candidate
+  ///     after <see cref="FinalPrice"/> is cleared (distinct from <see cref="MbPrice"/>).</item>
+  ///   <item>On the capped-reprice path, holds the uncapped target proposal deferred by
+  ///     the raise cap.</item>
   /// </list>
-  /// (The undercut-too-deep guard was a third producer until the 3.1 sweep.)
-  /// One field because it is one question: what number did the guard compare?
   /// </summary>
   public int? RejectedPrice { get; set; }
 
   /// <summary>
-  /// The verdict that sent this item to the vendor, captured BEFORE
-  /// <see cref="Result"/> is overwritten with <see cref="PricingResult.VendorSell"/>.
-  /// The executor acts on VendorSell; the narrator needs the reason that produced
-  /// it, and a narrator reading Result after the switch only ever sees VendorSell -
-  /// which is why "Below floor" / "Below minimum" were unreachable and every
-  /// auto-vendored item read "Price check failed" (07-24). Null when the item was
-  /// not vendored off a failed price check (Always Vendor, or never vendored).
+  /// Failing pricing verdict (<see cref="PricingResult.BelowFloor"/> or
+  /// <see cref="PricingResult.NoData"/>) captured before <see cref="Result"/> is
+  /// overwritten with <see cref="PricingResult.VendorSell"/>, so vendor-sale logging
+  /// preserves why the item fell back. Null for Always Vendor or non-fallback items.
   /// </summary>
   public PricingResult? VendorFallbackFrom { get; set; }
 
-  /// <summary>When true, cap and undercut price guards are skipped. Set by triage reprice. Also skips the lane decision — the human wins.</summary>
+  /// <summary>When true, cap and hold guards are skipped for this item (set by triage reprice); lane evaluation still runs to choose the anchor.</summary>
   public bool BypassPriceGuards { get; set; }
 
-  // ConfirmedPrice is GONE (3.1 sweep) - the deep-cut confirm flow was its only
-  // producer, and the floor-outranks-the-confirm door (08-23) went with it: no
-  // confirm can exist to outrank.
-
-  /// <summary>True when the price came from the run cache — the item was lane-decided when first priced this run, so the lane block skips.</summary>
+  /// <summary>True when the target price came from the per-run price cache, so lane evaluation skips while this retainer still applies its own raise cap independently.</summary>
   public bool FromPriceCache { get; set; }
 
   /// <summary>
-  /// THE BANKED DECISION this item is posting from (Rounds unit 3), or null when it
-  /// is walking the classic full chain.
+  /// Banked recon decision plan spent by this Hawk listing pass, or null when running
+  /// the live board-read chain.
   ///
-  /// <para>Stamped at ENQUEUE time by the list stage, not read here at price time,
-  /// and the ordering is the whole design: the plan decides which TASKS the item
-  /// gets, so an item riding the cache never has a Compare Prices click or an await
-  /// ladder in its queue at all. "The cached post skips the board" is therefore a
-  /// fact about what was scheduled rather than a branch that has to remember to skip
-  /// something.</para>
+  /// <para>Stamped at enqueue time by the list stage so cached posts omit Compare Prices
+  /// and the board-read await ladder from their task queue entirely.</para>
   ///
-  /// <para>Distinct from <see cref="FromPriceCache"/>, which is the per-RUN price
-  /// memo (the same item name priced twice in one pass). This one crosses runs and
-  /// crosses days: it is what a recon stage banked, spent by a list stage that may
-  /// be hours behind it.</para>
+  /// <para>Distinct from <see cref="FromPriceCache"/>, which is the per-run price memo
+  /// across identical item names within one Pinch run; <see cref="CachedPost"/> spans
+  /// runs using a prior Recon pass's banked decision.</para>
   /// </summary>
   public CachedPostPlan? CachedPost { get; set; }
 
@@ -243,16 +181,35 @@ internal class PricingItem
   /// <summary>MB request attempts completed (1 initial + up to 3 retries). Reported in the timeout hold.</summary>
   public int MbAttempts { get; set; }
 
-  /// <summary>True when every MB request attempt elapsed with no response — hold and retry next pinch.</summary>
+  /// <summary>True when every MB request attempt elapsed with no response - hold and retry next pinch.</summary>
   public bool MbTimedOut { get; set; }
 
-  /// <summary>Board depth when the current MB await window was armed — the pager's progress baseline. -1 = not armed.</summary>
+  /// <summary>Board depth when the current MB await window was armed - the pager's progress baseline. -1 = not armed.</summary>
   public int MbDepthAtArm { get; set; } = -1;
+
+  /// <summary>
+  /// Resets all market-board await and retry state back to its initial unarmed values.
+  /// Must be called whenever a board completes or before re-pricing a reused
+  /// <see cref="PricingItem"/> so a stale deadline cannot prematurely advance retry
+  /// windows and double-click Compare Prices.
+  /// </summary>
+  public void ResetBoardWait()
+  {
+    MbAwaitDeadline = DateTime.MinValue;
+    MbDepthAtArm = -1;
+    MbAttempts = 0;
+    MbTimedOut = false;
+  }
 
   /// <summary>True when the local lane was thin and a community history fetch was queued this pass (warm next pinch).</summary>
   public bool CommunityQueued { get; set; }
 
-  /// <summary>The lane decision for this item (null when the lane block didn't run: cache hit, bypass, hotkey).</summary>
+  /// <summary>
+  /// Lane pricing decision for this item. Populated whenever lane pricing evaluates the item
+  /// (including triage bypass and runless hotkey passes); <c>null</c> when skipped or excluded
+  /// before lane evaluation (banned item, unresolved identity, run price-cache hit, recon
+  /// cached post, or board timeout).
+  /// </summary>
   public LaneDecision? Lane { get; set; }
 
   /// <summary>
@@ -264,12 +221,55 @@ internal class PricingItem
   public StandingMemory.EvidenceSnapshot? LaneEvidence { get; set; }
 
   /// <summary>
-  /// Standing-listing reasons whose rule FIRED this pass (lane_held, slow_evict). Drives
-  /// self-heal: on the finally round, any open flag on this (item, retainer)
-  /// whose reason is NOT here has resolved and closes itself.
+  /// Standing-listing reasons whose rule FIRED this pass (<c>lane_held</c>, <c>crasher_seat</c>).
+  /// Drives self-heal: on pass completion, any open flag on this (item, retainer) whose reason is
+  /// NOT here has resolved and closes itself.
   /// </summary>
   public HashSet<string> RaisedFlagReasons { get; } = new();
 
   /// <summary>Action assigned by the user in the triage window. Used by the orchestrator.</summary>
   public StandingAction QueuedAction { get; set; } = StandingAction.None;
+
+  /// <summary>
+  /// Detached copy of this item with its own <see cref="RaisedFlagReasons"/> set.
+  /// <see cref="PricingPass.Decide"/> works on its own copy so decision evaluation never
+  /// mutates the live item directly; verdict application updates the live item afterward.
+  /// <c>PricingItemCopyTests</c> fails if a property is added and omitted here.
+  /// </summary>
+  internal PricingItem Copy()
+  {
+    var copy = new PricingItem
+    {
+      SlotIndex = SlotIndex,
+      ItemId = ItemId,
+      ItemName = ItemName,
+      IsHq = IsHq,
+      Quantity = Quantity,
+      RetainerName = RetainerName,
+      CurrentListingPrice = CurrentListingPrice,
+      MbPrice = MbPrice,
+      HistorySaleCount = HistorySaleCount,
+      HistoryMedianPrice = HistoryMedianPrice,
+      VendorPrice = VendorPrice,
+      Result = Result,
+      PriceChangePercent = PriceChangePercent,
+      FinalPrice = FinalPrice,
+      ReceiptId = ReceiptId,
+      RejectedPrice = RejectedPrice,
+      VendorFallbackFrom = VendorFallbackFrom,
+      BypassPriceGuards = BypassPriceGuards,
+      FromPriceCache = FromPriceCache,
+      CachedPost = CachedPost,
+      MbAwaitDeadline = MbAwaitDeadline,
+      MbAttempts = MbAttempts,
+      MbTimedOut = MbTimedOut,
+      MbDepthAtArm = MbDepthAtArm,
+      CommunityQueued = CommunityQueued,
+      Lane = Lane,
+      LaneEvidence = LaneEvidence,
+      QueuedAction = QueuedAction,
+    };
+    copy.RaisedFlagReasons.UnionWith(RaisedFlagReasons);
+    return copy;
+  }
 }

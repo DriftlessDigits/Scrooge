@@ -250,7 +250,7 @@ public class LaneDecisionTests
     // Plain market language: names the anchor, the rail, and the going rate -
     // the going rate speaks as the band (what actually cleared), not a median.
     Assert.Contains("undercut the cheapest listing (248,000)", d.Evidence);
-    Assert.Contains("2 listings at 54,999,900+ sit above the 3x ceiling", d.Evidence);
+    Assert.Contains("2 listings at 54,999,900+ ask past 3x what it sells for lately", d.Evidence);
     Assert.Contains("235,206", d.Evidence);
     Assert.DoesNotContain("median", d.Evidence);
   }
@@ -362,35 +362,38 @@ public class LaneDecisionTests
   }
 
   [Fact]
-  public void RowsAboveTheCeiling_CannotBeCutInFrontOf()
+  public void RowsAboveTheFlagLine_AreStillTheLine()
   {
-    // REWRITTEN to A10 (was: "all walls -> own the lane at 2x"). Nothing here is
-    // graded as a dreamer any more - the 400,000 and the 55M are simply above
-    // the rail on what we may write (3x the going rate), so the queue holds
-    // nobody we can get in front of and the tape prices the item instead.
+    // REWRITTEN to Board Pricing (2026-10-18; was A10: "above the rail, so the
+    // queue holds nobody and the tape prices the item"). The board sets the
+    // price. 400,000 is 3.4x what the item sold for lately - that is a flag on
+    // the row, not a reason to pretend the row is not there - and the walk cuts
+    // in front of it. The tape never writes a number while a seller is on the board.
     var d = LanePricing.Decide(L.Board(400_000, 55_000_000), L.Lane(117_603, 5), null, L.Cfg());
 
-    Assert.Equal(LaneOutcome.EmptyBoard, d.Outcome);
-    Assert.Equal(235_206, d.Anchor); // the band-less line, 2.0x, still under the 3x rail
-    Assert.False(d.AnchorIsListing);
-    Assert.Contains("above the 3x ceiling", d.Evidence);
+    Assert.Equal(LaneOutcome.Undercut, d.Outcome);
+    Assert.Equal(400_000, d.Anchor);
+    Assert.True(d.AnchorIsListing);
+    Assert.Equal(2, d.Census.Dreamers);
+    Assert.Contains($"2 listings at 400,000+ ask past 3x what it sells for lately", d.Evidence);
   }
 
   [Fact]
-  public void TheCeilingIsARailOnWhatWeWrite_NotAVerdictAboutTheSeller()
+  public void TheFlagLineIsNotAVerdict_EitherSideOfItIsASeller()
   {
-    // REWRITTEN to A10 (was: "just inside is competition, just outside is a
-    // wall"). 2,900 against a 1,000 going rate is a perfectly cuttable row -
-    // A8 called it competition and A10 does not call it anything. One gil the
-    // other side of the rail is not a different kind of seller; it is a price
-    // we are not allowed to write.
+    // REWRITTEN to Board Pricing (2026-10-18; was A10: "one gil over the rail is
+    // a price we are not allowed to write"). One gil either side of 3x the going
+    // rate is the same kind of seller: a row to cut in front of. The only thing
+    // the line changes is the count the surface shows.
     var inside = LanePricing.Decide(L.Board(2_900), L.Lane(1_000, 5), null, L.Cfg());
     var outside = LanePricing.Decide(L.Board(3_100), L.Lane(1_000, 5), null, L.Cfg());
 
     Assert.Equal(LaneOutcome.Undercut, inside.Outcome);
     Assert.Equal(2_900, inside.Anchor);
-    Assert.Equal(LaneOutcome.EmptyBoard, outside.Outcome);
-    Assert.Equal(2_000, outside.Anchor);
+    Assert.Equal(0, inside.Census.Dreamers);
+    Assert.Equal(LaneOutcome.Undercut, outside.Outcome);
+    Assert.Equal(3_100, outside.Anchor);
+    Assert.Equal(1, outside.Census.Dreamers);
   }
 
   [Fact]
@@ -420,15 +423,18 @@ public class LaneDecisionTests
   }
 
   [Fact]
-  public void OwnListingPlusOneLoneLowball_LeavesNobodyRealInTheQueue()
+  public void OwnListingPlusOneLoneLowball_StepsItAndListsAtTheBandTop()
   {
     // Our own lowball plus one foreign crazy: the first is not the market and
-    // the second is nonsense with nobody behind it, so the tape prices the item
-    // - and our own price is still never the anchor.
+    // the second is nonsense with nobody behind it, so the step is legal and the
+    // tape names the price - and our own price is still never the anchor. The
+    // board was not empty, and the verdict says a step, not EmptyBoard (Board
+    // Pricing ruling 2).
     var board = new List<LaneListing> { L.Own(60), new(110, IsOwn: false) };
     var d = LanePricing.Decide(board, L.Lane(1_000, 5), velocityPerDay: 0.02, L.Cfg());
 
-    Assert.Equal(LaneOutcome.EmptyBoard, d.Outcome);
+    Assert.Equal(LaneOutcome.CrazySkipped, d.Outcome);
+    Assert.False(d.AnchorIsListing);
     Assert.Equal(2_000, d.Anchor);
     Assert.Equal(1, d.CraziesSkipped);
     Assert.Contains("1 lone lowball at 110", d.Evidence);
@@ -446,14 +452,22 @@ public class LaneDecisionTests
   }
 
   [Fact]
-  public void OwnListingAmongForeignDreams_StillPricesOffTheTape()
+  public void OwnListingAmongForeignDreams_TheDreamIsStillTheLine()
   {
+    // REWRITTEN to Board Pricing (2026-10-18; was: "still prices off the tape").
+    // One foreign row at 55M over a 1,000 going rate is flagged - and it is the
+    // only seller on the board, so it is the line, and the walk cuts in front of
+    // it. The tape writes nothing while a seller stands there. What that costs
+    // when the one row is a troll wall is an ask that sits unsold, never gil
+    // given away; the step judgment has no "lone dreamer" clause on purpose
+    // (the Futon's 18 sellers at 889x the tape were honest).
     var board = new List<LaneListing> { L.Own(1_500), new(55_000_000, IsOwn: false) };
     var d = LanePricing.Decide(board, L.Lane(1_000, 5), null, L.Cfg());
 
-    Assert.Equal(LaneOutcome.EmptyBoard, d.Outcome);
-    Assert.Equal(2_000, d.Anchor);
-    Assert.Contains("above the 3x ceiling", d.Evidence);
+    Assert.Equal(LaneOutcome.Undercut, d.Outcome);
+    Assert.Equal(55_000_000, d.Anchor);
+    Assert.Equal(1, d.Census.Dreamers);
+    Assert.Contains($"1 listing at 55,000,000+ asks past 3x what it sells for lately", d.Evidence);
   }
 
   // ---- The thin gate: it gates the TAPE, not us (A10) ---------------------
@@ -657,10 +671,12 @@ public class A10SeedTests
   public void OneLonelyRowOnAnOtherwiseEmptyBoard_IsJudgedByTheTapeAlone()
   {
     // Nothing behind it means the board arm has nothing to say. The 3-gil Tiger
-    // Leather row is the receipt: skipped, and the tape prices the item.
+    // Leather row is the receipt: skipped, and the tape names the price - as a
+    // step, because the board was not empty (Board Pricing ruling 2).
     var d = LanePricing.Decide(L.Board(3), Lane, null, L.Cfg());
 
-    Assert.Equal(LaneOutcome.EmptyBoard, d.Outcome);
+    Assert.Equal(LaneOutcome.CrazySkipped, d.Outcome);
+    Assert.False(d.AnchorIsListing);
     Assert.Equal(1, d.CraziesSkipped);
     Assert.Equal(1_100, d.Anchor); // the band's top
   }
@@ -706,7 +722,7 @@ public class A10SeedTests
     // nonsense: the item lists at the top of what actually cleared.
     var d = LanePricing.Decide(L.Board(295), L.Banded(1_000, 1_000, 1_005, 2), null, L.Cfg(), currentPrice: 290);
 
-    Assert.Equal(LaneOutcome.EmptyBoard, d.Outcome);
+    Assert.Equal(LaneOutcome.CrazySkipped, d.Outcome);
     Assert.Equal(1_005, d.Anchor);
     Assert.Equal(1, d.CraziesSkipped);
   }
@@ -767,14 +783,16 @@ public class LaneNarrationTests
   }
 
   [Fact]
-  public void TheLine_StaysUnderTheCeiling()
+  public void TheLine_IsTheBandsTop_EvenPastThreeTimesTheGoingRate()
   {
-    // The rail is the hard cap in every direction: a band whose top runs past
-    // 3x the going rate cannot push the listing past it.
+    // REWRITTEN to Board Pricing ruling 3 (2026-10-18; was: "the rail caps the
+    // line at 3x"). On an empty board the price is the band's top and nothing
+    // else: a quarter of this item's sales cleared at 5,000 or more, and that is
+    // demonstrated clearing whatever multiple of the median it happens to be.
     var d = LanePricing.Decide(new List<LaneListing>(), L.Banded(500, 1_000, 5_000, 9), null, L.Cfg());
 
     Assert.Equal(LaneOutcome.EmptyBoard, d.Outcome);
-    Assert.Equal(3_000, d.Anchor);
+    Assert.Equal(5_000, d.Anchor);
   }
 
   [Fact]
@@ -786,7 +804,7 @@ public class LaneNarrationTests
 
     Assert.Equal(201, d.Anchor);
     Assert.Contains("undercut the cheapest listing (201)", d.Evidence);
-    Assert.Contains("2 listings at 6,001+ sit above the 3x ceiling", d.Evidence);
+    Assert.Contains("2 listings at 6,001+ ask past 3x what it sells for lately", d.Evidence);
   }
 
   [Fact]
@@ -810,8 +828,8 @@ public class LaneNarrationTests
     // board and they disagreed about whether anyone was standing on it.
     var d = LanePricing.Decide(L.Board(3), L.Banded(900, 1_000, 1_100, 12), null, L.Cfg());
 
-    Assert.Equal(LaneOutcome.EmptyBoard, d.Outcome);
-    Assert.Contains("stepped over 1 lone lowball at 3 - nobody real behind it", d.Evidence);
+    Assert.Equal(LaneOutcome.CrazySkipped, d.Outcome);
+    Assert.Contains("stepped over 1 lone lowball at 3 - nothing else on the board", d.Evidence);
     // The empty-board claim belongs to an empty board and nothing else.
     Assert.DoesNotContain("nothing real in the queue", d.Evidence);
     Assert.DoesNotContain("an empty board", d.Evidence);
@@ -831,13 +849,12 @@ public class LaneNarrationTests
   public void EmptyBoardReason_PrintsTheComputedAnchor_NotAMultiplier()
   {
     // Band-less line = 117,603 x 2.0 = 235,206. The reason must name the actual
-    // price, never make the reader multiply - and it must name what it could not
-    // cut in front of, with its cheapest price (07-25 finding #6).
-    var d = LanePricing.Decide(L.Board(400_000, 55_000_000), L.Lane(117_603, 5), null, L.Cfg());
+    // price, never make the reader multiply. (The board is genuinely empty here:
+    // since Board Pricing a board with sellers never reaches this sentence.)
+    var d = LanePricing.Decide(L.Board(), L.Lane(117_603, 5), null, L.Cfg());
 
     Assert.Equal(LaneOutcome.EmptyBoard, d.Outcome);
     Assert.Contains("235,206", d.Evidence);
-    Assert.Contains("400,000", d.Evidence);
     Assert.DoesNotContain("2.0x", d.Evidence);
     Assert.DoesNotContain("2x", d.Evidence);
   }
@@ -1532,17 +1549,20 @@ public class A11ClassifierTests
   }
 
   [Fact]
-  public void DreamersStayDreamers_TheRailAndTheClassifierCompose()
+  public void FlaggedRowsStayInLine_TheClassifierAndTheFlagCompose()
   {
-    // Above the 3x ceiling is still not in line. Crashers stepped, competitors
-    // undercut, dreamers unreachable - all three labels on one board.
+    // Crashers stepped, competitors undercut, and the 5,000 row flagged - in
+    // the sentence and the census, not out of the queue (Board Pricing 2026-10-18;
+    // it was "unreachable" before). Three labels on one board, same anchor.
     var d = LanePricing.Decide(L.Board(50, 60, 854, 860, 870, 887, 5_000),
       L.Banded(870, 880, 895, 47), null, L.Cfg());
 
     Assert.Equal(LaneOutcome.CrazySkipped, d.Outcome);
     Assert.Equal(854, d.Anchor);
     Assert.Equal(2, d.CraziesSkipped);
-    Assert.Contains("above the 3x ceiling", d.Evidence);
+    Assert.Equal(1, d.Census.Dreamers);
+    Assert.Equal(7, d.Census.Sellers);
+    Assert.Contains("1 listing at 5,000+ asks past 3x what it sells for lately", d.Evidence);
   }
 
   [Fact]
@@ -1753,34 +1773,26 @@ public class SarcenetClampTests
 
 /// <summary>
 /// The borrowed tape gets the same discipline as the item's own (Phase 3b): the
-/// NQ operand runs the full electorate pipeline - segment first, arithmetic
-/// second (A2) - so the number the HQ side borrows is the CURRENT NQ regime's,
-/// not June's. A stale regime's band top wearing a premium is the theory-of-value
-/// ghost this whole arc exists to kill.
+/// NQ operand is the NQ window - the last twenty NQ sales, every one voting -
+/// so the number the HQ side borrows is the one the item's own NQ lane would
+/// price off. Since Board Pricing ruling 3 (2026-10-18) no era is cut out of
+/// that window: a Zircon-shaped dump (seven fresh clears under thirteen older)
+/// is seven votes of twenty, and the going rate stays in the older pile until
+/// the half-life fades it. The pins below say so with the arithmetic.
 ///
-/// <para>These pin the COMPOSITION the pipeline performs (segment -> BuildLane ->
-/// band top). If anyone ever drops RegimeSegment out of that chain, the blended
-/// contrast below is what fails.</para>
+/// <para>These pin the COMPOSITION the pipeline performs (window -> BuildLane
+/// -> band top) and that the window is quality-filtered: HQ sales never reach
+/// the NQ operand.</para>
 /// </summary>
-public class NqOperandSegmentationTests
+public class NqOperandWindowTests
 {
-  /// <summary>The pipeline's operand build, verbatim: filter to NQ, newest first,
-  /// segment, build, band top.</summary>
+  /// <summary>The pipeline's operand build, verbatim: the NQ window, build, band top.</summary>
   private static long? NqOperand(IReadOnlyList<LaneSale> sales, LaneConfig cfg)
   {
-    var nqSales = sales.Where(s => !s.IsHq).OrderByDescending(s => s.Timestamp).ToList();
-    var segment = RegimeSegment.Resolve(nqSales, cfg, L.Now);
-    var lane = LanePricing.BuildLane(segment.Sales, isHq: false, cfg, L.Now);
+    var lane = LanePricing.BuildLane(LanePricing.Window(sales, isHq: false), isHq: false, cfg, L.Now);
     if (!LanePricing.CanSpeak(lane, cfg))
       return null;
     return (long)Math.Round(lane!.BandHigh);
-  }
-
-  /// <summary>The same build with segmentation removed - what the defect did.</summary>
-  private static long BlendedOperand(IReadOnlyList<LaneSale> sales, LaneConfig cfg)
-  {
-    var lane = LanePricing.BuildLane(sales, isHq: false, cfg, L.Now)!;
-    return (long)Math.Round(lane.BandHigh);
   }
 
   /// <summary>
@@ -1804,46 +1816,50 @@ public class NqOperandSegmentationTests
   }
 
   [Fact]
-  public void TheOperandComesFromTheFreshNqRegime_NotTheBlend()
+  public void TheOperandIsTheWholeNqWindowsBandTop_TheDumpIsSevenVotesOfTwenty()
   {
+    // Thirteen of twenty votes sit at 900-1,000 and carry the heavier half of
+    // the weight even after the half-life discounts them: the dump's seven
+    // (days 1-7) weigh 0.98 down to 0.85, 6.39 together; the thirteen (days
+    // 10-22) weigh 0.79 down to 0.60, 9.02 together; 15.41 in all. Three
+    // quarters is 11.56. The dump reaches 6.39, the three 900s 8.52, the three
+    // 925s 10.60, the three 950s 12.64 - so the band's top is 950.
     var cfg = L.Cfg();
     var ring = SlothNqRing();
 
     var operand = NqOperand(ring, cfg);
 
-    Assert.Equal(411, operand); // the fresh dump's band top
-    Assert.True(operand <= 439, "nothing in the current NQ regime cleared above 439");
+    Assert.Equal(950, operand);
+    Assert.True(operand > 439, "the going rate followed the seven-sale dump");
   }
 
   [Fact]
-  public void TheBlendedOperand_IsTheDefect_AndItReadsFarHigher()
+  public void TheOperandIsTheSameNumberTheItemsOwnNqLaneWouldPriceOff()
   {
-    // The contrast that gives the pin teeth: without segmentation the demoted
-    // old regime carries the vote and the HQ side borrows a price no NQ buyer
-    // has paid in over a week - then multiplies it by the premium.
+    // One window, one composition: the borrowed operand and the NQ lane the
+    // spine builds for the NQ item are the same lane.
     var cfg = L.Cfg();
     var ring = SlothNqRing();
 
-    var blended = BlendedOperand(ring, cfg);
+    var own = LaneEvaluation.Evaluate(ring, new List<LaneListing>(), false, false, cfg, L.Now, null, null, null);
 
-    Assert.True(blended > 439,
-      $"the un-segmented blend ({blended}) must sit above the whole fresh regime, or this fixture proves nothing");
-    Assert.NotEqual(blended, NqOperand(ring, cfg));
+    Assert.Equal(NqOperand(ring, cfg), (long)Math.Round(own.Lane!.BandHigh));
+    Assert.Equal(20, own.Lane.SampleCount);
   }
 
   [Fact]
-  public void TheHqSideBorrowsTheFreshNumber_AndPricesOffThat()
+  public void TheHqSideBorrowsTheWindowsNumber_AndPricesOffThat()
   {
-    // End to end at the seam: current-regime band top 411, plus the 25% premium.
+    // End to end at the seam: the NQ window's band top 950, plus the 25% premium.
     var cfg = L.Cfg();
     var operand = NqOperand(SlothNqRing(), cfg);
 
     var d = LanePricing.Decide(new List<LaneListing>(), L.Lane(1_214, 1), null, cfg, nqBandTop: operand);
 
     Assert.Equal(LaneOutcome.PremiumFromNq, d.Outcome);
-    Assert.Equal(514, d.Anchor); // 411 x 1.25
-    Assert.Contains("411", d.Evidence);
-    Assert.Contains("514", d.Evidence);
+    Assert.Equal(1_188, d.Anchor); // 950 x 1.25 = 1,187.5
+    Assert.Contains("950", d.Evidence);
+    Assert.Contains("1,188", d.Evidence);
   }
 
   [Fact]
@@ -1871,5 +1887,74 @@ public class NqOperandSegmentationTests
     };
 
     Assert.Null(NqOperand(ring, cfg));
+  }
+}
+
+public class LaneListingAndBuyerOrderTests
+{
+  [Theory]
+  [InlineData(false, false, true)]
+  [InlineData(true, false, true)]
+  [InlineData(false, true, false)]
+  [InlineData(true, true, true)]
+  public void InLane_FiltersNqOnlyWhenHqOnlyIsSet(bool isHq, bool hqOnly, bool expected)
+    => Assert.Equal(expected, LaneListing.InLane(isHq, hqOnly));
+
+  [Fact]
+  public void FromSnapshot_PreservesCombinedQueueForNqAndFiltersForHq()
+  {
+    var snapshot = new List<MarketEvents.BoardListing>
+    {
+      new("SellerA", 1, IsHq: false, UnitPrice: 500, IsOwn: false),
+      new("SellerB", 1, IsHq: true, UnitPrice: 400, IsOwn: true),
+      new("SellerC", 1, IsHq: true, UnitPrice: 600, IsOwn: false),
+    };
+
+    var combined = LaneListing.From(snapshot, hqOnly: false);
+    Assert.Equal(
+      [new LaneListing(500, false, false), new LaneListing(400, true, true), new LaneListing(600, false, true)],
+      combined);
+
+    var hqOnly = LaneListing.From(snapshot, hqOnly: true);
+    Assert.Equal(
+      [new LaneListing(400, true, true), new LaneListing(600, false, true)],
+      hqOnly);
+  }
+
+  [Fact]
+  public void FromGeneric_ProjectsArbitraryRowsWithHqFilter()
+  {
+    var source = new[]
+    {
+      (Price: 100L, Own: false, Hq: false),
+      (Price: 250L, Own: true, Hq: true),
+    };
+
+    var projected = LaneListing.From(source, hqOnly: true, x => x.Price, x => x.Own, x => x.Hq);
+    var single = Assert.Single(projected);
+    Assert.Equal(new LaneListing(250L, true, true), single);
+  }
+
+  [Fact]
+  public void BuyerOrder_SortsByPriceAscending_AndBreaksTiesTowardBetterQualityOnNq()
+  {
+    var listings = new List<MarketEvents.BoardListing>
+    {
+      new("SamePriceNq", 1, IsHq: false, UnitPrice: 500, IsOwn: false),
+      new("High", 1, IsHq: false, UnitPrice: 700, IsOwn: false),
+      new("SamePriceHq", 1, IsHq: true, UnitPrice: 500, IsOwn: false),
+      new("Low", 1, IsHq: false, UnitPrice: 300, IsOwn: false),
+    };
+
+    var nqOrder = listings.OrderBy(static l => l, LanePricing.BuyerOrder(itemIsHq: false)).ToList();
+    Assert.Equal(["Low", "SamePriceHq", "SamePriceNq", "High"], nqOrder.Select(l => l.Retainer));
+
+    var hqListings = new List<MarketEvents.BoardListing>
+    {
+      new("FirstNq", 1, IsHq: false, UnitPrice: 500, IsOwn: false),
+      new("SecondHq", 1, IsHq: true, UnitPrice: 500, IsOwn: false),
+    };
+    var hqOrder = hqListings.OrderBy(static l => l, LanePricing.BuyerOrder(itemIsHq: true)).ToList();
+    Assert.Equal(["FirstNq", "SecondHq"], hqOrder.Select(l => l.Retainer));
   }
 }

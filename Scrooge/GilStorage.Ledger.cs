@@ -1,7 +1,9 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Globalization;
 using ECommons.DalamudServices;
 using Microsoft.Data.Sqlite;
+using Scrooge.Capture;
 
 namespace Scrooge;
 
@@ -9,16 +11,17 @@ namespace Scrooge;
 /// The books: <c>gil_snapshots</c>, <c>retainer_snapshots</c>, <c>transactions</c>,
 /// <c>market_snapshots</c>, <c>category_groups</c> and <c>quotes</c>.
 ///
-/// <para>Every number the plugin quotes about where gil went comes from here — the
-/// snapshot trail that says how much there was, the transaction trail that says what
-/// moved it, and the rollups that group the second against the first. When the two
-/// trails disagree the gap is reported, not smoothed: see
-/// <see cref="GetUntrackedDeltas"/> and <see cref="GetLatestSnapshotGap"/>.</para>
+/// <para>Every number the plugin quotes about where gil went comes from here - the
+/// snapshot trail that records balances, the transaction trail that records movements,
+/// and rollups over transactions. When snapshot deltas and transactions disagree, the gap
+/// is logged via <see cref="GetLatestSnapshotGap"/> rather than added to Earned vs Spent;
+/// Earned vs Spent aggregates transactions only, and per-account checks live on the sitrep
+/// (<see cref="WalletAudit"/>, <see cref="SaleAudit"/>).</para>
 /// </summary>
 internal static partial class GilStorage
 {
   // =========================================================================
-  // Gil Tracking — Writes (called from GilTracker)
+  // Gil Tracking - Writes (called from GilTracker)
   // =========================================================================
 
   /// <summary>
@@ -56,15 +59,34 @@ internal static partial class GilStorage
     cmd.ExecuteNonQuery();
   }
 
-  /// <summary>Inserts a gil transaction (sale, purchase, etc.).</summary>
-  internal static void InsertTransaction(long timestamp, string direction, string source,
+  /// <summary>
+  /// Single write entry point for <c>transactions</c>: creates a row from one
+  /// <see cref="Booking"/> record. <see cref="Booking.WalletBacked"/> rides on the record
+  /// and is not stored. Returns the new row id.
+  /// </summary>
+  internal static long Book(Booking booking, SqliteTransaction? transaction = null) =>
+    InsertTransaction(booking.Timestamp, booking.Direction, booking.Source, booking.Amount,
+      booking.ItemId, booking.ItemName, booking.Category, booking.Quantity, booking.UnitPrice,
+      booking.IsHq, booking.RetainerName, booking.Counterparty, transaction,
+      isPending: booking.IsPending, marketCity: booking.MarketCity, context: booking.Context);
+
+  /// <summary>
+  /// Inserts a gil transaction (sale, purchase, etc.). Private: <see cref="Book"/> is the
+  /// only way in. <paramref name="marketCity"/>
+  /// (V50) is known only on the chat-captured retainer sale - the history hook's
+  /// packet carries no city, so a hook-first row books it empty and the promote
+  /// path leaves the chat row's city standing. <paramref name="context"/> (V52) is the
+  /// catchall's witness - what the game was doing when an unnamed delta landed.
+  /// </summary>
+  private static long InsertTransaction(long timestamp, string direction, string source,
       long amount, uint itemId, string itemName, string category, int quantity,
       int unitPrice, bool isHq, string retainerName, string counterparty,
-      SqliteTransaction? transaction = null, bool isPending = false)
+      SqliteTransaction? transaction = null, bool isPending = false, string marketCity = "", string context = "")
   {
     using var cmd = new SqliteCommand(
-      @"INSERT INTO transactions (timestamp, direction, source, amount, item_id, item_name, category, quantity, unit_price, is_hq, retainer_name, counterparty, is_pending)
-      VALUES (@ts, @dir, @src, @amt, @iid, @iname, @cat, @qty, @up, @hq, @ret, @cpty, @pending)",
+      @"INSERT INTO transactions (timestamp, direction, source, amount, item_id, item_name, category, quantity, unit_price, is_hq, retainer_name, counterparty, is_pending, market_city, context)
+      VALUES (@ts, @dir, @src, @amt, @iid, @iname, @cat, @qty, @up, @hq, @ret, @cpty, @pending, @city, @ctx);
+      SELECT last_insert_rowid();",
       _connection);
     cmd.Transaction = transaction;
     cmd.Parameters.AddWithValue("@ts", timestamp);
@@ -80,7 +102,146 @@ internal static partial class GilStorage
     cmd.Parameters.AddWithValue("@ret", retainerName);
     cmd.Parameters.AddWithValue("@cpty", counterparty);
     cmd.Parameters.AddWithValue("@pending", isPending ? 1 : 0);
-    cmd.ExecuteNonQuery();
+    cmd.Parameters.AddWithValue("@city", marketCity);
+    cmd.Parameters.AddWithValue("@ctx", context);
+    return (long)cmd.ExecuteScalar()!;
+  }
+
+  /// <summary>
+  /// Completes a teleport or fare row with its destination once ZoneInit fires:
+  /// <c>item_name</c> stores the territory place name and <c>counterparty</c> stores its
+  /// <c>PlaceNameZone</c> so split districts group as one city. Returns updated row count
+  /// (0 is logged as a warning by the caller).
+  /// </summary>
+  internal static int SetTeleportDestination(long rowId, string place, string zone)
+  {
+    using var cmd = new SqliteCommand(
+      "UPDATE transactions SET item_name = @place, counterparty = @zone WHERE id = @id AND source IN (@teleport, @fare)",
+      _connection);
+    cmd.Parameters.AddWithValue("@place", place);
+    cmd.Parameters.AddWithValue("@zone", zone);
+    cmd.Parameters.AddWithValue("@id", rowId);
+    cmd.Parameters.AddWithValue("@teleport", GilSources.Teleport);
+    cmd.Parameters.AddWithValue("@fare", GilSources.Fare);
+    return cmd.ExecuteNonQuery();
+  }
+
+  /// <summary>
+  /// Completes a repair row with the item count from "N items repaired." lines
+  /// (<c>RepairAdapter</c>): sets <c>quantity</c> and integer-floored <c>unit_price</c>.
+  /// Returns updated row count (0 is logged as a warning by the caller).
+  /// </summary>
+  internal static int SetRepairCount(long rowId, int quantity, int unitPrice)
+  {
+    using var cmd = new SqliteCommand(
+      "UPDATE transactions SET quantity = @qty, unit_price = @up WHERE id = @id AND source = 'repair'",
+      _connection);
+    cmd.Parameters.AddWithValue("@qty", quantity);
+    cmd.Parameters.AddWithValue("@up", unitPrice);
+    cmd.Parameters.AddWithValue("@id", rowId);
+    return cmd.ExecuteNonQuery();
+  }
+
+  /// <summary>
+  /// Reclaims a booked row in place (the capture door's reclaim, <c>Arbiter.Reclaim</c>; not a
+  /// migration re-file): a row that a later line names - a Challenge Log payout inside a FATE,
+  /// or at the bell after the catchall wait - takes the line's class, counterparty and context,
+  /// its retainer cleared, and keeps its gil, time, direction and item name. Only a row still
+  /// under <paramref name="fromSource"/> moves. Returns the rows it changed: zero when the id
+  /// names no such row, which the door logs at warning.
+  /// </summary>
+  internal static int ReclaimRow(long rowId, string fromSource, string source, string counterparty, string context)
+  {
+    using var cmd = new SqliteCommand(
+      "UPDATE transactions SET source = @src, counterparty = @cpty, context = @ctx, retainer_name = '' WHERE id = @id AND source = @from",
+      _connection);
+    cmd.Parameters.AddWithValue("@src", source);
+    cmd.Parameters.AddWithValue("@cpty", counterparty);
+    cmd.Parameters.AddWithValue("@ctx", context);
+    cmd.Parameters.AddWithValue("@id", rowId);
+    cmd.Parameters.AddWithValue("@from", fromSource);
+    return cmd.ExecuteNonQuery();
+  }
+
+  /// <summary>
+  /// Counts finalized <c>retainer_sale</c> rows matching <c>(item, second, quantity, gil)</c>.
+  /// Excludes <c>retainer_name</c> intentionally because manual history reads carry whatever
+  /// retainer name was last active (stale or blank), which would otherwise fail to dedup.
+  /// Returns a count so two genuine identical-second sales in one history list both book.
+  /// </summary>
+  internal static int CountSaleRows(uint itemId, long timestamp, int quantity, long amount)
+  {
+    using var cmd = new SqliteCommand(
+      @"SELECT COUNT(*) FROM transactions
+      WHERE source = 'retainer_sale' AND is_pending = 0
+        AND item_id = @iid AND timestamp = @ts AND quantity = @qty AND amount = @amt",
+      _connection);
+    cmd.Parameters.AddWithValue("@iid", (long)itemId);
+    cmd.Parameters.AddWithValue("@ts", timestamp);
+    cmd.Parameters.AddWithValue("@qty", quantity);
+    cmd.Parameters.AddWithValue("@amt", amount);
+    return Convert.ToInt32(cmd.ExecuteScalar());
+  }
+
+  /// <summary>
+  /// The raw feed, verbatim (V57). INSERT OR IGNORE on the packet's own identity: a
+  /// re-read of the same history adds nothing, a genuine repeat (repeat_no) is kept.
+  /// retainer_seen is recorded for the record and is NOT part of the key - it is the
+  /// executor's name, stale or blank outside a pinch. Returns 1 when the row is new.
+  /// </summary>
+  internal static int InsertSaleWitness(long receivedAt, long saleTs, uint itemId, bool isHq, int quantity,
+      long totalGil, string buyer, string retainerSeen, int repeatNo)
+  {
+    using var cmd = new SqliteCommand(
+      @"INSERT OR IGNORE INTO sale_witness (received_at, sale_ts, item_id, is_hq, quantity, total_gil, buyer, retainer_seen, repeat_no)
+        VALUES (@at, @ts, @iid, @hq, @qty, @gil, @buyer, @seen, @rep)",
+      _connection);
+    cmd.Parameters.AddWithValue("@at", receivedAt);
+    cmd.Parameters.AddWithValue("@ts", saleTs);
+    cmd.Parameters.AddWithValue("@iid", (long)itemId);
+    cmd.Parameters.AddWithValue("@hq", isHq ? 1 : 0);
+    cmd.Parameters.AddWithValue("@qty", quantity);
+    cmd.Parameters.AddWithValue("@gil", totalGil);
+    cmd.Parameters.AddWithValue("@buyer", buyer);
+    cmd.Parameters.AddWithValue("@seen", retainerSeen);
+    cmd.Parameters.AddWithValue("@rep", repeatNo);
+    return cmd.ExecuteNonQuery();
+  }
+
+  /// <summary>The wallet witness (V58): one row per change the game made to the wallet, with the state around it. Returns the new row id.</summary>
+  internal static long InsertGilWitness(long ts, long oldGil, long newGil, uint territory, string flags, string addons, string lastLine)
+  {
+    using var cmd = new SqliteCommand(
+      @"INSERT INTO gil_witness (ts, old_gil, new_gil, delta, territory, flags, addons, last_line)
+        VALUES (@ts, @old, @new, @delta, @terr, @flags, @addons, @line);
+        SELECT last_insert_rowid();",
+      _connection);
+    cmd.Parameters.AddWithValue("@ts", ts);
+    cmd.Parameters.AddWithValue("@old", oldGil);
+    cmd.Parameters.AddWithValue("@new", newGil);
+    cmd.Parameters.AddWithValue("@delta", newGil - oldGil);
+    cmd.Parameters.AddWithValue("@terr", (long)territory);
+    cmd.Parameters.AddWithValue("@flags", flags);
+    cmd.Parameters.AddWithValue("@addons", addons);
+    cmd.Parameters.AddWithValue("@line", lastLine);
+    return (long)cmd.ExecuteScalar()!;
+  }
+
+  /// <summary>A sale booked under a blank name learns its retainer when the same sale is read again with one.</summary>
+  internal static int BackfillRetainerName(uint itemId, long timestamp, int quantity, long amount, string retainerName)
+  {
+    if (string.IsNullOrEmpty(retainerName)) return 0;
+    using var cmd = new SqliteCommand(
+      @"UPDATE transactions SET retainer_name = @ret
+      WHERE source = 'retainer_sale' AND retainer_name = ''
+        AND item_id = @iid AND timestamp = @ts AND quantity = @qty AND amount = @amt",
+      _connection);
+    cmd.Parameters.AddWithValue("@ret", retainerName);
+    cmd.Parameters.AddWithValue("@iid", (long)itemId);
+    cmd.Parameters.AddWithValue("@ts", timestamp);
+    cmd.Parameters.AddWithValue("@qty", quantity);
+    cmd.Parameters.AddWithValue("@amt", amount);
+    return cmd.ExecuteNonQuery();
   }
 
   /// <summary>Checks if a transaction already exists (for deduplication).</summary>
@@ -98,7 +259,7 @@ internal static partial class GilStorage
 
   /// <summary>
   /// Deletes one pending retainer_sale row that duplicates an already-finalized sale.
-  /// Called when a hook entry matches an existing finalized row — the oldest pending
+  /// Called when a hook entry matches an existing finalized row - the oldest pending
   /// row with the same (item_id, quantity, amount) is the chat-captured twin of that
   /// finalized sale and should be dropped rather than left as an orphan.
   /// FIFO to match TryPromotePendingSale's 1:1 semantics: one hook entry resolves
@@ -130,7 +291,7 @@ internal static partial class GilStorage
   /// <summary>
   /// Tries to promote a pending retainer_sale row (inserted by the chat parser)
   /// to a finalized row using authoritative data from RetainerHistoryHook.
-  /// Match key: (item_id, quantity, amount). FIFO on collision — oldest pending
+  /// Match key: (item_id, quantity, amount). FIFO on collision - oldest pending
   /// promotes first. Returns true if a pending row was promoted, false if none matched.
   /// </summary>
   internal static bool TryPromotePendingSale(
@@ -180,30 +341,22 @@ internal static partial class GilStorage
   }
 
   // =========================================================================
-  // Gil Tracking — Reads (called from GilWindow)
+  // Gil Tracking - Reads (called from GilWindow)
   // =========================================================================
 
   /// <summary>
   /// Returns the latest snapshot for the Portfolio summary: latest known player gil
   /// paired with the latest known retainer balances. Player gil comes from the most
   /// recent gil_snapshots row (including zone_change captures). Retainer balances come
-  /// from the most recent snapshot that actually has retainer_snapshots rows — zone
+  /// from the most recent snapshot that actually has retainer_snapshots rows - zone
   /// changes only record player gil, so the latest snapshot and the latest retainer
   /// snapshot are not always the same row.
   /// </summary>
   internal static GilSnapshot? GetLatestSnapshot()
   {
-    // Latest snapshot (any source) — may be a zone_change row with no retainer data.
-    long timestamp, playerGil;
-    using (var snapCmd = new SqliteCommand(
-      "SELECT timestamp, player_gil FROM gil_snapshots ORDER BY timestamp DESC LIMIT 1",
-      _connection))
-    using (var snapReader = snapCmd.ExecuteReader())
-    {
-      if (!snapReader.Read()) return null;
-      timestamp = snapReader.GetInt64(0);
-      playerGil = snapReader.GetInt64(1);
-    } // snapReader disposed here before opening retReader
+    // Latest snapshot (any source) - may be a zone_change row with no retainer data.
+    if (GetLatestPlayerGilAndTimestamp() is not var (timestamp, playerGil))
+      return null;
 
     // Retainer balances from the most recent snapshot that has retainer rows.
     var retainerGil = new Dictionary<string, long>();
@@ -248,7 +401,6 @@ internal static partial class GilStorage
   internal static IReadOnlyList<(long Timestamp, long PlayerGil, long? RetainerGil)> GetTotalGilHistory()
   {
     var rows = new List<(long, long, long?)>();
-    var sw = System.Diagnostics.Stopwatch.StartNew();
     using var cmd = new SqliteCommand(
       @"SELECT s.timestamp, s.player_gil, SUM(r.gil) AS retainer_gil
         FROM gil_snapshots s
@@ -262,43 +414,16 @@ internal static partial class GilStorage
       long? retainer = reader.IsDBNull(2) ? null : reader.GetInt64(2);
       rows.Add((reader.GetInt64(0), reader.GetInt64(1), retainer));
     }
-    sw.Stop();
-    Svc.Log.Verbose($"[GilHistory] GetTotalGilHistory returned {rows.Count} rows in {sw.ElapsedMilliseconds}ms");
     return rows;
   }
 
-  /// <summary>Gets the N most recent retainer sales as SaleRecord objects.</summary>
-  internal static List<SaleRecord> GetRecentSales(int limit)
-  {
-    var sales = new List<SaleRecord>();
-    using var cmd = new SqliteCommand(
-      @"SELECT item_id, item_name, category, unit_price, quantity, is_hq,
-      retainer_name, counterparty, timestamp, is_pending
-      FROM transactions
-      WHERE direction = 'earned' AND source = 'retainer_sale'
-      ORDER BY timestamp DESC
-      LIMIT @limit",
-      _connection);
-    cmd.Parameters.AddWithValue("@limit", limit);
-    using var reader = cmd.ExecuteReader();
-    while (reader.Read())
-    {
-      sales.Add(new SaleRecord
-      {
-        ItemId = (uint)reader.GetInt64(0),
-        ItemName = reader.GetString(1),
-        Category = reader.GetString(2),
-        UnitPrice = reader.GetInt32(3),
-        Quantity = reader.GetInt32(4),
-        IsHQ = reader.GetInt32(5) != 0,
-        RetainerName = reader.GetString(6),
-        BuyerName = reader.GetString(7),
-        SaleTimestamp = reader.GetInt64(8),
-        IsPending = reader.GetInt32(9) != 0
-      });
-    }
-    return sales;
-  }
+  /// <summary>Gets the N most recent retainer sales as SaleRecord objects, backed by <c>transactions</c>.</summary>
+  internal static List<SaleRecord> GetRecentSales(int limit, int offset = 0, long? since = null)
+    => RetainerSalesQuery.Read(Connection, limit, offset, since);
+
+  /// <summary>Counts retainer sales backed by <c>transactions</c>.</summary>
+  internal static int GetRecentSaleCount(long? since = null)
+    => RetainerSalesQuery.Count(Connection, since);
 
   /// <summary>
   /// Count of retainer_sale rows still marked pending (not yet reconciled).
@@ -429,7 +554,7 @@ internal static partial class GilStorage
       var r = rows[i];
       if (r.RetainerGil.HasValue) lastRetainer = r.RetainerGil.Value;
       var total = r.PlayerGil + lastRetainer;
-      var day = DateTimeOffset.FromUnixTimeSeconds(r.Timestamp).LocalDateTime.ToString("yyyy-MM-dd");
+      var day = TodayNet.DayKey(r.Timestamp);
 
       if (day != currentDay)
       {
@@ -449,78 +574,9 @@ internal static partial class GilStorage
     return daily;
   }
 
-  /// <summary>
-  /// Computes untracked gil changes over a time range. Compares total snapshot diffs
-  /// against sum of tracked transactions. The gap is what we can't account for.
-  /// Returns (earned untracked, spent untracked) — both positive values.
-  /// </summary>
-  internal static (long UntrackedEarned, long UntrackedSpent) GetUntrackedDeltas(long? since = null)
-  {
-    // Get first and last snapshots in the range (player_gil + retainer carry-forward)
-    var history = GetTotalGilHistory();
-    if (history.Count < 2) return (0, 0);
-
-    // Find range boundaries
-    int startIdx = 0;
-    if (since.HasValue)
-    {
-      for (int i = 0; i < history.Count; i++)
-        if (history[i].Timestamp >= since.Value) { startIdx = i; break; }
-    }
-
-    // Walk through with carry-forward to get first and last total
-    long lastRetainer = 0;
-    bool hasRetainer = false;
-    long firstTotal = 0, lastTotal = 0;
-    long firstTotalTs = 0;
-    bool firstSet = false;
-
-    for (int i = 0; i < history.Count; i++)
-    {
-      if (history[i].RetainerGil.HasValue)
-      {
-        lastRetainer = history[i].RetainerGil!.Value;
-        hasRetainer = true;
-      }
-      if (!hasRetainer) continue;
-
-      var total = history[i].PlayerGil + lastRetainer;
-      if (i >= startIdx && !firstSet)
-      {
-        firstTotal = total;
-        firstTotalTs = history[i].Timestamp;
-        firstSet = true;
-      }
-      lastTotal = total;
-    }
-
-    if (!firstSet) return (0, 0);
-    var snapshotDelta = lastTotal - firstTotal;
-
-    // Sum tracked transactions within the snapshot window only.
-    // Using the user's `since` would include transactions before the first snapshot,
-    // whose gil is already baked into firstTotal — causing phantom untracked spend.
-    using var cmd = new SqliteCommand(
-      @"SELECT
-           COALESCE(SUM(CASE WHEN direction = 'earned' THEN amount ELSE 0 END), 0),
-           COALESCE(SUM(CASE WHEN direction = 'spent' THEN amount ELSE 0 END), 0)
-         FROM transactions WHERE timestamp >= @since",
-      _connection);
-    cmd.Parameters.AddWithValue("@since", firstTotalTs);
-    using var reader = cmd.ExecuteReader();
-    reader.Read();
-    var trackedEarned = reader.GetInt64(0);
-    var trackedSpent = reader.GetInt64(1);
-
-    var trackedNet = trackedEarned - trackedSpent;
-    var untracked = snapshotDelta - trackedNet;
-
-    if (untracked > 0)
-      return (untracked, 0);
-    if (untracked < 0)
-      return (0, -untracked);
-    return (0, 0);
-  }
+  /// <summary>SQL list of the sources that never touch total gil: moves (net zero across wallet + retainers) and phantom reads. The FC chest is outside the total, so its rows do touch it.</summary>
+  private static readonly string OffTotalSources =
+    $"'{GilSources.RetainerTransfer}', '{GilSources.PhantomRead}'";
 
   /// <summary>
   /// Computes untracked delta between the two most recent snapshots.
@@ -560,10 +616,10 @@ internal static partial class GilStorage
     var secondLastTs = history[history.Count - 2].Timestamp;
 
     using var cmd = new SqliteCommand(
-      @"SELECT
+      $@"SELECT
           COALESCE(SUM(CASE WHEN direction = 'earned' THEN amount ELSE 0 END), 0) -
           COALESCE(SUM(CASE WHEN direction = 'spent' THEN amount ELSE 0 END), 0)
-        FROM transactions WHERE timestamp >= @from AND timestamp <= @to",
+        FROM transactions WHERE timestamp >= @from AND timestamp <= @to AND source NOT IN ({OffTotalSources})",
       _connection);
     cmd.Parameters.AddWithValue("@from", secondLastTs);
     cmd.Parameters.AddWithValue("@to", lastTs);
@@ -635,9 +691,9 @@ internal static partial class GilStorage
   internal static List<RetainerSummary> GetRetainerSummary(long sinceTimestamp)
   {
     var results = new List<RetainerSummary>();
-    var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    var now = Plugin.Clock.UnixSeconds();
 
-    // Pending rows (is_pending=1) have no retainer attribution yet — exclude them
+    // Pending rows (is_pending=1) have no retainer attribution yet - exclude them
     // from the per-retainer summary so they don't show up under a blank row.
     using var cmd = new SqliteCommand(
       @"SELECT
@@ -753,7 +809,7 @@ internal static partial class GilStorage
     using var updateCmd = new SqliteCommand(
       "UPDATE quotes SET last_displayed = @now WHERE id = @id",
       _connection);
-    updateCmd.Parameters.AddWithValue("@now", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+    updateCmd.Parameters.AddWithValue("@now", Plugin.Clock.UnixSeconds());
     updateCmd.Parameters.AddWithValue("@id", pick.Id);
     updateCmd.ExecuteNonQuery();
 

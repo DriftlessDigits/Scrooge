@@ -1,5 +1,6 @@
 using ECommons.DalamudServices;
 using Lumina.Excel.Sheets;
+using Scrooge.Board;
 using System;
 using System.Collections.Generic;
 
@@ -7,7 +8,7 @@ namespace Scrooge;
 
 /// <summary>
 /// The routing brain's input aggregation layer. Assembles per-item evidence
-/// from storage, game sheets, and player state — the rules engine and the
+/// from storage, game sheets, and player state - the rules engine and the
 /// listing gate consume this instead of gathering their own inputs. The pure
 /// data types live in RoutingModels.cs (shared with the test project).
 /// </summary>
@@ -21,23 +22,10 @@ internal static class RoutingInputService
   {
     Dictionary<(uint, bool), (int, long, int?)> sales = [];
     Dictionary<(uint, bool), long> melts = [];
-    MeltPriorTable? meltPriors = null;
+    var meltPriors = MeltPriorTable.Empty;
 
     try { sales = GilStorage.GetLastSalePrices(); }
-    catch { /* storage unavailable — no sale evidence this batch */ }
-
-    // The book's maturity, once per batch (the new-vs-experienced grade, ruled
-    // 08-22). Two cheap COUNTs against indexed tables; unreadable counts leave
-    // the book graded experienced - see RoutingBatch.BookIsNew.
-    var bookIsNew = false;
-    try
-    {
-      var (bankedSales, almanacAnswers) = GilStorage.EvidenceCounts();
-      bookIsNew = BoardConfidence.IsNewBook(bankedSales, almanacAnswers);
-      if (bookIsNew)
-        Svc.Log.Debug($"[Routing] young book: {bankedSales} banked sales, {almanacAnswers} almanac answers - absence-based confidence withheld");
-    }
-    catch { /* storage unavailable - graded experienced */ }
+    catch { /* storage unavailable - no sale evidence this batch */ }
 
     try
     {
@@ -49,7 +37,7 @@ internal static class RoutingInputService
         FillVendorMatPrices(store);
 
         // ONE read of the yield rollup feeds both the per-item value and the
-        // banded prior — same rows, same mat prices, so the estimate and the
+        // banded prior - same rows, same mat prices, so the estimate and the
         // measurement can never be computed off different evidence.
         var summaries = store.ReadSourceSummary(0);
         melts = BuildMeltValues(summaries);
@@ -57,9 +45,9 @@ internal static class RoutingInputService
         Svc.Log.Debug($"[Routing] melt prior: {meltPriors.SolidBandCount} ilvl band(s) with enough melts to speak");
       }
     }
-    catch { /* storage unavailable — no melt evidence this batch */ }
+    catch { /* storage unavailable - no melt evidence this batch */ }
 
-    var ventures = GameSafe.VentureTokenCount();
+    var ventures = Plugin.Game.VentureTokens;
     if (ventures is int v)
       Svc.Log.Debug($"[Routing] venture stock: {v}");
 
@@ -72,19 +60,18 @@ internal static class RoutingInputService
     var cfg = Plugin.Configuration;
     return new RoutingBatch
     {
-      BookIsNew = bookIsNew,
       LastSales = sales,
       MeltValues = melts,
       MeltPriors = meltPriors,
       VentureStock = ventures,
       SealToGilRate = empirical ?? cfg.SealToGilRate,
       SealRateEmpirical = empirical is not null,
-      NowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+      NowUnix = Plugin.Clock.UnixSeconds(),
       Rules = new RoutingConfig
       {
         RoutingReviewBandPct = cfg.RoutingReviewBandPct,
         CommunityMinSamples = cfg.LaneMinHistorySamples,
-        VentureBandFull = cfg.VentureBandFull,
+        VentureBandFull = cfg.SealCurveFullBelow,
         SealCurveFullBelow = cfg.SealCurveFullBelow,
         SealCurveZeroAbove = cfg.SealCurveZeroAbove,
         SkillupWorthYellow = cfg.SkillupWorthYellow,
@@ -97,31 +84,28 @@ internal static class RoutingInputService
 
   /// <summary>
   /// Tops up <c>community_mat_prices</c> for yield materials our own boards have
-  /// never priced — the melt scale's missing weights (see <see cref="MeltYieldPrices"/>).
+  /// never priced - the melt scale's missing weights (see <see cref="MeltYieldPrices"/>).
   ///
-  /// <para>Deliberately NOT a new fetch path. It rides <see cref="UniversalisHistory"/>,
-  /// the same DC-scope settled-sale queue the community lane already uses: a
-  /// TryGet miss enqueues the item on that worker's debounce, its batch size, its
-  /// one-in-flight rule and its back-off, and a hit hands back sales this pass. So
-  /// the first batch that finds a hole queues it and scores on what it has; the
-  /// next one scores with the weight in place.</para>
+  /// <para>Rides <see cref="UniversalisHistory"/>, the DC-scope settled-sale queue
+  /// used by the community lane: a TryGet miss enqueues the item on that worker's
+  /// debounce, batch size, single-in-flight rule, and back-off, while a hit hands
+  /// back sales this pass.</para>
   ///
-  /// <para>Elemental catalysts never reach here — the worklist excludes them, which
-  /// is what makes their zero a ruling instead of a gap.</para>
+  /// <para>Elemental catalysts never reach here - the worklist excludes them so their
+  /// zero value is deliberate rather than a missing lookup.</para>
   ///
-  /// <para>A material Universalis has no sales for simply gets no row and keeps
-  /// reading 0; a fabricated price would be worse than a known hole.</para>
+  /// <para>A material with no Universalis sales gets no row and continues reading 0.</para>
   /// </summary>
   private static void FillCommunityMatPrices(DesynthYieldStore store)
   {
-    var now = System.DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    var now = Plugin.Clock.UnixSeconds();
     var wanted = store.MaterialsNeedingCommunityPrice(now);
     if (wanted.Count == 0) return;
 
     var landed = 0;
     foreach (var (itemId, isHq) in wanted)
     {
-      // Miss queues the fetch and returns null — the standing lazy contract.
+      // Miss queues the fetch and returns null - the standing lazy contract.
       if (UniversalisHistory.TryGet(itemId) is not { } sales) continue;
 
       // Median, not the last settle: one crazy sale must not become a
@@ -138,33 +122,29 @@ internal static class RoutingInputService
   }
 
   /// <summary>
-  /// Stamps <c>vendor_mat_prices</c> with each yield material's counter price — the
-  /// melt scale's FLOOR RUNG (see <see cref="MeltYieldPrices.ApplyV28"/> for the
-  /// receipt: Clear Demimateria III, 5,000 gil each, weighed at zero).
+  /// Stamps <c>vendor_mat_prices</c> with each yield material's counter price - the
+  /// melt scale's floor rung (see <see cref="MeltYieldPrices"/>).
   ///
-  /// <para><b>Nothing is fetched.</b> <c>Item.PriceLow</c> is Lumina sheet data —
-  /// already in memory, never stale, never rate-limited. That is exactly why the fill
-  /// lives here beside the community one rather than in the Universalis worker: the
-  /// valuation is SQL and Lumina is Dalamud-bound, so this is the seam where the
-  /// game's own numbers cross into the store.</para>
+  /// <para><b>Nothing is fetched.</b> <c>Item.PriceLow</c> is Lumina sheet data -
+  /// already in memory, never stale, never rate-limited. Living here beside the
+  /// community fill keeps SQL valuation and Dalamud Lumina access at one seam.</para>
   ///
-  /// <para>A PriceLow of 0 writes NOTHING. Two kinds of item read zero — elemental
-  /// catalysts (Drift's deliberate zero, and excluded from the worklist besides) and
-  /// current-tier gear SE has not yet given a sell value — and in both cases "the
-  /// counter pays nothing" is already what an absent row means.</para>
+  /// <para>A PriceLow of 0 writes nothing: elemental catalysts (excluded from the
+  /// worklist) and current-tier gear without a sell value leave the row absent,
+  /// meaning the vendor counter pays nothing.</para>
   /// </summary>
   private static void FillVendorMatPrices(DesynthYieldStore store)
   {
     var wanted = store.MaterialsNeedingVendorPrice();
     if (wanted.Count == 0) return;
 
-    var now = System.DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    var now = Plugin.Clock.UnixSeconds();
     var landed = 0;
     foreach (var itemId in wanted)
     {
-      if (!Svc.Data.GetExcelSheet<Item>().TryGetRow(itemId, out var row)) continue;
-      if (row.PriceLow == 0) continue;
-      store.UpsertVendorPrice(itemId, row.PriceLow, now);
+      var price = ItemCatalog.VendorPrice(itemId);
+      if (price <= 0) continue;
+      store.UpsertVendorPrice(itemId, price, now);
       landed++;
     }
 
@@ -172,10 +152,7 @@ internal static class RoutingInputService
       Svc.Log.Info($"[Melt] {landed} yield {(landed == 1 ? "material" : "materials")} floored at the vendor counter — gil the melt realizes whether or not anyone lists {(landed == 1 ? "it" : "them")}");
   }
 
-  /// <summary>
-  /// Per-quality melt values from the desynth ledger, keyed by source item.
-  /// Aggregation, so it lives here (the gate consumed it, but never owned it).
-  /// </summary>
+  /// <summary>Per-quality melt values aggregated from the desynth ledger, keyed by source item.</summary>
   internal static Dictionary<(uint ItemId, bool IsHq), long> BuildMeltValues(List<DesynthSourceSummary> summaries)
   {
     var melts = new Dictionary<(uint, bool), long>();
@@ -203,8 +180,7 @@ internal static class RoutingInputService
     {
       if (s.Attempts <= 0) continue;
       if (!sheet.TryGetRow(s.SourceItemId, out var row)) continue;
-      // Gear only: fish yields are trash (ruled 2026-08-28) and must not
-      // drag down the band average gear is scored against.
+      // Gear only: fish yields are trash and must not distort the gear band average.
       if (row.EquipSlotCategory.RowId == 0) continue;
       observations.Add(new MeltObservation((int)row.LevelItem.RowId, s.Attempts, s.YieldValue));
     }
@@ -213,38 +189,42 @@ internal static class RoutingInputService
 
   /// <summary>
   /// Assembles the inputs for one item variant. Returns null when the item
-  /// has no sheet row (event items, tokens) — nothing to route. Protections
+  /// has no sheet row (event items, tokens) - nothing to route. Protections
   /// are slot-level facts only the caller's scan can see; omit for contexts
   /// (like the Hawk listing gate) that don't route protected items anyway.
   /// </summary>
   internal static RoutingItemInputs? Collect(RoutingBatch batch, uint itemId, bool isHq,
     ItemProtections protections = default)
   {
+    // Every live batch is stamped once by BeginBatch. An unstamped one would make the
+    // write below read the clock a second time behind the batch's back, so it is a
+    // caller's bug, said out loud rather than papered over.
+    if (batch.NowUnix <= 0)
+      throw new InvalidOperationException(
+        "RoutingInputService.Collect was handed an unstamped batch (NowUnix 0) - batches come from BeginBatch");
+
     if (!Svc.Data.GetExcelSheet<Item>().TryGetRow(itemId, out var item))
       return null;
 
     var isEquipment = item.EquipSlotCategory.RowId != 0;
-    var fullId = isHq ? itemId + 1_000_000u : itemId;
+    var fullId = ItemVariant.Encode(itemId, isHq);
 
-    // Desynth skill state — the sheet's Desynth flag is the real
-    // desynthesizable test; repair class alone is a leaky proxy (finding
-    // #18: current-patch raid gear carries a repair class but Desynth=0,
-    // so the router piled it on an exit the game refuses). The flag is
-    // patch data - when SE lifts the restriction the next scan just
-    // starts routing these to desynth again, no code change.
+    // Desynth skill state - the sheet's Desynth flag is the authoritative
+    // desynthesizable test; repair class alone is insufficient because some gear
+    // carries a repair class with Desynth=0. Patch updates flip this flag
+    // automatically on the next scan.
     DesynthSkillupColor? color = null;
     var isDesynthable = item.Desynth != 0;
     var repairClass = (byte)item.ClassJobRepair.RowId;
-    // Any desynthable with a repair class grades — fish carry CUL and grant
-    // skill the same as gear (the old isEquipment gate structurally zeroed
-    // skillup worth out of every fish's melt score).
+    // Any desynthable with a repair class grades - fish carry CUL and grant
+    // skillups the same as gear.
     if (repairClass != 0 && isDesynthable)
       color = DesynthSkillup.Classify(
-        GameSafe.GetDesynthLevel(repairClass),
+        Plugin.Game.DesynthLevel(repairClass),
         (int)item.LevelItem.RowId,
         GameSafe.MaxDesynthLevel());
 
-    // Universalis almanac — marketable items only (untradable gear has no
+    // Universalis almanac - marketable items only (untradable gear has no
     // market to ask about). A cache miss queues an async fetch; this batch
     // evaluates on local evidence and the UI re-runs when the answer lands.
     var isMarketable = item.ItemSearchCategory.RowId != 0;
@@ -252,65 +232,21 @@ internal static class RoutingInputService
     if (isMarketable)
       market = UniversalisStats.TryGet(itemId, isHq);
 
-    // DC-scope settled sales (community history) — the almanac cross-check's
-    // evidence, and the whole of the LIST score's community case. Same
-    // miss-queues-a-fetch lifecycle as velocity above, so a window round
-    // self-warms the cache and re-runs when answers land; since V29 the cache
-    // comes back warm after a reload instead of forfeiting to melt.
+    // DC-scope settled sales (community history) - feeds the community substitute
+    // lane inside BoardCache.EvaluateBanked and the detail pane's DC line. Shares
+    // the miss-queues-a-fetch lifecycle above and persists across reloads.
     long? communityMedian = null;
     var communityCount = 0;
     if (isMarketable && UniversalisHistory.TryGet(itemId) is { } dcSales)
       (communityMedian, communityCount) = CommunityHistorySchema.Evidence(dcSales, isHq);
 
-    // THE SETTLED TAPE (F6, ruled 08-22): this world's banked sale ring, read
-    // through the lane's own builder - recency-weighted, no hard cutoff. One
-    // query against the ring index per marketable bag item; storage down means
-    // no witness, exactly like every other evidence leg here.
-    long? tapeMedian = null;
-    var tapeCount = 0;
-    double? tapeAgeDays = null;
-    if (isMarketable)
-      try
-      {
-        var ring = GilStorage.ReadSaleHistory(itemId);
-        if (ring.Count > 0)
-        {
-          var laneCfg = new LaneConfig
-          {
-            HalfLifeDays = LaneHalfLife.Resolve(itemId),
-            MinHistorySamples = Plugin.Configuration.LaneMinHistorySamples,
-          };
-          var laneSales = new List<LaneSale>(ring.Count);
-          foreach (var r in ring) laneSales.Add(new LaneSale(r.UnitPrice, r.SaleTime, r.IsHq));
-          if (LanePricing.BuildLane(laneSales, isHq, laneCfg,
-                DateTimeOffset.UtcNow.ToUnixTimeSeconds()) is { } tapeLane)
-          {
-            tapeMedian = (long)Math.Round(tapeLane.Median);
-            tapeCount = tapeLane.SampleCount;
-            tapeAgeDays = tapeLane.WeightedAgeDays;
-          }
-        }
-      }
-      catch { /* storage unavailable - the tape stays silent */ }
-
-    // THE LOOK'S TESTIMONY (ruled 08-23): a fresh banked recon decision with a
-    // price. One PK hit against decision_cache, same cost class as the tape read
-    // above; the freshness rule is the hawk's own (ONE definition of fresh). A
-    // held Look (null price) stays silent - "we looked, no price would carry" is
-    // not a witness for List.
-    long? lookAsk = null;
-    double? lookAgeHours = null;
-    if (isMarketable)
-      try
-      {
-        if (GilStorage.GetDecisionCache(itemId, isHq) is { DecidedPrice: long banked } look
-            && ReconFreshness.IsFresh(look.BankedAt, batch.NowUnix, Plugin.Configuration.ReconFreshHours))
-        {
-          lookAsk = banked;
-          lookAgeHours = batch.NowUnix > 0 ? (batch.NowUnix - look.BankedAt) / 3600.0 : null;
-        }
-      }
-      catch { /* storage unavailable - the Look stays silent */ }
+    // The List operand: what the pricing spine would list this variant at today from
+    // the banked board read and going rate (BoardCache.EvaluateBanked), matching
+    // Review's List cell and the relist preview. One snapshot read and one ring read
+    // per marketable bag item; storage unavailable yields no write.
+    ListWrite? write = null;
+    if (isMarketable && BoardCache.EvaluateBanked(itemId, isHq, currentAsk: null) is { } banked)
+      write = ListWrite.From(banked.Answer, banked.ScanAt, batch.NowUnix);
 
     return new RoutingItemInputs
     {
@@ -321,12 +257,11 @@ internal static class RoutingInputService
       IsEquipment = isEquipment,
       IsMarketable = isMarketable,
       IsDesynthable = isDesynthable,
-      VendorPrice = (int)item.PriceLow,
+      VendorPrice = ItemCatalog.VendorPrice(itemId),
       LastSale = batch.LastSales.TryGetValue((itemId, isHq), out var sale) ? sale : null,
-      // Age against the batch's one clock (SF-B2) - computed here so the rules
-      // stay pure and every item in the batch judges staleness from the same instant.
-      LastSaleAgeDays = batch.LastSales.TryGetValue((itemId, isHq), out var aged) && batch.NowUnix > 0
-        ? (int)((batch.NowUnix - aged.Timestamp) / 86400L)
+      // Age against the batch's single clock so every item judges staleness from the same instant.
+      LastSaleAgeDays = batch.LastSales.TryGetValue((itemId, isHq), out var aged)
+        ? Durations.WholeDays(batch.NowUnix - aged.Timestamp)
         : null,
       MeltValuePerAttempt = batch.MeltValues.TryGetValue((itemId, isHq), out var melt) ? melt : null,
       // The prior rides along for EVERY desynthable item; the rules engine is the
@@ -334,15 +269,11 @@ internal static class RoutingInputService
       // precedence lives at one seam instead of two.
       // Equipment only: the band table is gear knowledge, and the rules
       // engine refuses a fish-borrowed prior anyway - don't attach one.
-      MeltBandPrior = isEquipment && isDesynthable ? batch.MeltPriors?.For((int)item.LevelItem.RowId) : null,
+      MeltBandPrior = batch.MeltPriors.For((int)item.LevelItem.RowId, isEquipment, isDesynthable),
       SealValue = GcSeals.For(itemId),
       MarketVelocity = market?.Velocity,
       MarketLastSaleDays = market?.LastSaleDaysAgo,
-      LocalTapeMedian = tapeMedian,
-      LocalTapeSampleCount = tapeCount,
-      LocalTapeAgeDays = tapeAgeDays,
-      LookAsk = lookAsk,
-      LookAgeHours = lookAgeHours,
+      Write = write,
       CommunityMedian = communityMedian,
       CommunitySampleCount = communityCount,
       DesynthColor = color,

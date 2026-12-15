@@ -267,7 +267,7 @@ public class FlowPlanTests
   public void HaltFor_NamesWhatDiedAndWhatWouldClearIt()
   {
     var halt = FlowPlan.HaltFor(RoundStage.BellRun, "every retainer's sell list is full");
-    Assert.StartsWith("Bell run halted", halt.Message);
+    Assert.StartsWith("Retainers halted", halt.Message);
     Assert.Contains("Resume", halt.Message);
   }
 
@@ -431,5 +431,164 @@ public class FlowPlanTests
   {
     Assert.False(RunCompletion.Done(RunKind.Bell).Facts.ItemsProcessed > 0);
     Assert.True(RunCompletion.Done(RunKind.Bell, new RunFacts(null, 12)).Facts.ItemsProcessed > 0);
+  }
+
+  // ========================================================================
+  // A full fleet is a completion (ruled 2026-11-01)
+  // ========================================================================
+
+  /// <summary>
+  /// THE HAND-OFF, end to end over the pure halves: a bell that runs out of sell slots
+  /// mid-run reports Done (<c>RunFlow.ReportDone</c>, like every executor - its transcript
+  /// already carries the unlisted line), the round does not halt over it, the stage
+  /// marks done, and the cursor's next stage is the turn-in - although the bell still
+  /// "has work" (the stranded items are still in the bag and still listable). Before the
+  /// ruling the hawk died here and the Round halted with the turn-in pending.
+  /// </summary>
+  [Fact]
+  public void AFullFleet_CompletesTheBell_AndTheCursorMovesOnToTheTurnIn()
+  {
+    var completion = RunCompletion.Done(RunKind.Bell, new RunFacts(null, 18));
+
+    Assert.Null(completion.Reason); // a run's own transcript says its line, so no note rides along
+    Assert.Equal(FlowReaction.None, FlowPlan.Reaction(
+      completion, roundActive: true, roundHalted: false, s => s == RoundStage.BellRun));
+    Assert.True(FlowPlan.MarksStageDone(completion, RoundStage.BellRun));
+
+    // The conductor applies the mark; the cursor reads it.
+    var plan = new RoundPlan();
+    plan.Start(DateTimeOffset.FromUnixTimeSeconds(1_700_000_000));
+    foreach (var stage in new[] { RoundStage.Pinch, RoundStage.Recon, RoundStage.Triage, RoundStage.Desynth })
+      plan.MarkDone(stage);
+    Assert.Equal(RoundStage.BellRun, plan.Next(_ => true));
+    plan.MarkDone(FlowPlan.StageOf(completion.Kind)!.Value);
+
+    Assert.Equal(RoundStage.TurnIn, plan.Next(_ => true));
+    Assert.False(plan.Halted);
+  }
+
+  /// <summary>
+  /// THE BELL'S ROAD, all three answers: a queued hop reports nothing here (the run
+  /// reports for itself); a fleet full at the door is the same completion with no run
+  /// behind it, carrying the unlisted line for the Round's transcript; a roster the bell
+  /// could not read is a real bell failure, and the Round halts on it.
+  /// </summary>
+  [Fact]
+  public void TheBellsRoad_FullAtTheDoorCompletes_AnUnreadRosterDies()
+  {
+    var note = BellEnding.FleetFull(["Iron Ingot"], []).Unlisted;
+
+    Assert.Null(BellRoad.Ending(SellViewRoad.Enqueued, null));
+
+    var full = BellRoad.Ending(SellViewRoad.AllFull, note)!.Value;
+    Assert.Equal(RunKind.Bell, full.Kind);
+    Assert.Equal(RunOutcome.Complete, full.Outcome);
+    Assert.Equal(RunFacts.None, full.Facts);
+    Assert.Equal(note, full.Reason);
+    Assert.True(FlowPlan.MarksStageDone(full, RoundStage.BellRun));
+    Assert.Equal(FlowReaction.None, FlowPlan.Reaction(
+      full, roundActive: true, roundHalted: false, s => s == RoundStage.BellRun));
+
+    var died = BellRoad.Ending(SellViewRoad.NoRoster, null)!.Value;
+    Assert.Equal(RunOutcome.Aborted, died.Outcome);
+    Assert.Equal("the bell could not read the retainer roster", died.Reason);
+    Assert.False(FlowPlan.MarksStageDone(died, RoundStage.BellRun));
+    Assert.Equal(FlowReaction.Halt, FlowPlan.Reaction(
+      died, roundActive: true, roundHalted: false, s => s == RoundStage.BellRun));
+  }
+
+  /// <summary>
+  /// A REAL bell failure still dies and still halts: the ruling made one ending a
+  /// completion, not every ending.
+  /// </summary>
+  [Fact]
+  public void ARealBellFailure_StillHaltsTheRound()
+  {
+    var died = RunCompletion.Died(RunKind.Bell, "a step timed out and the task queue died");
+
+    Assert.Equal(FlowReaction.Halt, FlowPlan.Reaction(
+      died, roundActive: true, roundHalted: false, s => s == RoundStage.BellRun));
+    Assert.False(FlowPlan.MarksStageDone(died, RoundStage.BellRun));
+  }
+
+  // ========================================================================
+  // Recon at a full fleet is omitted (ruled 2026-11-01, "skip with a note"; named "omitted")
+  // ========================================================================
+
+  /// <summary>
+  /// Only the all-full road omits. A queued hop reports nothing here (the run reports
+  /// for itself); a roster the hop could not read still dies, in today's words.
+  /// </summary>
+  [Fact]
+  public void ReconOnTheRoad_OnlyTheAllFullRoadOmits()
+  {
+    Assert.Null(ReconOmission.Ending(SellViewRoad.Enqueued));
+
+    var omitted = ReconOmission.Ending(SellViewRoad.AllFull)!.Value;
+    Assert.Equal(RunKind.Recon, omitted.Kind);
+    Assert.Equal(RunOutcome.Omitted, omitted.Outcome);
+    Assert.Equal("price check omitted, every sell list is full (20/20)", omitted.Reason);
+    Assert.Equal(RunFacts.None, omitted.Facts);
+
+    var died = ReconOmission.Ending(SellViewRoad.NoRoster)!.Value;
+    Assert.Equal(RunOutcome.Aborted, died.Outcome);
+    Assert.Equal("bag scan could not read the retainer roster", died.Reason);
+    Assert.Equal(FlowReaction.Halt, FlowPlan.Reaction(
+      died, roundActive: true, roundHalted: false, s => s == RoundStage.Recon));
+  }
+
+  /// <summary>
+  /// An omission read no board, so it dates no Look: the checkpoint gate refuses it exactly as
+  /// it refuses a death, while a completed recon still may stamp.
+  /// </summary>
+  [Fact]
+  public void AnOmittedRecon_StampsNoLook()
+  {
+    Assert.False(FlowPlan.MayStampLook(ReconOmission.FullFleet));
+    Assert.False(FlowPlan.MayStampLook(RunCompletion.Died(RunKind.Recon, "x")));
+    Assert.True(FlowPlan.MayStampLook(RunCompletion.Done(RunKind.Recon)));
+    Assert.True(FlowPlan.MayStampLook(RunCompletion.Done(RunKind.Pinch)));
+    Assert.False(FlowPlan.MayStampLook(RunCompletion.Done(RunKind.Bell)));
+  }
+
+  /// <summary>
+  /// THE WHOLE CHAIN AT 200/200, over the pure halves the conductor applies: recon at a
+  /// full fleet omits recon and marks without halting or stamping a Look; the hinge still waits
+  /// on the player's Continue; the bell takes the full-fleet road and completes; the
+  /// cursor offers the turn-in. Before the rulings the Round halted at recon.
+  /// </summary>
+  [Fact]
+  public void AFullFleet_OmitsRecon_CompletesTheBell_AndOffersTheTurnIn()
+  {
+    var plan = new RoundPlan();
+    plan.Start(DateTimeOffset.FromUnixTimeSeconds(1_700_000_000));
+    plan.MarkDone(RoundStage.Pinch);
+    Assert.Equal(RoundStage.Recon, plan.Next(_ => true));
+
+    // Recon, fired by the round, finds every sell list full.
+    var recon = ReconOmission.Ending(SellViewRoad.AllFull)!.Value;
+    Assert.Equal(FlowReaction.None, FlowPlan.Reaction(
+      recon, roundActive: true, roundHalted: false, s => s == RoundStage.Recon));
+    Assert.False(FlowPlan.MayStampLook(recon));
+    Assert.True(FlowPlan.MarksStageDone(recon, RoundStage.Recon));
+    plan.MarkDone(FlowPlan.StageOf(recon.Kind)!.Value);
+    Assert.False(plan.Halted);
+
+    // The hinge is the player's press, as always; the melt has nothing to do tonight.
+    Assert.Equal(RoundStage.Triage, plan.Next(_ => true));
+    plan.MarkDone(RoundStage.Triage);
+    bool HasWork(RoundStage s) => s != RoundStage.Desynth;
+    Assert.Equal(RoundStage.BellRun, plan.Next(HasWork));
+
+    // The bell, at the same full fleet: no run starts, nothing posts, it completes.
+    var bell = BellRoad.Ending(SellViewRoad.AllFull,
+      BellEnding.FleetFull(["Iron Ingot", "Cotton Cloth"], []).Unlisted)!.Value;
+    Assert.Equal(FlowReaction.None, FlowPlan.Reaction(
+      bell, roundActive: true, roundHalted: false, s => s == RoundStage.BellRun));
+    Assert.True(FlowPlan.MarksStageDone(bell, RoundStage.BellRun));
+    plan.MarkDone(FlowPlan.StageOf(bell.Kind)!.Value);
+
+    Assert.Equal(RoundStage.TurnIn, plan.Next(HasWork));
+    Assert.False(plan.Halted);
   }
 }

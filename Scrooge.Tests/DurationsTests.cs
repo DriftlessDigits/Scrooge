@@ -1,3 +1,4 @@
+using System.Globalization;
 using Scrooge;
 using Xunit;
 
@@ -151,5 +152,66 @@ public class DurationsTests
     // And the run log holds "hours" a day longer than the table grammar does.
     Assert.Equal("1d ago", Durations.Ago(100000));
     Assert.Equal("27 hours old", RunLogVoice.Age(100000));
+  }
+
+  // ---- WholeDays, DaysAgo, Clock -----------------------------------------
+
+  [Theory]
+  [InlineData(-5, 0)]
+  [InlineData(0, 0)]
+  [InlineData(86399, 0)]
+  [InlineData(86400, 1)]
+  [InlineData(259200, 3)]
+  public void WholeDays_FloorsAndClampsNegativeToZero(long seconds, int expected)
+    => Assert.Equal(expected, Durations.WholeDays(seconds));
+
+  [Fact]
+  public void WholeDays_ClampsLargeSecondsWithoutOverflow()
+    => Assert.Equal(int.MaxValue, Durations.WholeDays(long.MaxValue));
+
+  [Theory]
+  [InlineData(1_800_000_000L, 0, 1_800_000_000L)]
+  [InlineData(1_800_000_000L, 7, 1_800_000_000L - 7L * 86400L)]
+  [InlineData(1_800_000_000L, 90, 1_800_000_000L - 90L * 86400L)]
+  public void DaysAgo_SubtractsWholeDaysInSeconds(long nowUnix, int days, long expected)
+    => Assert.Equal(expected, Durations.DaysAgo(nowUnix, days));
+
+  [Theory]
+  [InlineData(-5, "0s")]
+  [InlineData(0, "0s")]
+  [InlineData(45, "45s")]
+  [InlineData(59, "59s")]
+  [InlineData(60, "1m 00s")]
+  [InlineData(65, "1m 05s")]
+  [InlineData(75, "1m 15s")]
+  [InlineData(3661, "61m 01s")]
+  public void ClockSeconds_FormatsMinuteSecondCountdown(long seconds, string expected)
+    => Assert.Equal(expected, Durations.Clock(seconds));
+
+  [Theory]
+  [InlineData(-2.0, "0s")]
+  [InlineData(0.0, "0s")]
+  [InlineData(45.9, "45s")]
+  [InlineData(65.0, "1m 05s")]
+  [InlineData(125.0, "2m 05s")]
+  public void ClockTimeSpan_FormatsMinuteSecondCountdown(double seconds, string expected)
+    => Assert.Equal(expected, Durations.Clock(TimeSpan.FromSeconds(seconds)));
+
+  [Fact]
+  public void Formatting_UsesInvariantDecimalPointRegardlessOfCurrentCulture()
+  {
+    var prior = CultureInfo.CurrentCulture;
+    try
+    {
+      CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("de-DE");
+      Assert.Equal("1.5h", Durations.Span(5400));
+      Assert.Equal("27.7h", Durations.Elapsed(100000));
+      Assert.Equal("1.5d", Durations.Elapsed(129600));
+      Assert.Equal("1m 05s", Durations.Clock(65));
+    }
+    finally
+    {
+      CultureInfo.CurrentCulture = prior;
+    }
   }
 }

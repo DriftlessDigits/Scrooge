@@ -105,4 +105,26 @@ public class CofferLogicTests
 
     Assert.Empty(CofferLogic.NewItems(before, after));
   }
+
+  [Fact]
+  public void WaitSettled_WaitsForYieldAfterDropUntilYieldLandsOrGraceExpires()
+  {
+    // Coffer dropped on frame 1, reward packet not yet landed: keep waiting inside grace.
+    Assert.False(CofferLogic.WaitSettled(
+      cofferDropped: true, yieldLanded: false, nowMs: 1_100, deadlineMs: 10_000, dropGraceDeadlineMs: 2_500));
+
+    // Reward packet lands a frame later: settle immediately.
+    Assert.True(CofferLogic.WaitSettled(
+      cofferDropped: true, yieldLanded: true, nowMs: 1_150, deadlineMs: 10_000, dropGraceDeadlineMs: 2_500));
+
+    // Grace expires without a bag delta: settle so the rider never stalls.
+    Assert.True(CofferLogic.WaitSettled(
+      cofferDropped: true, yieldLanded: false, nowMs: 2_501, deadlineMs: 10_000, dropGraceDeadlineMs: 2_500));
+
+    // Overall timeout expires before coffer even drops: settle without stalling.
+    Assert.False(CofferLogic.WaitSettled(
+      cofferDropped: false, yieldLanded: false, nowMs: 9_999, deadlineMs: 10_000, dropGraceDeadlineMs: null));
+    Assert.True(CofferLogic.WaitSettled(
+      cofferDropped: false, yieldLanded: false, nowMs: 10_001, deadlineMs: 10_000, dropGraceDeadlineMs: null));
+  }
 }

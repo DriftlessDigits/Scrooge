@@ -9,7 +9,7 @@ namespace Scrooge;
 /// <c>market_events</c> tables, plus the pass-throughs to the banked sale-history and
 /// community-history schemas.
 ///
-/// <para>A scan is not stored as a fact but as a diff against the last one — see
+/// <para>A scan is not stored as a fact but as a diff against the last one - see
 /// <see cref="ApplyBoardScan"/>, which turns two board states into appearance,
 /// price-change and disappearance events. The events are the durable part; the
 /// snapshot is only the baseline for the next diff.</para>
@@ -28,8 +28,12 @@ internal static partial class GilStorage
     return cmd.ExecuteScalar() is long l ? l : 0;
   }
 
+  /// <summary>Whether any retainer scan exists in <c>market_snapshots</c>; false when unavailable.</summary>
+  internal static bool HasAnyRetainerScan()
+    => StorageAvailable && ColdStartCard.HasAnyRetainerScan(_connection);
+
   // =========================================================================
-  // Market memory (V19) — append-diff events + current-board snapshot
+  // Market memory (V19) - append-diff events + current-board snapshot
   // =========================================================================
 
   private static string EventKindTag(MarketEvents.EventKind k) => k switch
@@ -47,7 +51,7 @@ internal static partial class GilStorage
   };
 
   /// <summary>
-  /// The stored current-board snapshot for one item — the prior scan the next diff
+  /// The stored current-board snapshot for one item - the prior scan the next diff
   /// compares against. Returns the listings plus the timestamp of the scan that
   /// produced them (0 when the item has never been scanned), which becomes the
   /// next event's seen_after (the window's start).
@@ -75,7 +79,7 @@ internal static partial class GilStorage
   /// <summary>
   /// The ONE write path for market memory (design Section 3): diffs the incoming
   /// board for an item against the stored snapshot, APPENDS the resulting events, and
-  /// REPLACES the snapshot with the new board — atomically. Every board packet that
+  /// REPLACES the snapshot with the new board - atomically. Every board packet that
   /// reaches a pricing door runs this, even for items the pricer skips (the
   /// observation was made, record it). Foreign timing is the (seen_after, seen_by)
   /// window only; own disappearances land as 'pulled'/observed, upgradeable to
@@ -153,7 +157,7 @@ internal static partial class GilStorage
   /// <summary>
   /// Banks one item's MB history window into sale_history (V23) and ring-prunes
   /// what it touched, atomically. Returns how many rows the database actually
-  /// took (re-seen entries dedup to zero). SQL lives in SaleHistorySchema —
+  /// took (re-seen entries dedup to zero). SQL lives in SaleHistorySchema -
   /// Dalamud-free and linked-source tested against a real SQLite DB.
   /// </summary>
   internal static int BankSaleHistory(IReadOnlyList<SaleHistorySchema.SaleRow> sales)
@@ -165,34 +169,18 @@ internal static partial class GilStorage
     => SaleHistorySchema.NewestSaleTime(Connection, itemId, isHq);
 
   /// <summary>
-  /// The book's experience, counted (the new-vs-experienced grade, ruled 08-22):
-  /// banked settled sales and warmed almanac rows. Two COUNT(*)s, called once per
-  /// routing batch.
-  /// </summary>
-  internal static (long BankedSales, long AlmanacAnswers) EvidenceCounts()
-  {
-    long Count(string sql)
-    {
-      using var cmd = new Microsoft.Data.Sqlite.SqliteCommand(sql, Connection);
-      return Convert.ToInt64(cmd.ExecuteScalar());
-    }
-    return (Count("SELECT COUNT(*) FROM sale_history"),
-            Count("SELECT COUNT(*) FROM universalis_stats"));
-  }
-
-  /// <summary>
-  /// Reads one item's banked tape back — both qualities, newest sale first. This is
+  /// Reads one item's banked tape back - both qualities, newest sale first. This is
   /// the lane's evidence source: the packet banks at OnHistoryReceived and the lane
   /// reads the RING, so a slow mover prices off months of accumulated tape instead
   /// of the single ~20-entry window this visit happened to catch. SQL lives in
-  /// SaleHistorySchema — Dalamud-free and linked-source tested.
+  /// SaleHistorySchema - Dalamud-free and linked-source tested.
   /// </summary>
   internal static List<SaleHistorySchema.BankedSale> ReadSaleHistory(uint itemId, int limit = SaleHistorySchema.RingKeep)
     => SaleHistorySchema.ReadRing(Connection, itemId, limit);
 
   /// <summary>
   /// Banks one Universalis community-history round for a DC (V29). Framework
-  /// thread only — the fetch worker marshals here. SQL lives in
+  /// thread only - the fetch worker marshals here. SQL lives in
   /// CommunityHistorySchema.
   /// </summary>
   internal static void UpsertCommunityHistory(string scope,
@@ -200,7 +188,7 @@ internal static partial class GilStorage
     => CommunityHistorySchema.UpsertRounds(Connection, scope, rounds);
 
   /// <summary>
-  /// Every still-fresh community round banked for a DC, keyed by item — what the
+  /// Every still-fresh community round banked for a DC, keyed by item - what the
   /// history cache warms itself from at a cold start, so the list score's DC
   /// evidence is present on the first round after a reload instead of trickling
   /// back over the next ten minutes. Rounds the TTL has already made invisible

@@ -1,0 +1,148 @@
+{
+ "repair": [],
+ "mb_purchase": [
+  {
+   "id": 950,
+   "ts": 1792202735,
+   "old_gil": 24315920,
+   "new_gil": 24284424,
+   "delta": -31496,
+   "territory": 129,
+   "flags": "NormalConditions|OccupiedInEvent",
+   "addons": "ItemSearch|ItemSearchResult",
+   "last_line": "",
+   "book_amount": 31496,
+   "book_item": "Majestic Polish",
+   "book_qty": 1
+  },
+  {
+   "id": 949,
+   "ts": 1792202723,
+   "old_gil": 24362011,
+   "new_gil": 24315920,
+   "delta": -46091,
+   "territory": 129,
+   "flags": "NormalConditions|OccupiedInEvent",
+   "addons": "ItemSearch|ItemSearchResult",
+   "last_line": "",
+   "book_amount": 46091,
+   "book_item": "Ascendant Twine",
+   "book_qty": 1
+  }
+ ],
+ "quest_reward": [
+  {
+   "id": 112,
+   "ts": 1789320862,
+   "old_gil": 23264795,
+   "new_gil": 23264903,
+   "delta": 108,
+   "territory": 148,
+   "flags": "NormalConditions",
+   "addons": "",
+   "last_line": "[57] “The Wilds Call” complete!",
+   "book_amount": 108,
+   "book_item": "The Wilds Call",
+   "book_qty": 1
+  },
+  {
+   "id": 107,
+   "ts": 1789317849,
+   "old_gil": 23265755,
+   "new_gil": 23265955,
+   "delta": 200,
+   "territory": 548,
+   "flags": "NormalConditions|BetweenAreas|BetweenAreas51|BoundByDuty56",
+   "addons": "",
+   "last_line": "[57] “Interact with the Battlefield” complete.",
+   "book_amount": 200,
+   "book_item": "Interact with the Battlefield",
+   "book_qty": 1
+  }
+ ],
+ "fate_reward": [],
+ "duty_reward": [
+  {
+   "id": 108,
+   "ts": 1789318090,
+   "old_gil": 23265955,
+   "new_gil": 23266255,
+   "delta": 300,
+   "territory": 552,
+   "flags": "NormalConditions|BoundByDuty|BoundByDuty56",
+   "addons": "",
+   "last_line": "[57] “Final Exercise” complete.",
+   "book_amount": 300,
+   "book_item": "Final Exercise",
+   "book_qty": 1
+  },
+  {
+   "id": 107,
+   "ts": 1789317849,
+   "old_gil": 23265755,
+   "new_gil": 23265955,
+   "delta": 200,
+   "territory": 548,
+   "flags": "NormalConditions|BetweenAreas|BetweenAreas51|BoundByDuty56",
+   "addons": "",
+   "last_line": "[57] “Interact with the Battlefield” complete.",
+   "book_amount": 200,
+   "book_item": "Interact with the Battlefield",
+   "book_qty": 1
+  }
+ ],
+ "fc_chest": [],
+ "custom_delivery": [],
+ "wondrous_tails": [],
+ "duty_span_rows": [
+  {
+   "id": 1068,
+   "ts": 1792353031,
+   "old_gil": 24475080,
+   "new_gil": 24476330,
+   "delta": 1250,
+   "territory": 1368,
+   "flags": "NormalConditions|BoundByDuty|BoundByDuty56",
+   "addons": "",
+   "last_line": "[62] You obtain 20 Allagan tomestones of mathematics."
+  },
+  {
+   "id": 1069,
+   "ts": 1792353639,
+   "old_gil": 24476330,
+   "new_gil": 24477580,
+   "delta": 1250,
+   "territory": 1368,
+   "flags": "NormalConditions|BoundByDuty|BoundByDuty56",
+   "addons": "",
+   "last_line": "[57] Cast your lot."
+  },
+  {
+   "id": 1070,
+   "ts": 1792354188,
+   "old_gil": 24477580,
+   "new_gil": 24478830,
+   "delta": 1250,
+   "territory": 1368,
+   "flags": "NormalConditions|BoundByDuty|BoundByDuty56",
+   "addons": "",
+   "last_line": "[57] A pair of Vana'dielian sollerets of fending has been added to the loot list."
+  },
+  {
+   "id": 1071,
+   "ts": 1792354726,
+   "old_gil": 24478830,
+   "new_gil": 24480630,
+   "delta": 1800,
+   "territory": 1368,
+   "flags": "NormalConditions|BoundByDuty|BoundByDuty56",
+   "addons": "",
+   "last_line": "[57] Cast your lot."
+  }
+ ],
+ "duty_span_book": {
+  "timestamp": 1792354797,
+  "amount": 5550,
+  "item_name": "Windurst: The Third Walk"
+ }
+}

@@ -1,4 +1,3 @@
-using Dalamud.Game.Addon.Lifecycle;
 using ECommons.Automation.LegacyTaskManager;
 using ECommons.DalamudServices;
 using Scrooge.Windows;
@@ -8,25 +7,19 @@ using System.Collections.Generic;
 namespace Scrooge;
 
 /// <summary>
-/// THE VENDOR RIDER (WALK unit 3), as a real executor. The unanimous Pull &amp; Vendor
-/// rows ride THIS pinch, grouped by the retainer whose visit drains them: snapshotted
-/// at pinch start and woven into each retainer's own task chain, never a separate
-/// errand. Recomputed rows, not queued state - an abort just leaves the un-drained
-/// ones in the pile, because a row clears only on a completed vendor.
+/// Vendor rider executor. Unanimous Pull &amp; Vendor rows ride the current pinch, grouped
+/// by retainer: snapshotted at pinch start and woven into each retainer's task chain
+/// rather than a separate errand. Recomputed from live pile state so an abort leaves
+/// any un-drained rows in the pile until their vendor sale completes.
 ///
-/// <para>The selection (which rows ride, per retainer) is the pure
-/// <see cref="VendorRider"/> core, linked into Scrooge.Tests. What is here is the
-/// EXECUTION: the same pull-then-vendor steps the manual triage executor runs
-/// (through the shared <see cref="SellListRowSteps"/> contract), reporting into the
-/// pinch run log and stamping the routing receipt exactly as the Hawk vendor path
-/// does, so assent-clears-dissent registers the act.</para>
+/// <para>Row selection lives in the pure <see cref="VendorRider"/> core (linked into
+/// Scrooge.Tests); this class executes the pull-then-vendor steps through
+/// <see cref="SellListRowSteps"/>, logs to the pinch Run Log, and stamps routing receipts
+/// so assent-clears-dissent registers the act.</para>
 ///
-/// <para>It lived inside the pinch window as a scatter of private fields and
-/// <c>Rider*</c>-prefixed methods; every other executor in this plugin is a class
-/// that owns its own fields, its own listener registration and its own teardown, and
-/// now so is this one. The pinch calls three doors: <see cref="Snapshot"/> at start,
-/// <see cref="Dispatch"/> inside each retainer's visit, <see cref="Cleanup"/> at
-/// every exit.</para>
+/// <para>Owns its own state, buyback-dismiss listener registration, and cleanup. Pinch
+/// calls <see cref="Snapshot"/> at start, <see cref="Dispatch"/> per retainer visit, and
+/// <see cref="Cleanup"/> on every exit.</para>
 /// </summary>
 internal sealed class VendorRiderExecutor
 {
@@ -35,11 +28,9 @@ internal sealed class VendorRiderExecutor
   /// <summary>This pinch's riding rows, keyed by the retainer that will drain them.</summary>
   private Dictionary<string, List<PricingItem>> _byRetainer = new(StringComparer.Ordinal);
 
-  private IDisposable? _catchall;
-  private bool _listenerActive;
+  private readonly HashSet<PricingItem> _playerResolved = [];
 
-  /// <summary>The buyback-dialog guard the rider arms while it vendors.</summary>
-  private readonly VendorDismissGuard _vendorDismiss = new("Rider");
+  private bool _listenerActive;
 
   internal VendorRiderExecutor(TaskManager taskManager) => _taskManager = taskManager;
 
@@ -55,28 +46,31 @@ internal sealed class VendorRiderExecutor
   internal void Snapshot()
   {
     _byRetainer.Clear();
+    _playerResolved.Clear();
     if (!Plugin.Configuration.PinchVendorRider) return;
 
-    // A staged verb (stamped by the candidate builder) survives; rows the pile
-    // volunteered without a human verb default to Vendor, exactly as before.
+    // Preserves any staged verb stamped by the candidate builder; un-staged rows default to Vendor.
     var candidates = Plugin.Accountant.PullVendorRiderCandidates();
 
-    // THE DOMAN DESTINY (ruled 2026-08-21). A row the floor turned down under the
-    // Enclave mode is worth twice vendor at the Enclave - the rider must never realize
-    // half of that automatically. A row the PLAYER explicitly staged to Vendor still
-    // rides: that is a human answering the question, not the machine answering it for
-    // him. The hold pile is advice, and this is the door that keeps it advice.
+    // Under Doman Enclave floor, never auto-vendor BelowFloor rows (worth 2x vendor at the
+    // Enclave); rows explicitly staged to Vendor by the player still ride.
     if (Plugin.Configuration.PriceFloorMode == PriceFloorMode.DomanEnclave)
       candidates.RemoveAll(c => !c.PlayerResolved && c.Item.Result == PricingResult.BelowFloor);
 
-    foreach (var item in VendorRider.Riders(candidates))
+    var riders = new List<PricingItem>(candidates.Count);
+    foreach (var (item, playerResolved) in candidates)
+    {
       if (item.QueuedAction == StandingAction.None)
         item.QueuedAction = StandingAction.Vendor;
-    _byRetainer = VendorRider.ByRetainer(candidates, i => i.RetainerName);
+      if (playerResolved)
+        _playerResolved.Add(item);
+      riders.Add(item);
+    }
+    _byRetainer = VendorRider.ByRetainer(riders, i => i.RetainerName);
 
     if (_byRetainer.Count > 0)
     {
-      Svc.AddonLifecycle.RegisterListener(AddonEvent.PostSetup, "SelectYesno", _vendorDismiss.Confirm);
+      LiveActor.ConfirmVendorDismiss("Rider");
       _listenerActive = true;
     }
   }
@@ -108,46 +102,39 @@ internal sealed class VendorRiderExecutor
   {
     if (item.QueuedAction == StandingAction.Vendor)
     {
-      _taskManager.Insert(() => { _catchall?.Dispose(); _catchall = null; return true; },
-        $"RiderUnblock_{item.ItemName}");
       _taskManager.Insert(() => { if (!SellListRowSteps.Skipped(item)) BookSale(item); return true; },
         $"RiderTrack_{item.ItemName}");
-      _taskManager.InsertDelayNext(500);
-      _taskManager.Insert(() => SellListRowSteps.Skipped(item) ? true : SellListRowSteps.FailClosed(item, GameNavigation.ClickVendorSellItem()),
+      _taskManager.InsertDelayNext(Pacing.Panel());
+      _taskManager.Insert(() => SellListRowSteps.Skipped(item) ? true : SellListRowSteps.FailClosed(item, LiveActor.ClickVendorSellItem()),
         $"RiderVendor_{item.ItemName}");
-      _taskManager.Insert(() => { if (!SellListRowSteps.Skipped(item)) { _catchall?.Dispose(); _catchall = GilTrackingState.Block("pinch_vendor_rider"); } return true; },
-        $"RiderBlock_{item.ItemName}");
-      _taskManager.InsertDelayNext(500);
+      _taskManager.InsertDelayNext(Pacing.Panel());
 
       // Wait for the pulled item to reach the bags (server round-trip, variable
       // latency); a hard deadline marks the ITEM skipped so one slow arrival costs
       // one item, never the whole pinch. The item stays in the bags either way.
       _taskManager.Insert(SellListRowSteps.BagArrivalWait(item), $"RiderClickInv_{item.ItemName}");
-      _taskManager.InsertDelayNext(1000);
+      _taskManager.InsertDelayNext(Pacing.Settle(1000));
     }
     else
     {
-      // Pull-for-X (unit 5): the rider learned the retrieve and only the
-      // retrieve - no vendor leg, no bag-arrival wait. The booking banks the
-      // intent that fires the exit at its own stop.
+      // Pull-for-X (Melt / Gc): retrieve only (no vendor step or bag-arrival wait);
+      // BookPull banks the destination intent on completion.
       _taskManager.Insert(() => { if (!SellListRowSteps.Skipped(item)) BookPull(item); return true; },
         $"RiderPulled_{item.ItemName}");
-      _taskManager.InsertDelayNext(800);
+      _taskManager.InsertDelayNext(Pacing.Settle(800));
     }
 
-    _taskManager.Insert(() => SellListRowSteps.Skipped(item) ? true : SellListRowSteps.FailClosed(item, GameNavigation.ClickReturnToInventory()),
+    _taskManager.Insert(() => SellListRowSteps.Skipped(item) ? true : SellListRowSteps.FailClosed(item, LiveActor.ClickReturnToInventory()),
       $"RiderReturn_{item.ItemName}");
-    _taskManager.InsertDelayNext(500);
+    _taskManager.InsertDelayNext(Pacing.Panel());
     _taskManager.Insert(() => SellListRowSteps.OpenRow(item), $"RiderOpenRow_{item.ItemName}");
   }
 
   /// <summary>
-  /// Books a completed rider PULL: the standing book loses the ask, the open
-  /// receipts close never-cleared (the listing was evicted without a market
-  /// sale, so the spot it took never got its test), and - for pull-for-melt/GC
-  /// - the intent that carries the
-  /// ruling across the retainer-&gt;bag crossing is banked, on completion only.
-  /// A plain pull banks nothing: it answered "off the board", not "where next".
+  /// Books a completed rider PULL: the standing book loses the ask, open receipts
+  /// close never-cleared (the listing left without a market sale), and for
+  /// pull-for-melt/GC the destination intent is banked on completion only. A plain
+  /// pull banks nothing ("off the board", not "where next").
   /// </summary>
   private static void BookPull(PricingItem item)
   {
@@ -155,7 +142,7 @@ internal sealed class VendorRiderExecutor
     if (item.CurrentListingPrice is int ask && ask > 0)
       StandingBookFeed.Removed(item.ItemId, item.IsHq, item.RetainerName, ask, qty, "rider");
 
-    Plugin.Ledger.SetCurrentRetainer(item.RetainerName);
+    Plugin.RunLog.SetCurrentRetainer(item.RetainerName);
     var dest = item.QueuedAction switch
     {
       StandingAction.Melt => "melt",
@@ -163,7 +150,7 @@ internal sealed class VendorRiderExecutor
       _ => "inventory",
     };
     var was = item.CurrentListingPrice is int p && p > 0 ? $" (was listed at {p:N0})" : "";
-    Plugin.Ledger.AddEntry(ItemOutcome.Banned, item.ItemName, $"Pulled for {dest}{was}");
+    Plugin.RunLog.AddEntry(ItemOutcome.Banned, item.ItemName, $"Pulled for {dest}{was}");
 
     if (item.QueuedAction is StandingAction.Melt or StandingAction.Gc)
       try { GilStorage.UpsertPullIntent(item.ItemId, item.IsHq, item.QueuedAction.ToString()); }
@@ -184,15 +171,20 @@ internal sealed class VendorRiderExecutor
   /// rather than a guessed zero), the open receipts close never-cleared because the
   /// pull evicted the listing without a market sale, and the ledger row retires.
   /// </summary>
-  private static void BookSale(PricingItem item)
+  private void BookSale(PricingItem item)
   {
     var qty = item.Quantity > 0 ? item.Quantity : 1;
 
     if (item.CurrentListingPrice is int ask && ask > 0)
       StandingBookFeed.Removed(item.ItemId, item.IsHq, item.RetainerName, ask, qty, "rider");
 
-    VendorSaleBook.Record(item.ItemId, item.ItemName, item.IsHq, qty,
-      RunLogVoice.Reasons.BelowWhatTheBoardPays);
+    var floor = PriceFloor.Effective(
+      Plugin.Configuration.PriceFloorMode,
+      item.VendorPrice,
+      Plugin.Configuration.MinimumListingPrice);
+    var reason = VendorRider.VendorReason(_playerResolved.Contains(item), floor);
+
+    VendorSaleBook.Record(item.ItemId, item.ItemName, item.IsHq, qty, reason);
 
     // Pull evicted the listing without an MB sale - the spot it took never got its test.
     RoutingReceiptStamp.NeverCleared(item.ItemId, item.IsHq);
@@ -200,16 +192,15 @@ internal sealed class VendorRiderExecutor
     Plugin.Accountant.RemoveItem(item);
   }
 
-  /// <summary>Tears down the rider's per-run state: the buyback listener and any live catchall block.</summary>
+  /// <summary>Tears down the rider's per-run state: the buyback listener and the riding rows.</summary>
   internal void Cleanup()
   {
     if (_listenerActive)
     {
-      Svc.AddonLifecycle.UnregisterListener(AddonEvent.PostSetup, "SelectYesno", _vendorDismiss.Confirm);
+      LiveActor.StopConfirmingVendorDismiss("Rider");
       _listenerActive = false;
     }
-    _catchall?.Dispose();
-    _catchall = null;
     _byRetainer.Clear();
+    _playerResolved.Clear();
   }
 }

@@ -359,7 +359,7 @@ public class SaleHistorySchemaTests
       Sale(price: 200, soldAt: T + 3600),
     ]);
 
-    // The segment walks backward from now; the read owes it that order.
+    // The window walks backward from now; the read owes it that order.
     var ring = SaleHistorySchema.ReadRing(conn, 1);
     Assert.Equal([300L, 200L, 100L], ring.Select(r => r.UnitPrice));
   }

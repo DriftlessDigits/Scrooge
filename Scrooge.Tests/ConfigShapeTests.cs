@@ -499,6 +499,31 @@ public class ConfigShapeTests
     Assert.Equal(UndercutMode.FixedAmount, LegacyUndercutMode.Fold(raw.UndercutMode));
   }
 
+  [Fact]
+  public void PreSlice6RoundState_WithoutModeOrSkippedBagVariants_DeserializesWithSafeDefaults()
+  {
+    var preSlice6Json = $$"""
+    {
+      "$type": "{{Tag(typeof(RoundState))}}",
+      "Active": true,
+      "Done": [0, 5],
+      "StartedAtUnix": 1700000000,
+      "RunId": 128
+    }
+    """;
+
+    var state = Read<RoundState>(preSlice6Json)!;
+
+    Assert.Equal(RoundMode.FullRound, state.Mode);
+    Assert.NotNull(state.SkippedBagVariants);
+    Assert.Empty(state.SkippedBagVariants);
+
+    state.Mode = RoundMode.RepriceListings;
+    var rewritten = Write(state);
+    Assert.Contains("\"Mode\": 1", rewritten);
+    Assert.DoesNotContain("RepriceListings", rewritten);
+  }
+
   // ---- fixtures -----------------------------------------------------------
 
   /// <summary>

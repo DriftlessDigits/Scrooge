@@ -16,7 +16,7 @@ public class CrasherSeatTests
   private static LaneCensus Census(int competitors, long? floor)
     => new(Sellers: competitors, Seat: 1, PriorSeat: 1,
            Competitors: competitors, CompetitorFloor: floor, CompetitorCeiling: floor,
-           AboveCeiling: 0, BandLow: null, BandHigh: null, SaleCount: 0, PerDay: null);
+           Dreamers: 0, BandLow: null, BandHigh: null, SaleCount: 0, PerDay: null);
 
   [Fact]
   public void TheGemsapSeat_FlagsWhenTheClusterSitsFarAbove()

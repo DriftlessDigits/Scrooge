@@ -9,18 +9,17 @@ using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using ECommons;
 using ECommons.DalamudServices;
-using FFXIVClientStructs.FFXIV.Component.GUI;
 using Scrooge.Windows;
 
 namespace Scrooge;
 
 /// <summary>
 /// Plugin entry point. Dalamud instantiates this class and injects services
-/// via [PluginService]. Registers the /dagobert command and sets up the UI.
+/// via [PluginService]. Registers the /scrooge and /giltrack commands and sets up the UI.
 /// </summary>
 public sealed class Plugin : IDalamudPlugin
 {
-  // Dalamud injects these via [PluginService] attribute — available globally as Plugin.ServiceName
+  // Dalamud injects these via [PluginService] attribute - available globally as Plugin.ServiceName
   [PluginService] internal static IDalamudPluginInterface PluginInterface { get; private set; } = null!;
   [PluginService] internal static ICommandManager CommandManager { get; private set; } = null!;
   [PluginService] public static IMarketBoard MarketBoard { get; private set; } = null!;
@@ -34,34 +33,124 @@ public sealed class Plugin : IDalamudPlugin
   public static DalamudLinkPayload ConfigLinkPayload { get; private set; } = null!;
 #pragma warning restore CS8618 // Non-nullable field must contain a non-null value when exiting constructor. Consider adding the 'required' modifier or declaring as nullable.
 
+  /// <summary>
+  /// Session capsule recorder (<see cref="Recording.RoundRecorder"/>) for Rounds. Built
+  /// first so the recording seams below capture against this single instance.
+  /// </summary>
+  internal static Recording.RoundRecorder Recorder { get; } = new();
+
+#if DEBUG
+  /// <summary>
+  /// Applies recorded mid-Round settings during capsule replay without saving to disk. Debug-only.
+  /// </summary>
+  internal static void ReplaySettings(Configuration config) => Configuration = config;
+
+  /// <summary>
+  /// Active replay session opened from <see cref="Replaying.ReplaySwitch"/> before the
+  /// plugin seams below are constructed, or null when running live. Debug-only.
+  /// </summary>
+  internal static Replaying.ReplaySession? Replay { get; } = Replaying.ReplaySwitch.Open();
+#endif
+
+  /// <summary>
+  /// Single live clock (<see cref="IClock"/>) for wall-time and steady-millisecond reads.
+  /// Read-only property initialized at startup; pure test-linked logic receives <see cref="IClock"/>
+  /// as a parameter.
+  /// </summary>
+  internal static IClock Clock { get; } =
+#if DEBUG
+    (IClock?)Replay?.Clock ??
+#endif
+    new SystemClock();
+
+  /// <summary>
+  /// Single live game-state viewer (<see cref="IGame"/>) wrapping <see cref="LiveGame"/> in a
+  /// recording decorator when capturing a capsule. Lazy until first read; pure logic accepts
+  /// <see cref="IGame"/> or snapshots as arguments.
+  /// </summary>
+  internal static IGame Game { get; } =
+#if DEBUG
+    (IGame?)Replay?.Game ??
+#endif
+    new Recording.RecordingGame(new LiveGame(), Recorder);
+
+  /// <summary>
+  /// Single live game-action actor (<see cref="IActor"/>) wrapping <see cref="LiveActor"/> in a
+  /// recording decorator when capturing a capsule. Raw addon helpers live as static methods on
+  /// <see cref="LiveActor"/> and do not execute under replay.
+  /// </summary>
+  internal static IActor Actor { get; } =
+#if DEBUG
+    (IActor?)Replay?.Actor ??
+#endif
+    new Recording.RecordingActor(new LiveActor(), Recorder);
+
+  /// <summary>
+  /// Single unseeded dice (<see cref="IDice"/>) wrapping <see cref="RandomDice"/> in a
+  /// recording decorator so every undercut roll is deterministic under replay.
+  /// </summary>
+  internal static IDice Dice { get; } =
+#if DEBUG
+    (IDice?)Replay?.Dice ??
+#endif
+    new Recording.RecordingDice(new RandomDice(), Recorder);
+
+  /// <summary>
+  /// Single HTTP transport (<see cref="INetwork"/>) wrapping <see cref="HttpNetwork"/> in a
+  /// recording decorator for Universalis fetches so raw responses can be replayed.
+  /// </summary>
+  internal static INetwork Network { get; } =
+#if DEBUG
+    (INetwork?)Replay?.Network ??
+#endif
+    new Recording.RecordingNetwork(new HttpNetwork(), Recorder);
+
+  /// <summary>
+  /// Recording decorator over pricing passes (<see cref="Recording.PricingRecorder"/>),
+  /// capturing live panel snapshots before delegating to <see cref="PricingPass.Decide"/>.
+  /// </summary>
+  internal static Recording.PricingRecorder PricingRecorder { get; } = new(Recorder);
+
+  /// <summary>
+  /// Records each retainer sell-list read (<see cref="Recording.SellListRecorder"/>) when changed.
+  /// </summary>
+  internal static Recording.SellListRecorder SellListRecorder { get; } = new(Recorder);
+
+  /// <summary>
+  /// Records retainer sale-history packets (<see cref="Recording.SaleHistoryRecorder"/>)
+  /// before processing.
+  /// </summary>
+  internal static Recording.SaleHistoryRecorder SaleHistoryRecorder { get; } = new(Recorder);
+
   internal static PinchHost PinchHost { get; private set; } = null!;
 
   /// <summary>Active run data. Null when no run is in progress.</summary>
   internal static RunData? CurrentRun { get; set; }
 
   /// <summary>
-  /// THE LEDGER (Rounds unit 5): the Round's transcript, and the window it reads in.
-  /// The name is REISSUED here - it used to belong to the judgment desk, which is the
-  /// Accountant now. A ledger is a book of records, and this is the book: the banked
-  /// <c>round_log</c> plus the live run in hand, one continuous read of the errand.
+  /// Round run-log window combining persisted <c>round_log</c> history with the live run.
+  /// Also accessed via reflection by <c>Scrooge.Bench</c>.
   /// </summary>
-  internal static LedgerWindow Ledger { get; private set; } = null!;
+  internal static RunLogWindow RunLog { get; private set; } = null!;
 
+  /// <summary>
+  /// Main Gil Dashboard window. Also accessed via reflection by <c>Scrooge.Bench</c>.
+  /// </summary>
   internal static GilWindow GilDashboard { get; private set; } = null!;
 
-  /// <summary>The Accountant: the Round wizard, and the board's one host (Rounds unit 5). Was the Ledger window.</summary>
+  /// <summary>
+  /// Accountant Round wizard window and stage host. Also accessed via reflection by <c>Scrooge.Bench</c>.
+  /// </summary>
   internal static AccountantWindow Accountant { get; private set; } = null!;
 
   internal static GcTurnInOrchestrator GcTurnIn { get; private set; } = null!;
 
-  /// <summary>Null when GilStorage failed to initialize — yield persistence disabled.</summary>
+  /// <summary>Null when GilStorage failed to initialize - yield persistence disabled.</summary>
   internal static DesynthYieldStore? DesynthYieldStore { get; private set; }
 
   /// <summary>
-  /// The Round's banked header + transcript (V40). Null when GilStorage failed to
-  /// initialize, and every caller treats that as "this round has no banked run" -
-  /// the cursor, the flow and every stage are unchanged, the transcript simply lives
-  /// and dies in memory exactly as it did before unit 4.
+  /// Persisted Round header and transcript store. Null when GilStorage failed to initialize,
+  /// in which case Rounds run in memory without persistence.
   /// </summary>
   internal static RoundLogStore? RoundLogStore { get; private set; }
 
@@ -71,6 +160,9 @@ public sealed class Plugin : IDalamudPlugin
 
   internal static DesynthPreviewWindow DesynthPreview { get; private set; } = null!;
 
+  /// <summary>
+  /// Market-board mirror inspection window. Also accessed via reflection by <c>Scrooge.Bench</c>.
+  /// </summary>
   internal static BoardMirrorWindow BoardMirror { get; private set; } = null!;
 
   internal static DesynthOrchestrator DesynthOrchestrator { get; private set; } = null!;
@@ -79,16 +171,27 @@ public sealed class Plugin : IDalamudPlugin
 
   internal static DesynthLauncher DesynthLauncher { get; private set; } = null!;
 
+  /// <summary>
+  /// Records <see cref="RunFlow"/> completion events; subscribed first so completions enter
+  /// the capsule before downstream handlers react.
+  /// </summary>
+  private readonly Recording.CompletionRecorder _completionRecorder = new(Recorder);
+
   private VentureReturnTracker? _ventureReturnTracker;
   private CofferPullWatcher? _cofferPullWatcher;
   private DtrToday? _dtrToday;
   private RetainerHistoryHook? _retainerHistoryHook;
   private GilTrackEventListener? _gilTrackListener;
   private ExchangeTracker? _exchangeTracker;
+  private FareTracker? _fareTracker;
   private SpecialExchangeTracker? _specialExchangeTracker;
-  private ChatCatchallTracker? _chatCatchallTracker;
+  private GilWitness? _gilWitness;
+  private ChallengeLogWatch? _challengeLogWatch;
 
   public readonly WindowSystem WindowSystem = new("Scrooge");
+  /// <summary>
+  /// Plugin settings window. Also accessed via reflection by <c>Scrooge.Bench</c>.
+  /// </summary>
   internal static ConfigWindow ConfigWindow { get; private set; } = null!;
 
   public Plugin()
@@ -99,30 +202,28 @@ public sealed class Plugin : IDalamudPlugin
 
     CommandManager.AddHandler("/scrooge", new CommandInfo(OnScroogeCommand)
     {
-      HelpMessage = "Opens the Scrooge gil dashboard (/scrooge round = the Round, log = the Ledger transcript, config = settings, sitrep = diagnostics to clipboard)"
+      HelpMessage = "Opens the Scrooge gil dashboard (/scrooge round = the Round, ledger/pulse = Pulse tab, log = the run transcript, config = settings, sitrep = diagnostics to clipboard)"
     });
 
-    // Register chat link handler — clicking Scrooge's chat output opens the dashboard
+    // Register chat link handler - clicking Scrooge's chat output opens the dashboard
     ConfigLinkPayload = ChatGui.AddChatLinkHandler(0, (id, _) => ToggleMainUi());
-
-    PluginInterface.UiBuilder.Draw += DrawUI;
-    PluginInterface.UiBuilder.OpenMainUi += ToggleMainUi;
-    PluginInterface.UiBuilder.OpenConfigUi += ToggleConfigUI;
 
     ECommonsMain.Init(PluginInterface, this);
     Svc.Log.Information($"build {BuildStamp.Line}");
+    // The Viewer's pure condition-flag numbers against Dalamud's enum: a renumbered flag is loud.
+    foreach (var drift in LiveGame.ConditionFlagDrift()) Svc.Log.Error(drift);
     PinchHost = new PinchHost();
     WindowSystem.AddWindow(new AutoPinchOverlayWindow(PinchHost));
 
-    Ledger = new LedgerWindow();
-    WindowSystem.AddWindow(Ledger);
+    RunLog = new RunLogWindow();
+    WindowSystem.AddWindow(RunLog);
 
     // Gil tracking
     try
     {
       GilStorage.Initialize();
       DesynthYieldStore = new DesynthYieldStore(GilStorage.Connection);
-      DesynthYieldStore.YieldCaptured += Ledger.OnYieldCaptured;
+      DesynthYieldStore.YieldCaptured += RunLog.OnYieldCaptured;
       RoundLogStore = new RoundLogStore(GilStorage.Connection);
     }
     catch (Exception ex)
@@ -159,6 +260,7 @@ public sealed class Plugin : IDalamudPlugin
     try
     {
       _exchangeTracker = new ExchangeTracker();
+      _fareTracker = new FareTracker();
     }
     catch (Exception ex)
     {
@@ -174,16 +276,24 @@ public sealed class Plugin : IDalamudPlugin
       Svc.Log.Warning(ex, "SpecialExchangeTracker failed — custom delivery / wondrous tails gil tracking disabled");
     }
 
-    // Instantiate last so its chat subscription runs after the specific
-    // parsers in GilTrackEventListener — the listener's NotifyHandled()
-    // calls need to fire before the catch-all's debounce is scheduled.
+    // The Challenge Log's completion line: the entry it names offers its reward to the seam.
     try
     {
-      _chatCatchallTracker = new ChatCatchallTracker();
+      _challengeLogWatch = new ChallengeLogWatch();
     }
     catch (Exception ex)
     {
-      Svc.Log.Warning(ex, "ChatCatchallTracker failed — catch-all gil tracking disabled");
+      Svc.Log.Warning(ex, "ChallengeLogWatch failed - Challenge Log gil books as unnamed");
+    }
+
+    // Wallet witness captures raw wallet deltas with surrounding state for GilTracker reconciliation.
+    try
+    {
+      _gilWitness = new GilWitness();
+    }
+    catch (Exception ex)
+    {
+      Svc.Log.Error(ex, "GilWitness failed - the gil book is BLIND: no wallet change is witnessed, no capture books, the wallet audit has nothing to compare");
     }
 
     GilDashboard = new GilWindow();
@@ -257,13 +367,19 @@ public sealed class Plugin : IDalamudPlugin
 
     ContextMenu.OnMenuOpened += OnContextMenuOpened;
 
-    // The completion-event pump (WALK unit 6). Executors REPORT from wherever they
-    // die; the consequences run here, once per framework tick, outside any ImGui
-    // frame. Subscribed after every window and orchestrator exists so a completion
-    // reported on the very first tick lands on a fully-built world.
+    // Completion-event pump: executors report outcomes from any thread/frame, and handlers
+    // run once per framework tick outside ImGui draw. Subscribed after all windows/orchestrators
+    // exist; CompletionRecorder subscribes first and Recorder.RecordRunLog last so the conductor's
+    // stage updates land in the log before the capsule closes.
+    RunFlow.LogError = (ex, message) => Svc.Log.Error(ex, message);
+    RunFlow.Completed += _completionRecorder.Hear;
     RunFlow.Completed += Accountant.Conductor.OnRunCompleted;
     RunFlow.Completed += StandingBookFeed.OnRunCompleted;
+    RunFlow.Completed += Recorder.RecordRunLog;
     Svc.Framework.Update += OnFrameworkPump;
+    PluginInterface.UiBuilder.Draw += DrawUI;
+    PluginInterface.UiBuilder.OpenMainUi += ToggleMainUi;
+    PluginInterface.UiBuilder.OpenConfigUi += ToggleConfigUI;
 
     CommandManager.AddHandler("/giltrack", new CommandInfo(OnGilTrackCommand)
     {
@@ -273,10 +389,9 @@ public sealed class Plugin : IDalamudPlugin
   }
 
   /// <summary>
-  /// Once a tick, off any ImGui frame: drain the run-completion queue (RunFlow),
-  /// then ask the round whether it has a stage to fire (WALK unit 9's flow). The
-  /// order matters - the completions are what make the deck's counts current, and
-  /// the flow decides off current counts. Both are no-ops on a quiet frame.
+  /// Per-framework-tick pump outside ImGui draw: drains <see cref="RunFlow"/> completions
+  /// first so stage counts are current, ticks Recon's stall watchdog, and advances the
+  /// Round flow cursor.
   /// </summary>
   private void OnFrameworkPump(IFramework framework)
   {
@@ -295,9 +410,14 @@ public sealed class Plugin : IDalamudPlugin
   {
     // Stop the pump BEFORE tearing anything down: Abort() below reports a
     // completion, and a torn-down world has no consequences left to run.
+    PluginInterface.UiBuilder.Draw -= DrawUI;
+    PluginInterface.UiBuilder.OpenMainUi -= ToggleMainUi;
+    PluginInterface.UiBuilder.OpenConfigUi -= ToggleConfigUI;
     Svc.Framework.Update -= OnFrameworkPump;
+    RunFlow.Completed -= _completionRecorder.Hear;
     RunFlow.Completed -= Accountant.Conductor.OnRunCompleted;
     RunFlow.Completed -= StandingBookFeed.OnRunCompleted;
+    RunFlow.Completed -= Recorder.RecordRunLog;
     RunFlow.Clear();
     OccupancyTransition.Reset(); // drops any held continuation + its framework hook
     FleetCapacity.Reset();       // a stale roster read must not advise a new session's launch
@@ -309,6 +429,7 @@ public sealed class Plugin : IDalamudPlugin
     DesynthYieldTracker?.Dispose();
     DesynthOrchestrator.Dispose();
     CofferOrchestrator.Dispose();
+    DesynthPreview.Dispose(); // its salvage-list wait subscribes to the framework tick
     WindowSystem.RemoveAllWindows();
     PinchHost.Dispose();
     CommandManager.RemoveHandler("/scrooge");
@@ -317,11 +438,25 @@ public sealed class Plugin : IDalamudPlugin
     _ventureReturnTracker?.Dispose();
     _cofferPullWatcher?.Dispose();
     _dtrToday?.Dispose();
-    _chatCatchallTracker?.Dispose();
+    // Unload hygiene: drop what the seam holds before the trackers go, so nothing held is
+    // booked against a torn-down plugin. A throw here never skips the disposes below.
+    try
+    {
+      GilTracker.Seam.Reset();
+    }
+    catch (Exception ex)
+    {
+      Svc.Log.Warning(ex, "[GilTrack] seam reset on unload failed");
+    }
     _specialExchangeTracker?.Dispose();
+    _gilWitness?.Dispose();
+    _challengeLogWatch?.Dispose();
+    _fareTracker?.Dispose();
     _exchangeTracker?.Dispose();
     _gilTrackListener?.Dispose();
     _retainerHistoryHook?.Dispose();
+    // The Round's capsule closes with the plugin; a restore after the reload continues it.
+    Recorder.Close();
     GilStorage.Dispose();
     CommandManager.RemoveHandler("/giltrack");
     ECommonsMain.Dispose();
@@ -329,37 +464,29 @@ public sealed class Plugin : IDalamudPlugin
 
   private void OnScroogeCommand(string command, string args)
   {
-    // Dashboard is the front door; settings stay reachable via argument.
-    // PLURALITY IS NOT AN ERROR (Drift, 2026-08-23: "don't punish me because I
-    // get plurality wrong") - every word door answers to singular and plural.
+    // Accept both singular and plural variants across all command sub-routes.
     if (args.Trim().Equals("config", StringComparison.OrdinalIgnoreCase)
         || args.Trim().Equals("configs", StringComparison.OrdinalIgnoreCase)
         || args.Trim().Equals("setting", StringComparison.OrdinalIgnoreCase)
         || args.Trim().Equals("settings", StringComparison.OrdinalIgnoreCase))
       ToggleConfigUI();
-    // Clean cut at v3.0 (ruling 2): /scrooge ledger REPLACES /scrooge route. The old
-    // command is gone, not aliased. /scrooge triage stays as an alias - triage is now
-    // a set of piles inside the Ledger, so the muscle-memory command lands there too.
-    // ONE DOOR, ONE WINDOW (Movement 3, ruled 2026-08-13). These three words open the
-    // Round's window, whatever state the errand is in - the window keys its own
-    // content (AccountantPlan.ScreenFor). This SUPERSEDES unit 5's routing ruling,
-    // which sent an idle door to the dashboard because the launch preview lived
-    // there; the preview is the idle screen now, so there is nothing to route to.
-    else if (args.Trim().Equals("ledger", StringComparison.OrdinalIgnoreCase)
-             || args.Trim().Equals("ledgers", StringComparison.OrdinalIgnoreCase)
-             || args.Trim().Equals("triage", StringComparison.OrdinalIgnoreCase)
+    // Open the Accountant Round window (content keyed by AccountantPlan.ScreenFor);
+    // "triage" remains an alias into the Round window.
+    else if (args.Trim().Equals("triage", StringComparison.OrdinalIgnoreCase)
              || args.Trim().Equals("round", StringComparison.OrdinalIgnoreCase)
              || args.Trim().Equals("rounds", StringComparison.OrdinalIgnoreCase))
       OpenRoundDoor();
-    // The transcript kept a door of its own: it is a different thing from the Round
-    // now (a book, not a desk), and a player who wants to re-read the last errand
-    // should not have to start one.
+    // Open the Gil Dashboard directly on the Pulse tab.
+    else if (args.Trim().Equals("ledger", StringComparison.OrdinalIgnoreCase)
+             || args.Trim().Equals("ledgers", StringComparison.OrdinalIgnoreCase)
+             || args.Trim().Equals("books", StringComparison.OrdinalIgnoreCase)
+             || args.Trim().Equals("pulse", StringComparison.OrdinalIgnoreCase))
+      GilDashboard.OpenOnPulse();
+    // Toggle the run-log window independently of starting or viewing a Round.
     else if (args.Trim().Equals("log", StringComparison.OrdinalIgnoreCase)
              || args.Trim().Equals("logs", StringComparison.OrdinalIgnoreCase))
-      Ledger.Toggle();
-    // One-paste diagnostics: clipboard gets the block, chat confirms. The dump
-    // itself never goes to chat - it's built to be pasted at Fable, not read
-    // off a chat log.
+      RunLog.Toggle();
+    // Copy the diagnostic sitrep block to the clipboard and confirm in chat.
     else if (args.Trim().Equals("sitrep", StringComparison.OrdinalIgnoreCase))
     {
       var dump = Sitrep.Build();
@@ -373,20 +500,12 @@ public sealed class Plugin : IDalamudPlugin
   private void OnGilTrackCommand(string command, string args) => GilDashboard.Toggle();
 
   /// <summary>
-  /// THE ROUND'S DOOR - the one place every "take me to the work" entry lands, and
-  /// since Movement 3 it lands on ONE window. What that window shows is keyed to the
-  /// state of the errand (<see cref="AccountantPlan.ScreenFor"/>): the launch preview
-  /// with no Round, the wizard with one, the last one's report while it is owed.
-  /// Reading the world never starts an errand, and starting one never costs a detour.
+  /// Opens the single Accountant Round window, whose active view is keyed by
+  /// <see cref="AccountantPlan.ScreenFor"/> (launch preview, live wizard, or report).
   /// </summary>
   internal static void OpenRoundDoor()
   {
-    // RESTORE BEFORE THE WINDOW DRAWS (review ruling S15). The persisted round
-    // rehydrates lazily, and until this call it hung off the deck's own draw - so the
-    // first /scrooge round after a reload asked a cursor that had not read its state
-    // yet and answered "no round" over a round that was holding. The routing that
-    // mistake used to break is gone; the screen keying reads the same cursor, so the
-    // restore still has to happen before anything asks.
+    // Restore persisted Round state before drawing so screen selection sees the active cursor.
     Accountant.EnsureRoundRestored();
     Accountant.IsOpen = true;
   }
@@ -396,22 +515,19 @@ public sealed class Plugin : IDalamudPlugin
   /// - Retainer sell list: Ban/Unban (available any time)
   /// - Inventory items: Ban / Always Vendor and their removals (available any time)
   /// </summary>
-  private unsafe void OnContextMenuOpened(IMenuOpenedArgs args)
+  private void OnContextMenuOpened(IMenuOpenedArgs args)
   {
     // --- Retainer Sell List: Ban/Unban (always available) ---
     // Retainer sell list context menus fire as ContextMenuType.Default, not Inventory.
     // SelectedItemIndex returns -1 on this addon, so we use GameGui.HoveredItem instead.
-    if (args.MenuType == ContextMenuType.Default
-        && GenericHelpers.TryGetAddonByName<AtkUnitBase>("RetainerSellList", out var sellListAddon)
-        && GenericHelpers.IsAddonReady(sellListAddon))
+    if (args.MenuType == ContextMenuType.Default && LiveGame.IsReady("RetainerSellList"))
     {
       var hoveredItem = Svc.GameGui.HoveredItem;
       if (hoveredItem == 0)
         return;
 
-      var isHq = hoveredItem >= 1_000_000;
-      var sellListItemId = isHq ? (uint)(hoveredItem - 1_000_000) : (uint)hoveredItem;
-      var banId = isHq ? sellListItemId + 1_000_000 : sellListItemId;
+      var (sellListItemId, isHq) = ItemVariant.Decode(hoveredItem);
+      var banId = ItemVariant.Encode(sellListItemId, isHq);
 
       var isBanned = Configuration.BannedItemIds.Contains(banId);
       if (isBanned)
@@ -459,14 +575,10 @@ public sealed class Plugin : IDalamudPlugin
     if (itemId == 0)
       return;
 
-    // --- One menu, no hidden preconditions (ruled 2026-08-23) ---
-    // The item rules are config-list edits; they never needed a window. The one
-    // Hawk-gated gesture (Select for Sale) died with the manual pick-and-list
-    // surface (probation closed, ruled 2026-08-29) - Ban and Always Vendor
-    // survive it untouched.
+    // Always offer Ban and Always Vendor context actions on inventory items without window preconditions.
 
     // Base ID for Lumina lookups (vendor price, etc.)
-    var baseItemId = item.IsHq && itemId >= 1_000_000 ? itemId - 1_000_000 : itemId;
+    var baseItemId = item.IsHq ? ItemVariant.Decode(itemId).ItemId : itemId;
 
     var isBannedHawk = Configuration.BannedItemIds.Contains(itemId);
     var isAlwaysVendor = Configuration.AlwaysVendorItemIds.Contains(itemId);
@@ -507,15 +619,15 @@ public sealed class Plugin : IDalamudPlugin
 
     // --- State: Normal (not banned, not always-vendor) ---
 
-    // Always Vendor — only show for vendorable items
-    var vendorPrice = Svc.Data.GetExcelSheet<Lumina.Excel.Sheets.Item>().GetRow(baseItemId).PriceLow;
+    // Always Vendor - only show for vendorable items
+    var vendorPrice = ItemCatalog.VendorPrice(baseItemId);
     if (vendorPrice > 0)
     {
       args.AddMenuItem(new MenuItem
       {
         Name = "Always Vendor",
         PrefixChar = 'S',
-        PrefixColor = 520, // orange/yellow — verified in-game
+        PrefixColor = 520, // orange/yellow - verified in-game
         OnClicked = _ =>
         {
           Configuration.AlwaysVendorItemIds.Add(itemId);

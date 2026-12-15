@@ -445,6 +445,100 @@ public class MarketMemorySchemaTests
   }
 
   // ========================================================================
+  // V59: the segment pair and the shadow trio retire (Board Pricing 3-4, 2026-10-18)
+  // ========================================================================
+
+  private static void ReceiptsThroughV47(SqliteConnection conn)
+  {
+    Scrooge.MarketMemorySchema.ApplyV19(conn);
+    Scrooge.MarketMemorySchema.ApplyV24(conn);
+    Scrooge.MarketMemorySchema.ApplyV47(conn);
+  }
+
+  [Fact]
+  public void ApplyV59_DropsTheFiveRetiredColumns_AndNothingElse()
+  {
+    using var conn = OpenTempDb();
+    ReceiptsThroughV47(conn);
+    var before = Columns(conn, "decision_receipts");
+
+    Scrooge.MarketMemorySchema.ApplyV59(conn);
+
+    var cols = Columns(conn, "decision_receipts");
+    Assert.DoesNotContain("segment_n", cols);
+    Assert.DoesNotContain("segment_cut", cols);
+    Assert.DoesNotContain("shadow_price", cols);
+    Assert.DoesNotContain("shadow_seat", cols);
+    Assert.DoesNotContain("shadow_defense", cols);
+    Assert.Contains("band_low_ratio", cols);   // the V24 band edges stay
+    Assert.Contains("band_high_ratio", cols);
+    Assert.Contains("seat_at_write", cols);    // the V47 true seat stays
+    Assert.Equal(before.Count - 5, cols.Count);
+  }
+
+  [Fact]
+  public void ApplyV59_KeepsEveryRowAndItsOtherValues()
+  {
+    using var conn = OpenTempDb();
+    ReceiptsThroughV47(conn);
+    using (var insert = new SqliteCommand(
+      @"INSERT INTO decision_receipts (created_at, item_id, outcome, segment_n, segment_cut, shadow_price, seat_at_write, band_low_ratio)
+        VALUES (1, 42, 'Undercut', 7, 'Cliff', 1234, 3, 0.9)", conn))
+      insert.ExecuteNonQuery();
+
+    Scrooge.MarketMemorySchema.ApplyV59(conn);
+
+    using var read = new SqliteCommand(
+      "SELECT outcome, seat_at_write, band_low_ratio FROM decision_receipts WHERE item_id = 42", conn);
+    using var reader = read.ExecuteReader();
+    Assert.True(reader.Read());
+    Assert.Equal("Undercut", reader.GetString(0));
+    Assert.Equal(3L, reader.GetInt64(1));
+    Assert.Equal(0.9, reader.GetDouble(2), 9);
+  }
+
+  [Fact]
+  public void ApplyV59_CountsWhatItRetires_SoTheMigrationDiffs()
+  {
+    using var conn = OpenTempDb();
+    ReceiptsThroughV47(conn);
+    using (var insert = new SqliteCommand(
+      @"INSERT INTO decision_receipts (created_at, item_id, outcome, segment_cut, shadow_price) VALUES
+          (1, 1, 'Undercut', 'Cliff', 500),
+          (2, 2, 'Undercut', 'Glide', NULL),
+          (3, 3, 'Undercut', 'None', 700),
+          (4, 4, 'Undercut', '', NULL)", conn))
+      insert.ExecuteNonQuery();
+
+    var retired = Scrooge.MarketMemorySchema.ApplyV59(conn);
+
+    Assert.Equal(2, retired.CutRows);    // Cliff + Glide: receipts whose electorate was cut
+    Assert.Equal(2, retired.ShadowRows); // the two with a banked shadow price
+  }
+
+  [Fact]
+  public void ApplyV59_IsIdempotent_AndCountsZeroTheSecondTime()
+  {
+    using var conn = OpenTempDb();
+    ReceiptsThroughV47(conn);
+    Scrooge.MarketMemorySchema.ApplyV59(conn);
+
+    var again = Scrooge.MarketMemorySchema.ApplyV59(conn);
+
+    Assert.Equal(0, again.CutRows);
+    Assert.Equal(0, again.ShadowRows);
+    Assert.DoesNotContain("segment_n", Columns(conn, "decision_receipts"));
+  }
+
+  [Fact]
+  public void ApplyV59_OnADbWithNoReceiptsTableIsANoOp()
+  {
+    using var conn = OpenTempDb();
+    var ex = Record.Exception(() => Scrooge.MarketMemorySchema.ApplyV59(conn));
+    Assert.Null(ex);
+  }
+
+  // ========================================================================
   // V48: the standing recon phantoms get their mark (ruled 08-23)
   // ========================================================================
 
@@ -1011,12 +1105,12 @@ public class MarketMemorySchemaTests
     // receipt - the moment a recon Look stops being a Look. From here the ask
     // surfaces and the grader treat the row as the ask it now genuinely is.
     using var conn = ReceiptsDb();
-    var id = InsertReceipt(conn, "Elwyn", decided: 20_000);
+    var id = InsertReceipt(conn, "RetainerA", decided: 20_000);
     using (var mark = new SqliteCommand(
       $"UPDATE decision_receipts SET arm_id = 'recon' WHERE id = {id}", conn))
       mark.ExecuteNonQuery();
 
-    Scrooge.MarketMemorySchema.TrueUpReceipt(conn, id, appliedPrice: 19_950, retainerName: "Elwyn");
+    Scrooge.MarketMemorySchema.TrueUpReceipt(conn, id, appliedPrice: 19_950, retainerName: "RetainerA");
 
     using var read = new SqliteCommand(
       $"SELECT arm_id, decided_price FROM decision_receipts WHERE id = {id}", conn);
@@ -1157,5 +1251,42 @@ public class MarketMemorySchemaTests
     Assert.Null(Record.Exception(() =>
       Scrooge.SchemaGuards.EnsureColumns(conn, "triage_flags", "scope TEXT NOT NULL DEFAULT ''")));
     Assert.False(Scrooge.SchemaGuards.TableExists(conn, "triage_flags"));
+  }
+
+  [Fact]
+  public void Scalar_ReturnsZeroForNullOrNoRows_AndReadsIntegers()
+  {
+    using var conn = OpenTempDb();
+    using (var create = new SqliteCommand("CREATE TABLE sample_nums (val INTEGER);", conn))
+      create.ExecuteNonQuery();
+
+    Assert.Equal(0L, Scrooge.SchemaGuards.Scalar(conn, "SELECT COUNT(*) FROM sample_nums"));
+    Assert.Equal(0L, Scrooge.SchemaGuards.Scalar(conn, "SELECT SUM(val) FROM sample_nums"));
+    Assert.Equal(0L, Scrooge.SchemaGuards.Scalar(conn, "SELECT val FROM sample_nums LIMIT 1"));
+
+    using (var insert = new SqliteCommand("INSERT INTO sample_nums (val) VALUES (42);", conn))
+      insert.ExecuteNonQuery();
+
+    Assert.Equal(1L, Scrooge.SchemaGuards.Scalar(conn, "SELECT COUNT(*) FROM sample_nums"));
+    Assert.Equal(42L, Scrooge.SchemaGuards.Scalar(conn, "SELECT SUM(val) FROM sample_nums"));
+    Assert.True(Scrooge.SchemaGuards.Scalar(conn, "PRAGMA page_size;") > 0L);
+  }
+
+  [Fact]
+  public void UserTables_ListsUserTablesAndExcludesSqliteInternalTables()
+  {
+    using var conn = OpenTempDb();
+    Assert.Empty(Scrooge.SchemaGuards.UserTables(conn));
+
+    using (var cmd = new SqliteCommand(
+      "CREATE TABLE sample_seq (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT);"
+      + "CREATE TABLE another_tbl (k INTEGER PRIMARY KEY);",
+      conn))
+      cmd.ExecuteNonQuery();
+
+    var tables = Scrooge.SchemaGuards.UserTables(conn);
+    Assert.Contains("sample_seq", tables);
+    Assert.Contains("another_tbl", tables);
+    Assert.DoesNotContain(tables, t => t.StartsWith("sqlite_", StringComparison.OrdinalIgnoreCase));
   }
 }

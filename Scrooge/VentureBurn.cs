@@ -8,15 +8,9 @@ namespace Scrooge;
 /// of every DROP between consecutive snapshots; rises are restocks and belong
 /// to a different story.
 ///
-/// <para><b>The bracketed window.</b> The first cut measured only snapshots
-/// INSIDE the trailing week and gated on the oldest one being 6.5 days old -
-/// so a quiet morning at the window's left edge shrank coverage below the gate
-/// and the readout flickered "unmeasured" over 26 days of banked history
-/// (08-06). The fix is structural, not a looser gate: the last snapshot AT OR
-/// BEFORE the window opens seeds the walk, which both anchors coverage at the
-/// full week and catches a burn that happened across the boundary. The gate
-/// itself is untouched - a genuinely young install still says "needs 6.5d"
-/// honestly.</para>
+/// <para><b>The bracketed window.</b> The last snapshot at or before the window opens
+/// seeds the walk so coverage spans the full week and catches drops across the left
+/// boundary, while genuinely young installs still report unmeasured below 6.5 days.</para>
 /// </summary>
 internal static class VentureBurn
 {
@@ -45,7 +39,7 @@ internal static class VentureBurn
       prev = tokens;
     }
 
-    if (coverageFrom is not long first || now - first < (long)(MinCoverageDays * 86400))
+    if (coverageFrom is not long first || now - first < (long)(MinCoverageDays * Durations.DaySeconds))
       return null;
     return burn;
   }

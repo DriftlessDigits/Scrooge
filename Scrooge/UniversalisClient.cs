@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Net;
-using System.Net.Http;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -11,7 +10,7 @@ namespace Scrooge;
 /// <summary>
 /// One item's market stats from Universalis, home world scope. Null
 /// LastUploadAt means Universalis has no data for the item (never uploaded /
-/// unmarketable) — cached as "known nothing" so it isn't refetched every round.
+/// unmarketable) - cached as "known nothing" so it isn't refetched every round.
 /// Timestamps are unix seconds.
 /// </summary>
 internal readonly record struct UniversalisStat(
@@ -22,7 +21,7 @@ internal readonly record struct UniversalisStat(
   long? LastUploadAt);
 
 /// <summary>
-/// One item's DC-scope SALE history from Universalis — the labeled community
+/// One item's DC-scope SALE history from Universalis - the labeled community
 /// fallback lane. Unlike the velocity path, this deliberately reads sale
 /// prices (as a lane of settled community sales) because it only ever fires
 /// when the local lane is too thin to price at all. Foreign LISTINGS are never
@@ -36,10 +35,12 @@ internal readonly record struct UniversalisHistoryResult(
 /// <summary>
 /// The raw Universalis REST consumer (universalis.app, community-crowdsourced
 /// market data). Design rules: consumer only (never uploads), batch endpoint
-/// (up to 100 items per request), polite pacing owned by the caller. The
-/// velocity path (<see cref="FetchAsync"/>) parses only per-quality sale
-/// velocity, most recent sale time, and lastUploadTime — prices deliberately
-/// not read. The DC-scope history path (<see cref="FetchHistoryAsync"/>) is
+/// (up to 100 items per request), polite pacing owned by the caller. Every request
+/// goes out through the <see cref="INetwork"/> handed in, and every parse works from
+/// the raw reply's text so a test or replay serves a recorded reply through the same
+/// parse. Dalamud-free and linked into the tests. The velocity path (<see cref="FetchAsync"/>)
+/// parses only per-quality sale velocity, most recent sale time, and lastUploadTime - prices
+/// deliberately not read. The DC-scope history path (<see cref="FetchHistoryAsync"/>) is
 /// the one sanctioned price-reading exception: a community sale lane used only
 /// when the local lane is too thin to price.
 /// </summary>
@@ -47,105 +48,98 @@ internal static class UniversalisClient
 {
   internal const int MaxBatch = 100;
 
-  /// <summary>Sale entries to pull per item for the community lane — enough to clear MinHistorySamples with headroom.</summary>
+  /// <summary>Sale entries to pull per item for the community lane - enough to clear MinHistorySamples with headroom.</summary>
   internal const int HistoryEntries = 20;
 
-  private static readonly HttpClient Http = CreateClient();
-
-  private static HttpClient CreateClient()
-  {
-    var client = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
-    client.DefaultRequestHeaders.UserAgent.ParseAdd("Scrooge-DalamudPlugin");
-    return client;
-  }
-
   /// <summary>
-  /// Fetches stats for up to MaxBatch items on one world. Items Universalis
+  /// Fetches stats for up to MaxBatch items on one world through
+  /// <paramref name="network"/> (live: <c>Plugin.Network</c>). Items Universalis
   /// has never seen come back with null LastUploadAt. Throws on network or
-  /// parse failure — the caller owns retry/back-off policy.
+  /// parse failure - the caller owns retry/back-off policy.
   /// </summary>
   internal static async Task<List<UniversalisStat>> FetchAsync(
-    uint worldId, IReadOnlyList<uint> itemIds, CancellationToken token)
+    INetwork network, uint worldId, IReadOnlyList<uint> itemIds, CancellationToken token)
   {
-    // listings=0: prices are not consumed. entries=1: one most-recent sale
-    // is enough for the recency signal.
-    var url = $"https://universalis.app/api/v2/{worldId}/{string.Join(",", itemIds)}?listings=0&entries=1";
-
-    using var response = await Http.GetAsync(url, token).ConfigureAwait(false);
-
-    // A single unknown item 404s instead of listing it as unresolved.
-    if (response.StatusCode == HttpStatusCode.NotFound && itemIds.Count == 1)
-      return [new UniversalisStat(itemIds[0], 0, 0, null, null)];
-
-    response.EnsureSuccessStatusCode();
-
-    await using var stream = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
-    using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: token).ConfigureAwait(false);
-
-    var stats = new List<UniversalisStat>(itemIds.Count);
-    var root = doc.RootElement;
-
-    if (root.TryGetProperty("items", out var items))
-    {
-      // Multi-item shape: items keyed by id + unresolvedItems for unknowns.
-      foreach (var prop in items.EnumerateObject())
-        if (ParseItem(prop.Value) is { } stat)
-          stats.Add(stat);
-
-      if (root.TryGetProperty("unresolvedItems", out var unresolved)
-          && unresolved.ValueKind == JsonValueKind.Array)
-        foreach (var el in unresolved.EnumerateArray())
-          if (el.TryGetUInt32(out var id))
-            stats.Add(new UniversalisStat(id, 0, 0, null, null));
-    }
-    else if (ParseItem(root) is { } single)
-    {
-      // Single-item requests return the object directly.
-      stats.Add(single);
-    }
-
-    return stats;
+    var reply = await network.GetAsync(StatsUrl(worldId, itemIds), token).ConfigureAwait(false);
+    return ParseStats(reply, itemIds);
   }
 
   /// <summary>
-  /// Fetches DC-scope SALE history for up to MaxBatch items. <paramref name="scope"/>
+  /// The stats request: listings=0 because prices are not consumed, entries=1 because
+  /// one most-recent sale is enough for the recency signal.
+  /// </summary>
+  internal static string StatsUrl(uint worldId, IReadOnlyList<uint> itemIds)
+    => $"https://universalis.app/api/v2/{worldId}/{string.Join(",", itemIds)}?listings=0&entries=1";
+
+  /// <summary>
+  /// Parses a stats reply for the <paramref name="itemIds"/> it asked for (see
+  /// <see cref="ParseReply"/>): an item Universalis cannot resolve reads as "known nothing".
+  /// </summary>
+  internal static List<UniversalisStat> ParseStats(NetworkReply reply, IReadOnlyList<uint> itemIds)
+    => ParseReply(reply, itemIds, ParseItem, id => new UniversalisStat(id, 0, 0, null, null));
+
+  /// <summary>
+  /// Fetches DC-scope SALE history for up to MaxBatch items through
+  /// <paramref name="network"/> (live: <c>Plugin.Network</c>). <paramref name="scope"/>
   /// is a Universalis world/DC/region name (data-center name for the community
   /// fallback, e.g. "Aether"). Items Universalis has never seen come back with
-  /// null LastUploadAt and no sales. Throws on network/parse failure — the
+  /// null LastUploadAt and no sales. Throws on network/parse failure - the
   /// caller owns retry/back-off.
   /// </summary>
   internal static async Task<List<UniversalisHistoryResult>> FetchHistoryAsync(
-    string scope, IReadOnlyList<uint> itemIds, CancellationToken token)
+    INetwork network, string scope, IReadOnlyList<uint> itemIds, CancellationToken token)
   {
-    var url = $"https://universalis.app/api/v2/history/{scope}/{string.Join(",", itemIds)}?entriesToReturn={HistoryEntries}";
+    var reply = await network.GetAsync(HistoryUrl(scope, itemIds), token).ConfigureAwait(false);
+    return ParseHistoryReply(reply, itemIds);
+  }
 
-    using var response = await Http.GetAsync(url, token).ConfigureAwait(false);
+  /// <summary>The DC-scope history request, <see cref="HistoryEntries"/> sales per item.</summary>
+  internal static string HistoryUrl(string scope, IReadOnlyList<uint> itemIds)
+    => $"https://universalis.app/api/v2/history/{scope}/{string.Join(",", itemIds)}?entriesToReturn={HistoryEntries}";
 
-    // A single unknown item 404s instead of listing it as unresolved.
-    if (response.StatusCode == HttpStatusCode.NotFound && itemIds.Count == 1)
-      return [new UniversalisHistoryResult(itemIds[0], Array.Empty<LaneSale>(), null)];
+  /// <summary>
+  /// Parses a history reply for the <paramref name="itemIds"/> it asked for (see
+  /// <see cref="ParseReply"/>): an item Universalis cannot resolve reads as no data.
+  /// </summary>
+  internal static List<UniversalisHistoryResult> ParseHistoryReply(NetworkReply reply, IReadOnlyList<uint> itemIds)
+    => ParseReply(reply, itemIds, ParseHistory, id => new UniversalisHistoryResult(id, Array.Empty<LaneSale>(), null));
 
-    response.EnsureSuccessStatusCode();
+  /// <summary>
+  /// The one reply shape both endpoints share. A single unknown item answers 404 instead
+  /// of listing itself as unresolved, and reads as <paramref name="unknown"/>; any other
+  /// non-success status throws as the live response did. A multi-item body keys its items
+  /// by id and lists the ids it could not resolve; a single-item body is the item itself.
+  /// </summary>
+  /// <param name="reply">The raw reply.</param>
+  /// <param name="itemIds">The ids the request asked for.</param>
+  /// <param name="parseItem">One item's object to its answer, or null when the object carries no id.</param>
+  /// <param name="unknown">The answer for an id Universalis cannot resolve.</param>
+  private static List<T> ParseReply<T>(NetworkReply reply, IReadOnlyList<uint> itemIds,
+    Func<JsonElement, T?> parseItem, Func<uint, T> unknown) where T : struct
+  {
+    if (reply.StatusCode == (int)HttpStatusCode.NotFound && itemIds.Count == 1)
+      return [unknown(itemIds[0])];
 
-    await using var stream = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
-    using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: token).ConfigureAwait(false);
+    reply.EnsureSuccess();
 
-    var results = new List<UniversalisHistoryResult>(itemIds.Count);
+    using var doc = JsonDocument.Parse(reply.Body);
+
+    var results = new List<T>(itemIds.Count);
     var root = doc.RootElement;
 
     if (root.TryGetProperty("items", out var items))
     {
       foreach (var prop in items.EnumerateObject())
-        if (ParseHistory(prop.Value) is { } r)
+        if (parseItem(prop.Value) is { } r)
           results.Add(r);
 
       if (root.TryGetProperty("unresolvedItems", out var unresolved)
           && unresolved.ValueKind == JsonValueKind.Array)
         foreach (var el in unresolved.EnumerateArray())
           if (el.TryGetUInt32(out var id))
-            results.Add(new UniversalisHistoryResult(id, Array.Empty<LaneSale>(), null));
+            results.Add(unknown(id));
     }
-    else if (ParseHistory(root) is { } single)
+    else if (parseItem(root) is { } single)
     {
       results.Add(single);
     }

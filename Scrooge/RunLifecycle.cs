@@ -21,23 +21,16 @@ internal readonly record struct RunSummary(
   RunState Outcome, int Done, int Total, long Value, RunValueUnit Unit, TimeSpan Duration);
 
 /// <summary>
-/// The run-host lifecycle core (LanePricing/StandingMemory mold: no game reads, no
-/// storage, no statics, linked into Scrooge.Tests). Four executors - pinch, GC
-/// churn, Hawk, triage - each hand-rolled this same lifecycle with a different
-/// gap set (the scar receipts: triage wedge #14, GC timeout wedge, silent GC run,
-/// LegacyTaskManager null-aborts-queue). The GC Progress tuple shipped in 0129f13
-/// (done, total, seals, eta) was the accidental sketch of the interface; this is
-/// that sketch generalized so the game-side host becomes a thin adapter and the
-/// DECISION logic - state transitions, progress/value accounting, self-calibrating
-/// ETA, stall detection - lives here where it is testable without the game.
+/// Pure run-host lifecycle core (no game reads, no storage, no statics; linked into
+/// Scrooge.Tests). Owns state transitions, progress/value accounting, self-calibrating
+/// ETA, and stall detection so game orchestrators stay thin adapters.
 ///
-/// Every rule fails CLOSED: transitions out of a terminal state are refused, the
-/// stall watchdog only ever moves a live run to Stalled (never back), and each of
-/// the three exit paths (Complete / Cancel / Stall) lands in a terminal state the
-/// adapter can hang its listener-teardown and IsRunning-clear off of, on EVERY
-/// exit. A run is restarted by calling <see cref="Start"/> again (fresh state);
-/// adapters guard their own re-entry on <see cref="IsRunning"/> exactly as the
-/// shipped orchestrators already do.
+/// Fails closed on every rule: transitions out of terminal states are refused, stall
+/// detection only transitions <see cref="RunState.Running"/> to <see cref="RunState.Stalled"/>,
+/// and all three terminal outcomes (<see cref="RunState.Complete"/>,
+/// <see cref="RunState.Cancelled"/>, <see cref="RunState.Stalled"/>) give adapters a single
+/// terminal contract for teardown. Restarting calls <see cref="Start"/> with fresh state;
+/// adapters guard re-entry via <see cref="IsRunning"/>.
 /// </summary>
 internal sealed class RunLifecycle
 {
@@ -203,20 +196,13 @@ internal sealed class RunLifecycle
   internal TimeSpan Elapsed(DateTime now) => (IsTerminal ? _endedAt : now) - _startedAt;
 
   /// <summary>
-  /// Self-calibrating COUNTDOWN ETA for the remaining items, or null when there is
-  /// no honest basis for one (nothing left, or nothing observed yet and no seed).
+  /// Self-calibrating countdown ETA for remaining items, or null when no basis exists
+  /// yet (nothing left, or zero items done without a seeded estimate).
   ///
-  /// <para>The pace is frozen at item-completion boundaries (elapsed-at-last-item /
-  /// done), never read off the live clock: a per-frame pace (elapsed / done) bills
-  /// the wait on the CURRENT item to every future item, so the ETA climbs between
-  /// completions and drops when one lands - the 2026-02-24 sawtooth, fixed then
-  /// with a per-item countdown reset and reintroduced when the run-host lifecycle
-  /// retired that hand-rolled ETA (693c4ef). This is that ruling, generalized:
-  /// fresh estimate at each item, and between items the display ticks DOWN by
-  /// wall clock (floored at zero - an overdue item reads "~0s left", honest).</para>
-  ///
-  /// Before the first item it counts down from the seeded per-item estimate if the
-  /// adapter supplied one.
+  /// <para>Pace freezes at item-completion boundaries (<c>elapsed-at-last-item / done</c>)
+  /// rather than dividing live elapsed time per frame, preventing slow items from
+  /// inflating remaining time across future items; between completions, the countdown
+  /// ticks down smoothly on wall clock (floored at zero).</para>
   /// </summary>
   internal TimeSpan? Eta(DateTime now)
   {
@@ -242,18 +228,14 @@ internal sealed class RunLifecycle
     => new(State, Done, Total, Value, Unit, Elapsed(now));
 
   // ===========================================================================
-  // Hawk completion boundary - the M4 inventory-scope zombie round gate
+  // Hawk completion boundary - inventory-scope stale-flag closure gate
   // ===========================================================================
 
   /// <summary>
-  /// The gate for the Hawk run's M4 inventory-scope zombie round. A Hawk run may
-  /// close an open inventory-scope lane_held flag as item_gone only when it walked
-  /// the FULL inventory container the flag points at - so this returns the observed
-  /// item-id set ONLY when the run signals full observation (reached its natural end
-  /// having enumerated the whole container). A partial run - aborted early because
-  /// every retainer filled, cancelled, stalled, or an incomplete enumeration -
-  /// returns null and rounds nothing. Fail toward open flags, never toward a silent
-  /// close. Pure sibling of the pinch board round wired in SnapshotListings.
+  /// Returns observed item IDs only when a Hawk run enumerated the full inventory
+  /// container, allowing inventory-scope <c>lane_held</c> flags to close as gone.
+  /// Partial exits (such as <see cref="BellEnding.FleetFull"/>), cancellations,
+  /// stalls, or incomplete scans return null so flags fail toward staying open.
   /// </summary>
   internal static IReadOnlySet<uint>? HawkRoundInputs(
     bool fullyObserved, IReadOnlySet<uint> observedItemIds)

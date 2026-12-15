@@ -55,19 +55,11 @@ internal static class StandingBookSchema
   }
 
   /// <summary>
-  /// Appends own-write rows inside an already-open transaction and returns HOW MANY
-  /// the database actually took.
+  /// Appends own-write rows inside an active transaction and returns the inserted
+  /// row count so callers immediately detect partial or failed writes.
   ///
-  /// <para>The count is the whole point of the signature. The first cut of this
-  /// bound every parameter on every row and never executed a single command: a Hawk
-  /// run's 23 listings built 23 INSERTs, disposed them, and committed an empty
-  /// transaction. No exception, no row, and a Listed header that read baseline-only
-  /// for the rest of the day (07-25). A writer that cannot say how many rows it
-  /// wrote cannot be caught writing none - so it says.</para>
-  ///
-  /// <para>Lives here rather than in GilStorage so the round trip is testable: this
-  /// file is Dalamud-free and linked into the test project, which runs the DDL and
-  /// this insert against a real SQLite database.</para>
+  /// <para>Kept Dalamud-free and linked into Scrooge.Tests for real-SQLite round-trip
+  /// verification.</para>
   /// </summary>
   internal static int InsertOwnWrites(
     SqliteConnection connection, SqliteTransaction? transaction, IReadOnlyList<OwnWrite> writes)

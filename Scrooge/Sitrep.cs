@@ -5,7 +5,7 @@ using System.Text;
 namespace Scrooge;
 
 /// <summary>
-/// /scrooge sitrep - the one-paste diagnostic dump (v3.x stretch 3). Everything
+/// /scrooge sitrep - the one-paste diagnostic dump. Everything
 /// a debugging session opens with (version/build, config posture, board
 /// freshness, venture state, run states, DB counts) assembled into a single
 /// clipboard-ready block, so "paste me a sitrep" replaces twenty questions.
@@ -34,7 +34,7 @@ internal static class Sitrep
   internal static string Build()
   {
     var sb = new StringBuilder(1024);
-    var now = DateTimeOffset.UtcNow;
+    var now = Plugin.Clock.UtcNow;
 
     // Lazy, not eager: every section still guards independently (a broken read
     // reports itself inline and the rest of the dump arrives), and a Lazy that
@@ -50,22 +50,12 @@ internal static class Sitrep
     Section(sb, "config", () =>
     {
       var c = Plugin.Configuration;
-      return $"ledger {(c.EnableLedger ? "ON" : "OFF")}, skillup worth {c.SkillupWorthYellow:N0}/{c.SkillupWorthRed:N0}, "
+      return $"run transcript {(c.EnableLedger ? "ON" : "OFF")}, skillup worth {c.SkillupWorthYellow:N0}/{c.SkillupWorthRed:N0}, "
            + $"desynth base {c.DesynthPerActionBaseMs}ms, server ceiling {c.ServerRoundTripCeilingMs}ms";
     });
 
-    // THE ROUTING DRIVERS (08-22). The config line above quotes timing and the
-    // skill-up worth floor, which are the knobs a stuck run turns on - and NONE of
-    // the knobs that decide where an item goes. Every "why did it melt that" paste
-    // arrived without the numbers that answer it: what a seal is worth, where the
-    // curve cheapens it, how close two exits must be to become a Review, and what
-    // floor the List exit has to clear. One line - and the seal rate is THE LIVE
-    // ONE routing will use, with its provenance. The old line printed the config
-    // placeholder with a fixed "(placeholder)" tag while RoutingInputs had long
-    // since switched to the measured venture rate: a diagnostic misstating the
-    // operand routing runs on is the disease this dump exists to cure (caught
-    // 2026-08-29 - GC receipts priced at a measured ~3 gil/seal while the sitrep
-    // swore 25-placeholder).
+    // Routing drivers: live empirical seal rate (or config fallback), S-curve anchors,
+    // review band, price floor, and always-vendor count used by routing decisions.
     Section(sb, "routing", () =>
     {
       var c = Plugin.Configuration;
@@ -92,22 +82,12 @@ internal static class Sitrep
     Section(sb, "board", () =>
     {
       var lastScan = GilStorage.GetLastFullScanTime();
-      // THE TWO CLOCKS, same composer as the dashboard (ruled 08-22). The old
-      // since-scan events tally is gone from here too: it read as "the board moved
-      // under you" while only ever counting what our own looks wrote, and a zero
-      // meant three different things (capture dead / no looks since the scan / looks
-      // found nothing). The honest capture instrument is the corpus section's total
-      // row count below. What a diagnostic wants here is the pair every verdict was
-      // scored against - the pinch's read and recon's.
+      // Two ripeness clocks matching the dashboard readout (pinch scan + recon bank).
       var banked = GilStorage.GetDecisionCacheBankTimes();
       var reconAt = banked.Count > 0 ? banked.Values.Max() : 0L;
       var ripeness = RipenessSensors.HeaderClocks(
         lastScan, now.ToUnixTimeSeconds(), reconAt, banked.Count);
-      // The BOOK's claim, not the raw table's (the 9b one-value rule, applied
-      // here too): the listings table is the LAST LOOK at the sell lists, and
-      // the round looks BEFORE hawk lists - so a sitrep reading only the table
-      // understated the board by the whole launch (08-06: said 766k, ~2.1M
-      // standing). Same feed, same wording as the dashboard readouts.
+      // Standing book headline from StandingBookFeed, matching the dashboard readout.
       var book = StandingBookFeed.Read(counts.Value.ListingsValue, lastScan);
       var age = lastScan > 0 ? now.ToUnixTimeSeconds() - lastScan : (long?)null;
       return $"{ripeness}; {counts.Value.Listings} listings at last look, "
@@ -126,24 +106,20 @@ internal static class Sitrep
     Section(sb, "universalis", () =>
       $"{UniversalisStats.PendingCount} stats fetches pending");
 
-    // RECON IS ON THIS LINE (the minors batch, 2026-08-12). It was the one executor
-    // missing from it and the one with its own stall watchdog - which is exactly the
-    // state a sitrep gets pasted about ("the round is stuck and nothing is moving").
+    // Include all run orchestrators (including recon with its stall watchdog).
     Section(sb, "runs", () =>
       $"desynth {(Plugin.DesynthOrchestrator.IsRunning ? "RUNNING" : "idle")}, "
       + $"gc turn-in {(Plugin.GcTurnIn.IsRunning ? "RUNNING" : "idle")}, "
       + $"standing listings {(Plugin.StandingOrchestrator.IsRunning ? "RUNNING" : "idle")}, "
       + $"recon {(Plugin.PinchHost.ReconRunning ? "RUNNING" : "idle")}");
 
-    // The skillup ladder at a glance (fast-follow, 2026-08-28): every class's
-    // raw skill beside the ladder top the Green cap branch fires at - the
-    // in-game verify for the cap fix, and the CUL training readout.
+    // Desynth skill ladder top and per-class levels.
     Section(sb, "desynth skill", () =>
     {
       var top = GameSafe.MaxDesynthLevel();
       var skills = string.Join(", ", DesynthInventoryScanner.ClassJobAbbrev
         .OrderBy(kv => kv.Key)
-        .Select(kv => $"{kv.Value} {GameSafe.GetDesynthLevel(kv.Key):0.##}"));
+        .Select(kv => $"{kv.Value} {Plugin.Game.DesynthLevel(kv.Key):0.##}"));
       return $"ladder top {top}; {skills}";
     });
 
@@ -154,17 +130,16 @@ internal static class Sitrep
            + $"overrides {c.Overrides}, open flags {c.OpenFlags}, desynth runs {c.DesynthRuns}, market events {c.MarketEvents}";
     });
 
-    // The V47 shadow corpus at a glance (ruled 08-23): how much paired data the
-    // 3.1 queue-doctrine ruling has to work with, and how often the two worlds
-    // actually disagree. A diagnostic count, not a verdict - the receipts hold
-    // the cases.
-    Section(sb, "doctrine shadow", () =>
-    {
-      var (banked, divergent) = GilStorage.CountDoctrineShadow();
-      return banked == 0
-        ? "no shadow receipts yet"
-        : $"{banked} receipts banked, {divergent} step-divergent";
-    });
+    // Database size and per-table footprint breakdown.
+    Section(sb, "footprint", () => DbFootprint.Read(GilStorage.Connection, GilStorage.DbPath).Line());
+
+    // Capture coverage summary across capture classes and latest landing timestamps.
+    Section(sb, "captures", () => CaptureCoverage.Read(GilStorage.Connection).Line(now.ToUnixTimeSeconds()));
+    Section(sb, "witness", () => SaleAudit.Read(GilStorage.Connection).Line(now.ToUnixTimeSeconds()));
+    // Its own line, ahead of the audit, so a failed audit read cannot hide it.
+    if (!GilWitness.Live) sb.AppendLine("wallet: WITNESS DOWN - the gil book is blind");
+    Section(sb, "wallet", () => WalletAudit.Read(GilStorage.Connection).Line(now.ToUnixTimeSeconds()));
+    Section(sb, "contests", () => $"{GilTracker.Seam.Arbiter.Contests} this session");
 
     return sb.ToString();
   }

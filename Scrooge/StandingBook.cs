@@ -42,30 +42,15 @@ internal readonly record struct OwnWrite(
 }
 
 /// <summary>
-/// THE STANDING BOOK (WALK unit 6). Drift's question on 07-24 was "how much gil in
-/// total is up right now?" - and he answered it by reconciling four screenshots by
-/// hand, for a number the plugin held every operand for.
+/// Live standing-board value and slot count computed structurally as baseline + own
+/// writes since baseline - retainer sales since baseline.
 ///
-/// <para>The Listed header could only ever speak in LAST-PINCH TENSE, because the
-/// only thing that ever taught the plugin about its own listings was a pinch
-/// re-reading the sell lists. A Hawk run that put twenty items on the board wrote
-/// nothing anywhere; the board's own value silently went stale until the next
-/// pinch happened to re-learn our own actions. That missing write-side event is
-/// what this closes: a run that CREATES or REMOVES listings already knows the
-/// exact (item, retainer, price, qty) rows it touched, and now says so at
-/// completion.</para>
+/// <para>Because the baseline is the timestamped last full pinch scan and every
+/// <see cref="OwnWrite"/> and retainer sale is filtered after that timestamp, the next
+/// full pinch scan automatically resets the window without any procedural reconciliation.</para>
 ///
-/// <para><b>THE RESYNC IS STRUCTURAL, NOT PROCEDURAL.</b> The book is
-/// baseline-plus-writes-since, where the baseline is the last full pinch scan and
-/// "since" is that scan's timestamp. Nothing ever has to remember to reconcile,
-/// prune, or zero anything: the next pinch advances the baseline, and every write
-/// older than it falls out of the window on its own. There is no drift for a
-/// procedure to fail to correct - which is the whole reason it is shaped this way
-/// rather than as a running total someone has to maintain.</para>
-///
-/// <para>Pure and Dalamud-free (linked into the test project): the feed supplies
-/// the baseline, the writes, and the sales; this answers what the board is worth
-/// and how honestly it can say so.</para>
+/// <para>Pure and Dalamud-free (linked into Scrooge.Tests): callers provide the
+/// baseline, own writes, and sales since baseline.</para>
 /// </summary>
 internal static class StandingBook
 {
@@ -94,13 +79,10 @@ internal static class StandingBook
   }
 
   /// <summary>
-  /// The listing COUNT standing on the board, book-kept the same way <see cref="Value"/>
-  /// is: the last scan's count, plus our own placings and pullings since, minus what
-  /// sold. A listing is one sell-list slot whatever its stack size - which is also what
-  /// a pinch walks, and why this exists: the pinch estimate must price the roster the
-  /// run will actually visit, not the one the last read happened to see (ruled 08-16
-  /// round walk - the estimate said 93 items over a live roster of 145, and the miss
-  /// wore the pace bank's name until the arithmetic was run backwards).
+  /// Listing count standing on the board, book-kept like <see cref="Value"/>: last
+  /// full scan count plus own listings placed/removed since, minus confirmed sales.
+  /// Tracks one slot per listing regardless of stack size so round estimates match the
+  /// live retainer roster rather than a stale prior scan.
   /// </summary>
   internal static int Count(int baselineCount, IEnumerable<OwnWrite> writesSince, int soldCountSince)
   {
@@ -148,9 +130,7 @@ internal static class StandingBook
   /// </summary>
   internal static string Headline(long value, bool bookKept, long? groundTruthAgeSeconds)
   {
-    // "book-kept" and "ground-truth" were our provenance words (strings-three);
-    // the player-language fact is the same distinction: a plain number is what
-    // the last look saw, a ~number is that look plus our own moves since it.
+    // Plain numbers show the last full scan; "~" numbers include own moves since that scan.
     if (groundTruthAgeSeconds is not long age)
       return bookKept
         ? $"~{value:N0} at ask (counting our own moves - no look at the retainers yet)"

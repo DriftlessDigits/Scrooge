@@ -1,59 +1,27 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
-using System.Linq;
 using Scrooge.Windows;
 
 namespace Scrooge;
 
 /// <summary>
-/// Determines what kind of run is in progress.
-/// </summary>
-public enum RunMode
-{
-  /// <summary>Repricing existing retainer listings.</summary>
-  Pinch,
-  /// <summary>Listing new items from inventory onto retainers.</summary>
-  Hawk,
-  /// <summary>Hands-off desynthesis automation over the SalvageItemSelector addon.</summary>
-  Desynth,
-  /// <summary>GC Expert Delivery turn-in. Renders in the one run window (ruling 9); seals value/ETA stay on the orchestrator's own RunLifecycle for the inline Ledger glance.</summary>
-  Gc,
-  /// <summary>Venture Coffer rider: opens coffers at the front of the round's disposition and narrates each unlocked item. No pricing/lane semantics - a bag-unlock pass.</summary>
-  Coffer,
-
-  /// <summary>
-  /// RECON (Rounds unit 2): the hawk's per-item loop run all the way to the spine
-  /// and then CANCELLED instead of priced. Every read a hawk item makes, recon
-  /// makes - the board packet, the proxy completion, the tape, the decision
-  /// receipt, the market-memory diff, the self-heal round - because recon's reads
-  /// ARE pinch-grade evidence and that is the entire point of paying for them.
-  /// What it never does is write a price or confirm a panel.
-  ///
-  /// <para>It is a RunMode rather than a flag because
-  /// <see cref="ItemPricingPipeline"/> asks "which run am I in" to route the
-  /// pricing path, and recon's path is genuinely a third one - not a pinch (there
-  /// is no standing listing to reprice) and not a hawk (nothing is being
-  /// listed).</para>
-  /// </summary>
-  Recon,
-}
-
-/// <summary>
 /// Holds all per-run business state: the current item, run statistics, price cache,
-/// log entries, and triage data. Owned by the run executors, read by LedgerWindow for
-/// display. Replaces scattered state across LedgerWindow, ItemPricingPipeline,
+/// log entries, and triage data. Owned by the run executors, read by RunLogWindow for
+/// display. Replaces scattered state across RunLogWindow, ItemPricingPipeline,
 /// and Communicator.
 ///
 /// Lifecycle: created at run start, populated during the run, read after run ends.
-/// A new RunData is created for each run — no reset needed.
+/// A new RunData is created for each run - no reset needed.
 /// </summary>
 internal class RunData
 {
+  /// <summary>Pure transcript, counter, and version owner backing RunLogSession caches.</summary>
+  internal RunLogRun Log { get; } = new(Plugin.Clock);
+
   // --- Run identity ---
 
   /// <summary>What kind of run this is.</summary>
-  public RunMode Mode { get; init; }
+  public RunMode Mode { get => Log.Mode; init => Log.Mode = value; }
 
   /// <summary>
   /// This is the TRIAGE executor's run - pulls, vendors and reprices off the
@@ -62,45 +30,37 @@ internal class RunData
   /// <para>It is deliberately NOT a RunMode value. <see cref="Mode"/> is the
   /// PRICING PIPELINE's concept, and a triage reprice must keep reading as
   /// <see cref="RunMode.Pinch"/> there - that is what routes it through the pinch
-  /// price path (ItemPricingPipeline.IsPinchRun). This flag changes only how the
-  /// run NARRATES, which is the entire gap: on 07-24 a Go run cleared three
-  /// sections of the Ledger without a single line in the run log - "same errand,
-  /// half narrated, half invisible".</para>
+  /// price path (<see cref="PricingPass.Decide"/> asks for Pinch). This flag changes only how the
+  /// run narrates.</para>
   /// </summary>
-  public bool IsStandingRun { get; init; }
+  public bool IsStandingRun { get => Log.IsStandingRun; init => Log.IsStandingRun = value; }
 
   /// <summary>The item currently being evaluated. Set before each item enters the pipeline.</summary>
   public PricingItem? CurrentItem { get; set; }
 
   /// <summary>Name of the retainer currently being processed.</summary>
-  public string CurrentRetainer { get; set; } = "";
+  public string CurrentRetainer { get => Log.CurrentRetainer; set => Log.CurrentRetainer = value; }
 
   // --- Run statistics ---
 
   /// <summary>Items whose price actually MOVED (or were freshly listed, on a hawk).</summary>
-  public int ItemsAdjusted { get; set; }
+  public int ItemsAdjusted { get => Log.ItemsAdjusted; set => Log.ItemsAdjusted = value; }
 
-  /// <summary>
-  /// Items evaluated and left standing at their ask (ruled 2026-08-15: "114
-  /// adjusted" was counting rows where nothing moved). A held row is a decision,
-  /// not an adjustment - the summary speaks them apart, same tense rule that
-  /// split Held from Reprice in the run log.
-  /// </summary>
-  public int ItemsHeld { get; set; }
+  /// <summary>Items evaluated and left standing at their ask.</summary>
+  public int ItemsHeld { get => Log.ItemsHeld; set => Log.ItemsHeld = value; }
 
   /// <summary>Running total of gil value across all processed listings.</summary>
-  public long TotalListingGil { get; set; }
+  public long TotalListingGil { get => Log.TotalListingGil; set => Log.TotalListingGil = value; }
 
   /// <summary>Number of items vendor-sold during the run.</summary>
-  public int VendorSoldCount { get; set; }
+  public int VendorSoldCount { get => Log.VendorSoldCount; set => Log.VendorSoldCount = value; }
 
   /// <summary>Total gil earned from vendor sales during the run.</summary>
-  public long VendorSoldGil { get; set; }
+  public long VendorSoldGil { get => Log.VendorSoldGil; set => Log.VendorSoldGil = value; }
 
-  // --- Lifecycle (run-host contract, M6 session 1) ---
-  // The RunLifecycle core is the ONE owner of run state, counts and ETA - the old
-  // TotalItems/ItemsProcessed/IsComplete fields delegate so no counter exists twice.
-  // 60s stall bound: a generous multiple of the MB retry ladder's longest window.
+  // --- Lifecycle ---
+  // RunLifecycle owns run state, item counts, and ETA; properties below delegate
+  // so no counter exists twice. 60s stall bound accommodates the MB retry ladder.
 
   /// <summary>The run-host lifecycle this run rides (state, progress, ETA, summary).</summary>
   internal RunLifecycle Lifecycle { get; } = new(TimeSpan.FromSeconds(60));
@@ -109,7 +69,7 @@ internal class RunData
   public int TotalItems
   {
     get => Lifecycle.Total;
-    set => Lifecycle.SetTotal(value, RunValueUnit.Gil, DateTime.UtcNow,
+    set => Lifecycle.SetTotal(value, RunValueUnit.Gil, Plugin.Clock.UtcDateTime(),
       seededMsPerItem: Plugin.Configuration?.AvgMsPerItem ?? 0);
   }
 
@@ -122,16 +82,14 @@ internal class RunData
   /// <summary>One item processed. Starts the lifecycle if the path never declared a total (desynth).</summary>
   public void Beat()
   {
-    Lifecycle.EnsureRunning(RunValueUnit.Gil, DateTime.UtcNow);
-    Lifecycle.RecordProgress(1, 0, DateTime.UtcNow);
+    var now = Plugin.Clock.UtcDateTime();
+    Lifecycle.EnsureRunning(RunValueUnit.Gil, now);
+    Lifecycle.RecordProgress(1, 0, now);
   }
 
-  // --- The bell's two registers (F9, ruled 08-22) ---
-  // The gauge read "0 gil" over a run that had listed a million and vendored 17k,
-  // because the vendor gil accrued on the HAWK's own lifecycle (which nothing
-  // renders mid-round) and the listing value accrued nowhere. Both registers live
-  // HERE - on the run the wizard actually draws - and the progress line composes
-  // them: "24 listed, ~1.1M asked · 17k vendored", each clause only when nonzero.
+  // --- Bell run registers ---
+  // Both registers live on the run rendered by the progress readout, formatted as
+  // "N listed, ~gil asked · M vendored" with each clause shown when non-zero.
 
   /// <summary>How many rows this run has put on the board.</summary>
   public int ListedCount { get; private set; }
@@ -147,27 +105,30 @@ internal class RunData
     GilAsked += unitAsk * Math.Max(1, quantity);
   }
 
-  /// <summary>Vendor gil earned by this run - a value beat on THIS lifecycle,
-  /// the one the gauge renders (the drop the lap caught: TrackVendorSale fed a
-  /// lifecycle nobody was drawing).</summary>
+  /// <summary>Records vendor gil earned on this run's lifecycle so the progress gauge displays it.</summary>
   public void RecordVendored(long gil)
   {
-    Lifecycle.EnsureRunning(RunValueUnit.Gil, DateTime.UtcNow);
-    Lifecycle.RecordProgress(0, gil, DateTime.UtcNow);
+    var now = Plugin.Clock.UtcDateTime();
+    Lifecycle.EnsureRunning(RunValueUnit.Gil, now);
+    Lifecycle.RecordProgress(0, gil, now);
   }
 
   /// <summary>The run finished its work. Safe on never-started paths (starts then completes).</summary>
   public void MarkComplete()
   {
-    Lifecycle.EnsureRunning(RunValueUnit.Gil, DateTime.UtcNow);
-    Lifecycle.Complete(DateTime.UtcNow);
+    var now = Plugin.Clock.UtcDateTime();
+    Lifecycle.EnsureRunning(RunValueUnit.Gil, now);
+    Lifecycle.Complete(now);
+    Log.MarkComplete();
   }
 
   /// <summary>The player cancelled. Safe on never-started paths.</summary>
   public void MarkCancelled()
   {
-    Lifecycle.EnsureRunning(RunValueUnit.Gil, DateTime.UtcNow);
-    Lifecycle.Cancel(DateTime.UtcNow);
+    var now = Plugin.Clock.UtcDateTime();
+    Lifecycle.EnsureRunning(RunValueUnit.Gil, now);
+    Lifecycle.Cancel(now);
+    Log.MarkComplete();
   }
 
   /// <summary>
@@ -178,8 +139,8 @@ internal class RunData
 
   // --- Timing ---
 
-  /// <summary>Tracks total run duration (display + the AvgMsPerItem persistence blend).</summary>
-  public Stopwatch RunStopwatch { get; } = new();
+  /// <summary>Tracks total run duration (display + the AvgMsPerItem persistence blend), on the one clock's millisecond count.</summary>
+  internal RunTimer RunStopwatch { get; } = new(Plugin.Clock);
 
   // --- Price cache (survives across items within a run) ---
 
@@ -192,55 +153,45 @@ internal class RunData
   // --- Log entries ---
 
   /// <summary>All log entries for the run (items, retainer headers, run events).</summary>
-  public List<ILogItem> LogEntries { get; } = [];
-
-  /// <summary>Tracks which retainer header was last inserted (prevents duplicates).</summary>
-  private string _lastRetainerHeader = "";
+  public IReadOnlyList<ILogItem> LogEntries => Log.Entries;
 
   // --- Log methods ---
 
   /// <summary>Adds an item entry to the log, inserting a retainer header if needed.</summary>
-  public void AddLogEntry(ItemOutcome outcome, string itemName, string message, string? hover = null)
+  public void AddLogEntry(ItemOutcome outcome, string itemName, string message, string? hover = null, uint itemId = 0, bool isHq = false)
   {
-    InsertRetainerHeaderIfNeeded();
-    LogEntries.Add(new LogEntry(outcome, CurrentRetainer, itemName, message) { Hover = hover });
+    if (Plugin.Configuration is { EnableLedger: false })
+      return;
+
+    Log.AddLogEntry(outcome, itemName, message, hover, itemId, isHq);
   }
 
   /// <summary>Adds a run-level event entry (start, end, summary).</summary>
   public void AddRunEntry(RunEvent eventType, string message)
-  {
-    LogEntries.Add(new RunEntry(eventType, message));
-  }
+    => Log.AddRunEntry(eventType, message, Plugin.Configuration?.EnableLedger ?? true);
 
   /// <summary>Running total of desynth material value this run (cached last-sale prices).</summary>
-  public long MaterialsValueGil { get; set; }
+  public long MaterialsValueGil { get => Log.MaterialsValueGil; set => Log.MaterialsValueGil = value; }
 
   /// <summary>Adds a desynth yield sub-row and accumulates its cached value.</summary>
   public void AddYieldEntry(string yieldName, int qty, bool isHq, long value)
   {
-    LogEntries.Add(new YieldEntry(yieldName, qty, isHq, value));
-    MaterialsValueGil += value;
-  }
+    if (Plugin.Configuration is { EnableLedger: false })
+      return;
 
-  private void InsertRetainerHeaderIfNeeded()
-  {
-    if (CurrentRetainer != _lastRetainerHeader && !string.IsNullOrEmpty(CurrentRetainer))
-    {
-      LogEntries.Add(new RetainerHeader(CurrentRetainer));
-      _lastRetainerHeader = CurrentRetainer;
-    }
+    Log.AddYieldEntry(yieldName, qty, isHq, value);
   }
 
   // --- Summary ---
 
   /// <summary>Number of items skipped due to rule violations.</summary>
-  public int SkippedCount => LogEntries.OfType<LogEntry>().Count(e => e.Outcome == ItemOutcome.Skipped);
+  public int SkippedCount => Log.SkippedCount;
 
   /// <summary>Number of items with no MB data.</summary>
-  public int NoDataCount => LogEntries.OfType<LogEntry>().Count(e => e.Outcome == ItemOutcome.NoData);
+  public int NoDataCount => Log.NoDataCount;
 
   /// <summary>Count of log entries with the given outcome. Powers the per-type lane summary lines.</summary>
-  public int CountOutcome(ItemOutcome outcome) => LogEntries.OfType<LogEntry>().Count(e => e.Outcome == outcome);
+  public int CountOutcome(ItemOutcome outcome) => Log.CountOutcome(outcome);
 
   // --- Standing listings (Phase 2) ---
 

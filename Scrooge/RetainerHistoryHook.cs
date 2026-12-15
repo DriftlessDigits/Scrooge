@@ -19,7 +19,7 @@ internal sealed class RetainerHistoryHook : IDisposable
   public unsafe struct RetainerHistoryData
   {
     [FieldOffset(0)] public uint ItemID;
-    [FieldOffset(4)] public uint UnitPrice;          // unit price (confirmed via debug)
+    [FieldOffset(4)] public uint UnitPrice;          // TOTAL gil for the stack (not per-unit; historical field name)
     [FieldOffset(8)] public uint UnixTimeSeconds;    // actual sale timestamp from server
     [FieldOffset(12)] public uint Quantity;
     [FieldOffset(16)][MarshalAs(UnmanagedType.I1)] public bool IsHQ;
@@ -55,7 +55,9 @@ internal sealed class RetainerHistoryHook : IDisposable
   {
     try
     {
-      var entries = new List<RetainerHistoryData>();
+      // Each game struct turned plain as it is read: what the recorder writes and the
+      // processing reads, so a replay can hand back exactly this list.
+      var entries = new List<SaleHistoryEntry>();
 
       // Header layout is unverified; log the first 8 bytes so smoke runs can
       // reveal a usable record count for a tighter bound later.
@@ -67,7 +69,7 @@ internal sealed class RetainerHistoryHook : IDisposable
         var offset = 8 + sizeof(RetainerHistoryData) * i;
 
         // SafeMemory fails cleanly on unreadable memory where a raw pointer
-        // dereference would AV — a corrupted-state exception the catch below
+        // dereference would AV - a corrupted-state exception the catch below
         // cannot catch, i.e. a client crash.
         if (!SafeMemory.Read<RetainerHistoryData>(data + offset, out var entry))
         {
@@ -78,13 +80,21 @@ internal sealed class RetainerHistoryHook : IDisposable
         if (entry.ItemID == 0)
           break;
 
-        entries.Add(entry);
+        entries.Add(new SaleHistoryEntry(entry.ItemID, entry.IsHQ, entry.Quantity, entry.UnitPrice,
+          entry.UnixTimeSeconds, entry.BuyerName, entry.IsMannequinn));
       }
 
       if (entries.Count > 0)
       {
-        // Use the retainer name set by the pinch executor before clicking Sale History
+        // The pinch executor sets the name before clicking Sale History. Read by hand
+        // there is none - so ask the bell (the flag-gated read; the name is only trusted
+        // while OccupiedSummoningBell is set). Blank stays blank rather than guessed.
         var retainerName = GilTracker.CurrentRetainerName;
+        if (string.IsNullOrEmpty(retainerName)
+            && Plugin.Game.Conditions[(int)Dalamud.Game.ClientState.Conditions.ConditionFlag.OccupiedSummoningBell])
+          retainerName = Plugin.Game.ActiveRetainerName() ?? "";
+        // Record before processing so a throwing handler still leaves its input in the capsule.
+        Plugin.SaleHistoryRecorder.Handed(retainerName, entries);
         GilTracker.ProcessSaleHistory(entries, retainerName);
       }
     }

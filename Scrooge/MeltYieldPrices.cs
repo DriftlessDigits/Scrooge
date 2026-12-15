@@ -4,35 +4,13 @@ using System.Collections.Generic;
 namespace Scrooge;
 
 /// <summary>
-/// THE MELT SCALE'S MISSING WEIGHTS (07-26).
+/// Pure SQLite schema and query helpers for fallback desynth-yield material valuations:
+/// community medians (<c>community_mat_prices</c>) and static vendor floors
+/// (<c>vendor_mat_prices</c>) when local <c>last_sale_prices</c> has no entry.
 ///
-/// <para><b>The hole.</b> Melt value prices every yield through
-/// <c>last_sale_prices</c>, and that cache only ever fills from boards WE
-/// pinched. Of the 18 distinct yield materials in the ledger, three had a
-/// price. Everything else valued at ZERO - so every melt score was a floor
-/// with holes in it, and GC turn-in kept winning comparisons on arithmetic
-/// against a half-empty scale.</para>
-///
-/// <para><b>The fill.</b> A yield material with no local price gets a
-/// COMMUNITY price: the median of the DC-scope settled sales Universalis
-/// already serves the lane fallback. Median, not the last single sale,
-/// because one crazy settle should not become a material's standing weight -
-/// and it is the same statistic the community lane already prices with, so
-/// the melt scale and the listing scale read the market the same way. Local
-/// always wins where it exists; this is a fallback, never an override.</para>
-///
-/// <para><b>The deliberate zero.</b> Elemental catalysts - shards, crystals,
-/// clusters (<see cref="CatalystFirstItemId"/>-<see cref="CatalystLastItemId"/>)
-/// - are NEVER fetched and NEVER priced. Drift's ruling: <i>"they have uses but
-/// effectively are 0 gil."</i> Their zero is a decision, not a data gap, and
-/// it is enforced structurally: no fetch, so no row, so the COALESCE lands on
-/// 0 for exactly the materials that should weigh nothing.</para>
-///
-/// <para>Dalamud-free so the seam is linked-source testable (the
-/// SaleHistorySchema / MarketMemorySchema model): this owns the DDL, the
-/// candidate pick, the upsert and the median. The shell owns only the fetch,
-/// which is <see cref="UniversalisHistory"/>'s existing queue - there is no
-/// second client, no second cadence, no second rate limit.</para>
+/// <para>Elemental catalysts (<see cref="CatalystFirstItemId"/>-<see cref="CatalystLastItemId"/>)
+/// are intentionally excluded from both lookups so their valuation stays zero by design.
+/// Dalamud-free and linked into <c>Scrooge.Tests</c>.</para>
 /// </summary>
 internal static class MeltYieldPrices
 {
@@ -50,13 +28,13 @@ internal static class MeltYieldPrices
   /// mat prices drift slowly and the point of this table is to stop the melt
   /// scale reading empty, not to track the tape tick by tick.
   /// </summary>
-  internal const long MaxAgeSeconds = 7 * 86400;
+  internal const long MaxAgeSeconds = 7 * Durations.DaySeconds;
 
   /// <summary>
   /// V27: <c>community_mat_prices</c> - the fallback weight for yield materials
   /// our own boards have never priced. Keyed by (item, quality) exactly like
   /// <c>last_sale_prices</c>, so the valuation join is a mirror of the local one.
-  /// CREATE ... IF NOT EXISTS, so re-running is a no-op (the V11 model).
+  /// CREATE ... IF NOT EXISTS, so re-running is an idempotent no-op.
   /// </summary>
   internal static void ApplyV27(SqliteConnection connection)
   {
@@ -73,25 +51,12 @@ internal static class MeltYieldPrices
   }
 
   /// <summary>
-  /// V28: <c>vendor_mat_prices</c> - the melt scale's FLOOR RUNG.
+  /// V28: creates <c>vendor_mat_prices</c>, the static NPC vendor counter floor
+  /// (<c>Item.PriceLow</c>) for yield materials without market or community history.
   ///
-  /// <para><b>The hole this closes (Drift, 07-26).</b> Clear Demimateria III vendor-sells
-  /// at 5,000 gil apiece - his Always Vendor rule collected 20,000 in a single round -
-  /// and the melt valuation weighed it at ZERO, because nobody had ever listed one on
-  /// our boards and Universalis has thin history for a mat people simply vendor. A
-  /// yield's realizable value is never less than what the counter pays for it, and the
-  /// counter's price is not evidence to be gathered: it is <c>Item.PriceLow</c>, static
-  /// sheet data. No fetch, no queue, no staleness.</para>
-  ///
-  /// <para><b>Keyed by item alone, unlike its two neighbours.</b>
-  /// <c>last_sale_prices</c> and <c>community_mat_prices</c> are keyed (item, quality)
-  /// because a MARKET prices the two qualities separately. The vendor counter does not -
-  /// there is one PriceLow column per item. A quality column here would mean writing the
-  /// same number twice and inviting a reader to believe the HQ side was measured. (HQ
-  /// really does fetch more than PriceLow at the counter, so an HQ yield's floor comes
-  /// out conservative, which is the right direction for a floor to be wrong.)</para>
-  ///
-  /// <para>CREATE ... IF NOT EXISTS, so re-running is a no-op (the V11 model).</para>
+  /// <para>Keyed by <c>item_id</c> alone (unlike <c>last_sale_prices</c> and
+  /// <c>community_mat_prices</c>) because <c>PriceLow</c> is quality-independent,
+  /// providing a conservative floor for HQ yields as well. Idempotent.</para>
   /// </summary>
   internal static void ApplyV28(SqliteConnection connection)
   {
@@ -112,16 +77,9 @@ internal static class MeltYieldPrices
   /// data, so a row once written is right until the client's own sheets change. There
   /// is nothing to re-ask and nobody to ask.</para>
   ///
-  /// <para>Elemental catalysts are excluded here exactly as they are from the community
-  /// worklist. They would fill to nothing anyway - shards, crystals and clusters carry
-  /// PriceLow 0 - but excluding them keeps their zero a RULING (Drift: <i>"they have uses
-  /// but effectively are 0 gil"</i>) rather than an accident of the sheet happening to
-  /// agree with us this patch.</para>
-  ///
-  /// <para>An item whose PriceLow is 0 gets no row and so returns here every batch. On
-  /// purpose: "the counter does not buy this" is not a fact worth a sentinel row, and
-  /// the re-ask is one Lumina lookup over a list that has never been more than a few
-  /// dozen entries long.</para>
+  /// <para>Elemental catalysts are excluded explicitly so their zero valuation remains an
+  /// enforced rule rather than relying on sheet prices. Items with <c>PriceLow == 0</c>
+  /// receive no sentinel row and are re-checked cheaply against Lumina.</para>
   /// </summary>
   internal static List<uint> MaterialsNeedingVendorPrice(SqliteConnection connection)
   {

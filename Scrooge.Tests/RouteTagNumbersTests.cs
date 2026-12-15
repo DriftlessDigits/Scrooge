@@ -22,8 +22,8 @@ public class RouteTagNumbersTests
   private static (long? Winner, long? RunnerUp) Expected(RoutingVerdict v)
   {
     if (v.Scores is not { } s) return (null, null);
-    var scored = BoardCalls.Exits
-      .Select(e => (Exit: e, Score: BoardCalls.ScoreOf(s, e)))
+    var scored = ReviewExits.Columns
+      .Select(e => (Exit: e, Score: ReviewExits.ScoreOf(s, e)))
       .Where(p => p.Score is long)
       .ToList();
     var winner = scored.Where(p => p.Exit == v.Exit).Select(p => p.Score).FirstOrDefault();
@@ -42,8 +42,8 @@ public class RouteTagNumbersTests
   }
 
   [Fact]
-  public void MeltBeatsTheSale_PairIsTheRoutersOwnTwoNumbers()
-    => AssertReadsOffTheVerdict(T.Gear(sale: (3_000, 0, 5), melt: 5_000, vendor: 1_000));
+  public void MeltBeatsTheWrite_PairIsTheRoutersOwnTwoNumbers()
+    => AssertReadsOffTheVerdict(T.Gear(write: T.Write(3_000), melt: 5_000, vendor: 1_000));
 
   [Fact]
   public void SealsWin_PairIsTheRoutersOwnTwoNumbers()
@@ -58,11 +58,11 @@ public class RouteTagNumbersTests
   [Fact]
   public void EveryExitShape_ReadsOffTheVerdict()
   {
-    AssertReadsOffTheVerdict(T.Gear(sale: (3_000, 0, 5), vendor: 100));
+    AssertReadsOffTheVerdict(T.Gear(write: T.Write(3_000), vendor: 100));
     AssertReadsOffTheVerdict(T.Gear(melt: 900, vendor: 1_000));
     AssertReadsOffTheVerdict(T.Gear(velocity: 0.2));
     AssertReadsOffTheVerdict(T.Gear());
-    AssertReadsOffTheVerdict(T.Gear(sale: (3_000, 0, 5), melt: 12_000, seals: 800, vendor: 1_000));
+    AssertReadsOffTheVerdict(T.Gear(write: T.Write(3_000), melt: 12_000, seals: 800, vendor: 1_000));
   }
 
   [Fact]
@@ -88,16 +88,16 @@ public class RouteTagNumbersTests
   {
     // The pair must survive whichever exit wins: the loser named is the highest
     // OTHER score, never a fixed neighbour in the strip's order.
-    var item = T.Gear(sale: (3_000, 0, 5), melt: 12_000, seals: 800, vendor: 1_000);
+    var item = T.Gear(write: T.Write(3_000), melt: 12_000, seals: 800, vendor: 1_000);
     var batch = T.Batch();
     var tag = RouteTagMap.Evaluate(item, batch);
     var verdict = RoutingRules.Evaluate(item, batch);
 
     if (tag.RunnerUpScore is not long runnerUp) return;
-    foreach (var exit in BoardCalls.Exits)
+    foreach (var exit in ReviewExits.Columns)
     {
       if (exit == verdict.Exit) continue;
-      if (BoardCalls.ScoreOf(verdict.Scores, exit) is long other)
+      if (ReviewExits.ScoreOf(verdict.Scores, exit) is long other)
         Assert.True(other <= runnerUp);
     }
   }

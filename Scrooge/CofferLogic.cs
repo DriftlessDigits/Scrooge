@@ -3,36 +3,44 @@ using System.Collections.Generic;
 namespace Scrooge;
 
 /// <summary>
-/// The Venture Coffer rider's PURE core (WALK, Drift's 2026-07-23 ruling: "if there
-/// is a Venture Coffer in the inventory, it needs to be used to unlock an item").
-/// A coffer is hidden routable inventory - itself no exit, its contents all of
-/// them - so the round opens ALL coffers at the FRONT of the bell stage (Drift's
-/// 07-24 move: "then include them in the listing"), and the unlocked items land in
-/// the bags in time for the bell's own re-route and re-scan to count them.
+/// Pure core for the Venture Coffer rider. Coffers are hidden routable inventory whose
+/// contents enter the bags before the bell composes its listing and vendor rows.
 ///
-/// This file is the Dalamud-free half: the coffer identity, the free-slot guard
-/// DECISION, and the per-open set-diff attribution. Kept out of the game layer on
-/// purpose so it links into the test project - a game/config static leaking in
-/// here breaks that compile. The opening loop, the item-use call, and the run-log
-/// narration are the Dalamud half in <see cref="CofferOrchestrator"/>.
+/// <para>Dalamud-free half containing coffer identity, the free-slot guard decision, and
+/// per-open set-diff attribution so tests compile without game dependencies. Opening loops,
+/// item-use calls, and run-log narration live in <see cref="CofferOrchestrator"/>.</para>
 /// </summary>
 internal static class CofferLogic
 {
   /// <summary>
-  /// The Lumina Item sheet row for "Venture Coffer" (verified against the live
-  /// Item sheet 2026-07-23: RowId 32161, exact name "Venture Coffer",
-  /// StackSize 999, PriceLow 0 - the retainer-venture reward coffer).
+  /// Lumina Item sheet RowId 32161 ("Venture Coffer", retainer-venture reward coffer).
   /// </summary>
   internal const uint VentureCofferItemId = 32161;
 
   /// <summary>
-  /// THE free-slot floor for bag-filling runs - the coffer open and the desynth
-  /// run both read this one const (3.1 sweep; it used to live twice, agreeing
-  /// only by discipline). The unlocked/yielded item lands in the bags, and
-  /// acting against a full inventory risks a lost item or a stuck state. Bail
-  /// before starting rather than gamble on the game's rules.
+  /// Shared free-slot floor for bag-filling runs (coffer opens and desynth runs) so
+  /// unlocked or yielded items never risk hitting a full inventory.
   /// </summary>
   internal const int MinFreeInventorySlots = 5;
+
+  /// <summary>
+  /// Post-consumption grace window (ms) allowing a split inventory-add packet to land after
+  /// the coffer stack drops before falling back to an unattributed narration line.
+  /// </summary>
+  internal const int YieldGraceAfterDropMs = 1500;
+
+  /// <summary>
+  /// Whether the per-open wait has settled: true once both the coffer stack dropped and a
+  /// new bag yield appeared, once the post-drop grace window elapsed, or once the overall
+  /// wait deadline elapsed.
+  /// </summary>
+  internal static bool WaitSettled(
+    bool cofferDropped, bool yieldLanded, long nowMs, long deadlineMs, long? dropGraceDeadlineMs)
+  {
+    if (cofferDropped && yieldLanded) return true;
+    if (dropGraceDeadlineMs is long grace && nowMs > grace) return true;
+    return nowMs > deadlineMs;
+  }
 
   /// <summary>The coffer detection predicate - the one identity the rider keys off.</summary>
   internal static bool IsVentureCoffer(uint itemId) => itemId == VentureCofferItemId;

@@ -6,7 +6,7 @@ namespace Scrooge;
 /// </summary>
 public enum PriceFloorMode
 {
-  /// <summary>No price floor — list at any price.</summary>
+  /// <summary>No price floor - list at any price.</summary>
   None,
   /// <summary>Skip if undercut price falls below vendor sell price (Item.PriceLow).</summary>
   Vendor,
@@ -15,9 +15,8 @@ public enum PriceFloorMode
 }
 
 /// <summary>
-/// WHICH FLOOR ACTUALLY BOUND (the one floor law, ruled 2026-08-21). The effective
-/// floor is a max() of two rules, and a verdict that cannot name which one it lost to
-/// sends the player to the wrong knob.
+/// Identifies which floor rule bound an ask when the effective floor is evaluated as
+/// <c>max(MinimumListingPrice, For(mode, vendor))</c>.
 /// </summary>
 internal enum FloorBinding
 {
@@ -46,21 +45,11 @@ internal readonly record struct EffectiveFloor(long Floor, FloorBinding Binding)
 }
 
 /// <summary>
-/// THE VENDOR FLOOR, once (review pricing item 1, 2026-08-16).
+/// Single pure source of truth for price floor calculations across pricing passes,
+/// board-feed sentinels, cached-post re-checks, and relist previews.
 ///
-/// <para>"Don't list below what the vendor would pay" is one rule, and it was spelled
-/// four times: twice inside <c>ItemPricingPipeline</c> (the cached-post re-check and
-/// the lane's own guard), once in <c>MarketBoardHandler</c>'s first-pass sentinel
-/// conversion, and once in the Ledger's relist preview. Four spellings of one rule is
-/// four places for the Doman doubling to drift, and the preview drifting from the pinch
-/// is exactly the two-compositions disease <c>LaneEvaluation</c> exists to prevent -
-/// the player would be shown a relist target the pinch would then refuse.</para>
-///
-/// <para>Arithmetic only: no config read, no sheet read, no game. The caller brings the
-/// mode and the item's Lumina <c>PriceLow</c>; this answers what the floor is. Zero
-/// means "no floor" and every caller already reads it that way (<c>floor > 0 &amp;&amp;
-/// price &lt; floor</c>), so a vendor price of zero and <see cref="PriceFloorMode.None"/>
-/// stay the same answer they have always been.</para>
+/// <para>Arithmetic only: accepts the floor mode, Lumina <c>PriceLow</c>, and configured
+/// minimum listing price, returning <c>0</c> to mean no active floor.</para>
 /// </summary>
 internal static class PriceFloor
 {
@@ -76,20 +65,11 @@ internal static class PriceFloor
   };
 
   /// <summary>
-  /// THE ONE FLOOR LAW (ruled 2026-08-21). A listing is legal only if the HONEST ask
-  /// clears <c>max(MinimumListingPrice, For(mode, vendorPrice))</c> - one calculation
-  /// point, one verdict species, and the binding rule carried out with the number so
-  /// the narration can name it.
+  /// Evaluates the unified price floor <c>max(MinimumListingPrice, For(mode, vendorPrice))</c>
+  /// and returns the effective gil threshold along with which rule bound.
   ///
-  /// <para>It replaces two checks that lived at different points of the pipeline with
-  /// different failure behaviours: the mode floor rejected, the minimum rejected
-  /// somewhere else, and three narration variants argued about which one a player had
-  /// actually hit. Two rules that both answer "may this ask exist" are one rule.</para>
-  ///
-  /// <para>A tie goes to the MODE floor: the vendor and the Enclave are facts about the
-  /// world, and the minimum is a preference sitting at the same number. Nothing
-  /// downstream branches on the binding, so the choice only decides which words the
-  /// player reads - and "the vendor pays this much" is the sentence that teaches.</para>
+  /// <para>Ties resolve in favor of the mode floor (Vendor or Doman Enclave) so narration
+  /// names the factual vendor/enclave rate rather than the player preference knob.</para>
   /// </summary>
   /// <param name="vendorPrice">The item's Lumina <c>PriceLow</c>, or null when unknown.</param>
   /// <param name="minimumListingPrice">The configured minimum; <c>0</c> = disabled.</param>

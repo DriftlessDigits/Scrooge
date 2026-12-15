@@ -38,142 +38,66 @@ public class IdlePlanTests
   [Fact]
   public void Plan_DrawsEveryStepInRoundOrder()
   {
-    // The rail's own ruling, inherited: an empty or deferred step is dithered, never
-    // dropped. A plan that silently shortened itself would make "is it going to melt?"
-    // a question the player answers by counting rows.
     var rows = IdleRows(_ => 0, _ => false, _ => 0f);
-    var plan = IdlePlan.Plan(rows, None);
+    var plan = IdlePlan.Plan(rows);
 
     Assert.Equal(RoundPlan.Order, plan.Select(r => r.Stage).ToArray());
   }
 
   [Fact]
-  public void Plan_TheArmedPinchPricesTheAsksItWillVisit()
+  public void Plan_UsesPlainEnglishStageNamesWithoutPerStageTimers()
   {
-    // SF-P2's ruling, on the screen that comes BEFORE the run: the pinch stages
-    // nothing, so pace x holding is zero and the row used to say "no timing yet" over
-    // an errand the fit check two lines down had already costed. The asks it will walk
-    // are its load, and they are the deck's own PinchAsks - the fit line's operand.
-    var rows = IdleRows(_ => 0, s => s == RoundStage.Pinch, _ => 7000f, pinchAsks: 75);
-    var plan = IdlePlan.Plan(rows, None);
+    var rows = IdleRows(s => s == RoundStage.Recon ? 12 : 0,
+      s => s is RoundStage.Pinch or RoundStage.Recon,
+      _ => 20000f, pinchAsks: 75);
+    var plan = IdlePlan.Plan(rows);
 
-    Assert.Equal("pinch - ~9m", LineFor(plan, RoundStage.Pinch));
+    Assert.Equal("Listings", LineFor(plan, RoundStage.Pinch));
+    Assert.Equal("Bag Scan (12)", LineFor(plan, RoundStage.Recon));
   }
 
   [Fact]
-  public void Plan_AStepSaysWhatItIsHoldingAndWhatItWillCost()
+  public void Plan_PendingReviewDoesNotEmitWaitsOnYou()
   {
-    // Recon's honest operand is the STALE half of the listable bag - what the pass
-    // actually walks - and its ETA is that count times recon's own banked pace.
-    var rows = IdleRows(s => s == RoundStage.Recon ? 12 : 0, s => s == RoundStage.Recon,
-      _ => 20000f);
-    var plan = IdlePlan.Plan(rows, None);
-
-    Assert.Equal("recon (12) - ~4m", LineFor(plan, RoundStage.Recon));
-  }
-
-  [Fact]
-  public void Plan_TheHingeWaitsOnYou()
-  {
-    // Not "no timing yet" - there is no measurement coming, ever, because the executor
-    // is a human reading his own board (StageRail.Hinge). The count is the deck's
-    // RulingsNeeded, the same number the Continue refuses over.
     var rows = IdleRows(s => s == StageRail.Hinge ? 3 : 0, s => s == StageRail.Hinge,
       _ => 20000f);
-    var plan = IdlePlan.Plan(rows, None);
+    var plan = IdlePlan.Plan(rows);
 
-    Assert.Equal("triage (3) - waits on you", LineFor(plan, StageRail.Hinge));
+    Assert.Equal("Review (3)", LineFor(plan, StageRail.Hinge));
+    Assert.DoesNotContain("waits on you", LineFor(plan, StageRail.Hinge));
   }
 
   [Fact]
   public void Plan_AnEmptyStepSaysNothingToDo()
   {
-    // The one honest string (StageRail.EmptyNote): the stage exists, it looked, there
-    // was nothing there. No ETA, because there is no time left to spend.
     var rows = IdleRows(_ => 0, _ => false, _ => 20000f);
-    var plan = IdlePlan.Plan(rows, None);
+    var plan = IdlePlan.Plan(rows);
 
-    Assert.Equal("melt  (nothing to do)", LineFor(plan, RoundStage.Desynth));
+    Assert.Equal("Desynth  (nothing to do)", LineFor(plan, RoundStage.Desynth));
   }
 
   [Fact]
-  public void Plan_ADeferredStepKeepsItsCountAndSaysItIsSkipped()
+  public void Plan_TheTurnInDoesNotEmitSealWalletNote()
   {
-    // The count is what the step is HOLDING, which the deferral does not change - the
-    // player unchecked a box, he did not empty a pile. The word is the one the old
-    // arrow-line used, on the same screen as the checkbox that caused it.
-    var skipped = new HashSet<RoundStage> { RoundStage.BellRun };
-    var rows = IdleRows(s => s == RoundStage.BellRun ? 30 : 0,
-      s => s == RoundStage.BellRun && !skipped.Contains(s), _ => 20000f);
-    var plan = IdlePlan.Plan(rows, skipped);
-
-    Assert.Equal("bell (30)  (skipped)", LineFor(plan, RoundStage.BellRun));
-    Assert.True(plan.First(r => r.Stage == RoundStage.BellRun).Deferred);
-  }
-
-  [Fact]
-  public void Plan_TheTurnInCarriesTheSealWalletNote()
-  {
-    // SealFit.PlanSuffix hung on the turn-in leg of the arrow-line, and it rides the
-    // turn-in ROW now. Losing it in the move would have quietly deleted the sensor
-    // that says a 52-item turn-in is really a 23-item one.
     var rows = IdleRows(s => s == RoundStage.TurnIn ? 52 : 0, s => s == RoundStage.TurnIn,
       _ => 10000f);
-    var plan = IdlePlan.Plan(rows, None, sealFitNote: " (~23 fit)");
+    var plan = IdlePlan.Plan(rows);
 
-    Assert.Equal("turn in (52) - ~9m  (~23 fit)", LineFor(plan, RoundStage.TurnIn));
-  }
-
-  [Fact]
-  public void Plan_TheWalletNoteAndTheDeferralBothFitOnTheTurnIn()
-  {
-    var skipped = new HashSet<RoundStage> { RoundStage.TurnIn };
-    var rows = IdleRows(s => s == RoundStage.TurnIn ? 52 : 0, _ => false, _ => 10000f);
-    var plan = IdlePlan.Plan(rows, skipped, sealFitNote: " (~23 fit)");
-
-    Assert.Equal("turn in (52)  (skipped) (~23 fit)", LineFor(plan, RoundStage.TurnIn));
+    Assert.Equal("GC Turn-in (52)", LineFor(plan, RoundStage.TurnIn));
   }
 
   [Fact]
   public void Plan_NeverClaimsWorkNobodyHasDone()
   {
-    // THE TENSE RULE, STRUCTURALLY. The round log speaks acts in the past tense; a
-    // plan speaks present-future, because the round it describes has not run. Nothing
-    // about an idle deck should produce a Done row - and if something ever does, the
-    // idle screen still may not say "87 lanes banked" about a round with no runs
-    // behind it. The tally slot is the deferral note's, never DoneTally's.
     var done = new List<RailRow>
     {
       new(RoundStage.Recon, RailState.Done, 87, null),
     };
 
-    var line = IdlePlan.Plan(done, None).Single().Line;
+    var line = IdlePlan.Plan(done).Single().Line;
 
-    Assert.DoesNotContain("banked", line);
+    Assert.DoesNotContain("scanned", line);
     Assert.DoesNotContain(AccountantPlan.DoneTally(RailState.Done, RoundStage.Recon, 87), line);
-  }
-
-  // ---- The waiting decisions: ONE sentence ----------------------------------
-
-  [Fact]
-  public void WaitingDecisions_SaysTheCountInOneSentence()
-  {
-    Assert.Equal("3 decisions waiting on you", IdlePlan.WaitingDecisions(3));
-  }
-
-  [Fact]
-  public void WaitingDecisions_OneIsSingular()
-  {
-    Assert.Equal("1 decision waiting on you", IdlePlan.WaitingDecisions(1));
-  }
-
-  [Fact]
-  public void WaitingDecisions_NothingOwedSaysNothing()
-  {
-    // Absence, not "0 waiting". A night with nothing owed has nothing to report - the
-    // same honesty GatePlan.Headline and RoundBanner.Count already keep.
-    Assert.Equal("", IdlePlan.WaitingDecisions(0));
-    Assert.Equal("", IdlePlan.WaitingDecisions(-1));
   }
 
   // ---- The last round's tally -----------------------------------------------
@@ -214,18 +138,16 @@ public class IdlePlanTests
       (RoundStage.Desynth, 4), (RoundStage.TurnIn, 4));
 
     Assert.Equal(
-      "Last round ended 20:14 (42 minutes ago) - 75 lanes read, 87 lanes banked, 4 melted, 30 worked at the bell, 4 turned in.",
+      "Last round ended 20:14 (42 minutes ago) - 75 listings checked, 87 items scanned, 4 desynthed, 30 worked at retainers, 4 turned in.",
       IdlePlan.LastRoundLine(tally, Ended.AddMinutes(42), TimeSpan.Zero));
   }
 
   [Fact]
   public void LastRoundLine_AStepThatDidNothingIsAbsentNotZeroed()
   {
-    // "0 melted" would count the absence of work as work - RoundSkips.Deferred's rule,
-    // applied to the other end of the errand.
     var tally = Banked((RoundStage.Recon, 87));
 
-    Assert.Equal("Last round ended 20:14 (2 minutes ago) - 87 lanes banked.",
+    Assert.Equal("Last round ended 20:14 (2 minutes ago) - 87 items scanned.",
       IdlePlan.LastRoundLine(tally, Ended.AddMinutes(2), TimeSpan.Zero));
   }
 
@@ -283,7 +205,7 @@ public class IdlePlanTests
 
     Assert.NotNull(back);
     Assert.Equal(Ended.ToUnixTimeSeconds(), back!.EndedAtUnix);
-    Assert.Equal("Last round ended 20:14 (1 minute ago) - 87 lanes banked, 30 worked at the bell.",
+    Assert.Equal("Last round ended 20:14 (1 minute ago) - 87 items scanned, 30 worked at retainers.",
       IdlePlan.LastRoundLine(back, Ended.AddMinutes(1), TimeSpan.Zero));
   }
 
@@ -313,4 +235,23 @@ public class IdlePlanTests
   public void RetiredRoundLine_SilentWhenNothingRetired()
     // A door that reports a retirement every night reports nothing.
     => Assert.Equal("", IdlePlan.RetiredRoundLine(retired: false, ceilingHours: 4));
+
+  [Fact]
+  public void VentureStockLine_UsesPlainEnglishWhenDiscountedOrZero_AndPlainCountOtherwise()
+  {
+    Assert.Equal("500 venture tokens", IdlePlan.VentureStockLine(500, discounted: false, sealFactor: 1.0));
+    Assert.Equal("2,843 venture tokens stocked (seals valued at ~2%)",
+      IdlePlan.VentureStockLine(2843, discounted: true, sealFactor: 0.02));
+    Assert.Equal("2,843 venture tokens stocked (seals at 0% - desynth favored)",
+      IdlePlan.VentureStockLine(2843, discounted: true, sealFactor: 0.0));
+  }
+
+  [Fact]
+  public void EstimatedRoundLine_IsHiddenWhenCannotFireOrMissingEstimate()
+  {
+    Assert.Equal("", IdlePlan.EstimatedRoundLine(canFire: false, estRoundMs: 840_000));
+    Assert.Equal("", IdlePlan.EstimatedRoundLine(canFire: true, estRoundMs: null));
+    Assert.Equal("", IdlePlan.EstimatedRoundLine(canFire: true, estRoundMs: 0));
+    Assert.Equal("Estimated Round: ~14m", IdlePlan.EstimatedRoundLine(canFire: true, estRoundMs: 840_000));
+  }
 }

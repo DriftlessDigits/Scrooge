@@ -8,7 +8,7 @@ namespace Scrooge;
 /// The lookaside: <c>universalis_stats</c> and <c>decision_cache</c>.
 ///
 /// <para>Both tables exist to keep a round from re-asking a question it already paid
-/// for — the first caches what the market API said, the second caches what we decided
+/// for - the first caches what the market API said, the second caches what we decided
 /// off it. Everything here is disposable by definition: reads are freshness-gated and
 /// stale rows are pruned rather than repaired.</para>
 /// </summary>
@@ -16,7 +16,7 @@ internal static partial class GilStorage
 {
   /// <summary>
   /// Upserts one Universalis fetch round for a world (V16). Framework thread
-  /// only — callers marshal here from the fetch worker.
+  /// only - callers marshal here from the fetch worker.
   /// </summary>
   internal static void UpsertUniversalisStats(uint worldId, List<UniversalisStat> stats, long fetchedAt)
   {
@@ -87,13 +87,8 @@ internal static partial class GilStorage
   /// only make that question ambiguous.
   ///
   /// <para><paramref name="decidedPrice"/> rides null for a HELD decision, which is
-  /// an answer and not an absence - see <see cref="DecisionCacheRow"/>.</para>
-  ///
-  /// <para><b>lane_median is no longer written (doctrine sweep, 2026-08-15).</b> The
-  /// V40 column existed to carry the receipt ratio's denominator across the
-  /// recon-to-cached-post boundary; the ratio's writer is retired, so the column is
-  /// left at its default and dropped from this statement. The column itself stays -
-  /// migrations are history and the rows that have it keep it.</para>
+  /// an answer and not an absence - see <see cref="DecisionCacheRow"/>. The legacy
+  /// <c>lane_median</c> column remains in schema untouched and is omitted from inserts.</para>
   /// </summary>
   internal static void UpsertDecisionCache(uint itemId, bool isHq, long? decidedPrice,
       string outcome, string evidence, long? receiptId, long runId, long bankedAt)
@@ -137,10 +132,9 @@ internal static partial class GilStorage
 
   /// <summary>
   /// Every row banked at or after <paramref name="cutoff"/>, keyed by variant -
-  /// the act half's price source (unit 3's cached post reads exactly this set, and
-  /// a row that falls out of it pays the classic ComparePrice chain instead).
-  /// The cutoff is the caller's, from <see cref="ReconFreshness.Cutoff"/>, so the
-  /// freshness rule lives in ONE pure place rather than half in SQL.
+  /// the bell stage's cached post reads this set, and a row outside it pays the classic
+  /// ComparePrice chain instead. The cutoff comes from <see cref="ReconFreshness.Cutoff"/>
+  /// so the freshness rule lives in one pure place rather than half in SQL.
   /// </summary>
   internal static Dictionary<(uint ItemId, bool IsHq), DecisionCacheRow> GetFreshDecisionCache(long cutoff)
   {
@@ -169,9 +163,8 @@ internal static partial class GilStorage
   /// first count.
   ///
   /// <para>Scoped to the run on purpose. The cache is global and outlives every
-  /// round in it, so a global count would tell a resuming player about decisions
-  /// some other night bought. The number he is being offered is what tonight's Look
-  /// half paid for, and nothing else.</para>
+  /// round in it, so a global count would report decisions from earlier nights instead of
+  /// what the current Round's Look half paid for.</para>
   ///
   /// <para>Read on the ledger's refresh schedule, never per frame.</para>
   /// </summary>

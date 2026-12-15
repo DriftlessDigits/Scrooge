@@ -5,27 +5,13 @@ using Microsoft.Data.Sqlite;
 namespace Scrooge;
 
 /// <summary>
-/// ONE banked recon decision: what the spine answered about an item the last time
-/// a Round actually read its board, and when.
+/// One banked recon decision for an (item, quality) pair.
 ///
-/// <para><see cref="DecidedPrice"/> is nullable because HELD is a real answer, not a
-/// missing one. A row banked with a null price says "we looked, the evidence would
-/// not carry a price" - which is exactly what the act half needs to know, and is a
-/// different fact from having no row at all (nobody looked). Collapsing the two into
-/// "no price" would make a held item indistinguishable from an unseen one, and the
-/// act half would pay the full board round trip to re-learn something recon already
-/// established minutes ago.</para>
+/// <para><see cref="DecidedPrice"/> is nullable because HELD is an explicit result ("board
+/// inspected, evidence too thin to price") rather than a missing row, preventing the bell
+/// stage from re-reading items recon just held. <see cref="ReceiptId"/> links the recon
+/// receipt so cached posts can true up <c>decided_price</c> upon listing.</para>
 /// </summary>
-/// <para><b>LaneMedian rode here from V40 until the doctrine sweep (2026-08-15).</b>
-/// It was never evidence the act half priced on - the price is already decided - it
-/// was one operand for one thing: recomputing the receipt's <c>position_in_lane</c>
-/// when a cached post trued the receipt up hours later. That ratio's writer is
-/// retired, so the median had nothing left to feed and the whole carrier chain
-/// (this field, the <c>decision_cache.lane_median</c> write, the plan's rider, and
-/// the item's ReceiptLaneMedian) collapsed with it. <see cref="ReceiptId"/> still
-/// rides - the decided_price true-up needs it, and that half of the true-up is what
-/// the 08-10 ruling actually asked for. The COLUMN stays in the table (no
-/// migration); nothing writes it now.</para>
 internal readonly record struct DecisionCacheRow(
   uint ItemId,
   bool IsHq,
@@ -86,19 +72,9 @@ internal static class DecisionCacheSchema
   }
 
   /// <summary>
-  /// THE SLOW BURN, CAPPED (the minors batch, 2026-08-12). The table upserts on
-  /// (item, quality), so it never grows within a night - but it never SHRINKS either,
-  /// and one row is kept forever for every variant that has ever passed through the
-  /// bags. A row is spendable for <c>ReconFreshHours</c> (a day by default) and read
-  /// by nothing afterwards except the staleness count, which is happier without it.
-  ///
-  /// <para>Retention is measured in months rather than in the freshness window on
-  /// purpose: this is startup housekeeping on the same schedule as every other prune
-  /// (transactions at 90 days), and deleting a row the moment it goes stale would put
-  /// the maintenance sweep in the business of deciding what recon walks. The freshness
-  /// rule already answers that, per item, at both doors.</para>
-  ///
-  /// <para>Returns the number of rows dropped, for the caller's log line.</para>
+  /// Prunes rows older than <paramref name="cutoff"/> during startup housekeeping.
+  /// Retention is measured in months rather than <c>ReconFreshHours</c> so startup
+  /// pruning stays decoupled from recon freshness gating. Returns rows deleted.
   /// </summary>
   internal static int PruneStale(SqliteConnection connection, long cutoff)
   {
@@ -110,28 +86,12 @@ internal static class DecisionCacheSchema
 }
 
 /// <summary>
-/// THE ONE DEFINITION OF FRESH (ruled 2026-08-10, "do it right the first time").
+/// Shared freshness predicate for both recon scanning and cached-post reuse: an item fresh
+/// enough to skip recon is fresh enough to post from cache, keeping both doors consistent.
 ///
-/// <para>Two doors ask the same question and must never answer it differently.
-/// Recon's work set derives from "is this item's banked decision stale" - the
-/// skip-when-fresh mechanism IS the filter, so nothing procedural decides what
-/// recon walks. The list stage's cached post (unit 3) asks "is this row fresh
-/// enough to post from" - and the ruling was that those are ONE rule at two doors,
-/// not two knobs: fresh enough to skip re-reading is fresh enough to act on. A
-/// second threshold would be a second thing to tune wrong, and the first night the
-/// two disagreed the round would re-read an item it was about to post from cache
-/// anyway, or worse, post from a row it had just declared too old to trust.</para>
-///
-/// <para><b>The knob clamps to at least one hour, and that direction is the safe
-/// one.</b> A zero or negative <c>ReconFreshHours</c> read literally would make
-/// every row fresh forever (now - 0 = now, so any banked_at passes), which is a
-/// config typo silently pinning the act half to whatever the cache last held. The
-/// clamp turns that same typo into "almost everything is stale" - recon walks more
-/// than it needs to and the round is slow, which is a cost the player can see and
-/// complain about rather than a lie he cannot.</para>
-///
-/// <para>Pure and Dalamud-free (linked into the test project): the caller supplies
-/// the wall clock, the config knob, the listable scan and the banked timestamps.</para>
+/// <para><c>ReconFreshHours</c> clamps to at least 1 hour so zero or negative config typos
+/// fail safe toward re-reading boards rather than treating every row as permanently fresh.
+/// Pure and Dalamud-free.</para>
 /// </summary>
 internal static class ReconFreshness
 {
@@ -190,20 +150,10 @@ internal static class ReconFreshness
   }
 
   /// <summary>
-  /// THE RE-LOOK'S WORK SET: the same scan, the same dedupe, NO freshness filter.
-  ///
-  /// <para>A Re-Look is the player saying the banked reads are not good enough for
-  /// what he is about to do, and the freshness rule is precisely the thing he is
-  /// overruling. Running it through the filter would answer "nothing needs recon" -
-  /// true, by a rule he just rejected - and hand back a run that reads zero items and
-  /// reports a completed recon. So the verb bypasses the filter (ruled 08-10), and it
-  /// bypasses it HERE rather than by passing a sentinel freshness of 0 into the
-  /// filter: the clamp on <see cref="Cutoff"/> exists to stop a 0 from meaning
-  /// anything, and re-purposing it as a bypass would put two meanings on one knob.</para>
-  ///
-  /// <para>The dedupe is NOT bypassed. It is not part of the filter - it is the unit
-  /// of work (a board belongs to an item variant, not a bag slot), and re-reading the
-  /// same board twice would cost a second round trip to learn the same thing.</para>
+  /// Re-Look work set: same scan and variant deduplication as <see cref="WorkSet"/>,
+  /// bypassing the freshness filter explicitly rather than passing a 0-hour sentinel into
+  /// <see cref="Cutoff"/> (which clamps at 1h). Deduplication still holds because boards
+  /// belong to (item, quality) pairs rather than individual bag slots.
   /// </summary>
   internal static List<T> AllVariants<T>(
     IEnumerable<T> listable, Func<T, (uint ItemId, bool IsHq)> keyOf)
@@ -233,10 +183,8 @@ internal static class ReconFreshness
   }
 
   /// <summary>
-  /// How many distinct (item, quality) pairs recon would walk right now - the
-  /// number the rail says out loud ("Recon - 12 stale"). Derived from the SAME
-  /// predicate the work set is, because a count that could disagree with the run
-  /// it advertises is the two-surfaces bug the round already paid for once.
+  /// Counts distinct stale (item, quality) pairs using the exact predicate of
+  /// <see cref="WorkSet"/> so the rail count always matches what recon will walk.
   /// </summary>
   internal static int StaleCount<T>(
     IEnumerable<T> listable,

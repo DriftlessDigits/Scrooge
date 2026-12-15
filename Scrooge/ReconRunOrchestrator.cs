@@ -4,7 +4,6 @@ using Dalamud.Utility;
 using ECommons;
 using ECommons.Automation.LegacyTaskManager;
 using ECommons.DalamudServices;
-using FFXIVClientStructs.FFXIV.Component.GUI;
 using Scrooge.Windows;
 using System;
 using System.Collections.Generic;
@@ -12,50 +11,32 @@ using System.Collections.Generic;
 namespace Scrooge;
 
 /// <summary>
-/// THE RECON RUN (Rounds unit 2) - the hawk's front half: read the board, bank the
-/// decision, CANCEL.
+/// Recon run orchestrator - reads the market board, banks decisions, and cancels without listing.
 ///
-/// <para>Recon buys the ground truth the act half spends. It walks the listable bag
-/// at a bell exactly as a listing run would - context menu, Put Up for Sale, the
-/// market-board ask, the full pricing spine - and then declines the last act. No
-/// price is written, no listing posted, no sell slot consumed. What it leaves behind
-/// is knowledge: a decision receipt per item, a market-memory diff per board, a tape
-/// grown by every history packet, and one <c>decision_cache</c> row saying what we
-/// would have asked and why.</para>
+/// <para>Recon walks the listable bag at a bell just like a listing run (context menu, Put Up for
+/// Sale, market-board ask, full pricing spine) and cancels the final listing step. No price is
+/// written, no listing is posted, and no sell slot is consumed; each visited item yields a decision
+/// receipt, a market-memory diff, sale-history tape entries, and a <c>decision_cache</c> row.</para>
 ///
-/// <para><b>Why this is worth minutes.</b> Recon-before-desynth is the round's
-/// irreversibility interlock. The melt destroys the item; if it ran before the List
-/// door had seen a real board, the round would be answering "is this worth more
-/// melted than listed?" off banked guesses, and the wrong answer is unrecoverable in
-/// a way a bad listing never is. Each item pays the same ~4s server round trip a
-/// hawk item pays. That was ruled worth paying, and the rail narrates the cost
-/// honestly from its own measured pace rather than hiding it.</para>
+/// <para><b>Why recon runs before desynthesis.</b> Desynthesis destroys items irreversibly; running
+/// recon first ensures the List exit is scored against live board data rather than stale guesses.
+/// Each item pays the same ~4s server round trip as a hawk listing, and the stage rail narrates the
+/// cost from its measured pace.</para>
 ///
-/// <para><b>Why it is its own class rather than a mode on the hawk.</b> The two runs
-/// share exactly one thing - the road to a retainer's sell view - and that is what
-/// was extracted (<see cref="RetainerSellNav"/>). Past the sell view they agree on
-/// nothing: the hawk routes always-vendor items, counts sell slots, swaps retainers
-/// at 20/20, feeds the standing book, stamps routing receipts and runs the
-/// inventory-scope zombie round at completion. Recon does none of those, because it
-/// changes nothing about the world. Threading a mode flag through six branches of
-/// one class to avoid duplicating zero shared logic would have made the bell run
-/// bimodal in every method it owns, and left "recon lists nothing" a promise
-/// scattered across those branches instead of a fact about which class ran.</para>
+/// <para><b>Why recon is separate from the hawk orchestrator.</b> Both share sell-view navigation
+/// (<see cref="RetainerSellNav"/>), then diverge completely: hawk routes always-vendor items,
+/// tracks sell slots, swaps retainers at 20/20, updates the standing book, and stamps routing
+/// receipts, whereas recon mutates no listings.</para>
 ///
-/// <para><b>The work set is not chosen, it DERIVES</b> (ruled 2026-08-10): the
-/// listable scan, filtered to items whose banked decision is missing or older than
-/// <c>ReconFreshHours</c>. Everything fresh means the stage counts zero and the
-/// cursor skips it silently like any empty stage - nothing procedural decides. See
-/// <see cref="ReconFreshness"/>, which owns the predicate for this door and for the
-/// cached post's.</para>
+/// <para><b>The work set derives from freshness.</b> It scans listable bag items and filters to
+/// entries whose banked decision is missing or older than <c>ReconFreshHours</c>. When everything
+/// is fresh the stage counts zero and advances silently. See <see cref="ReconFreshness"/>.</para>
 /// </summary>
 internal sealed class ReconRunOrchestrator : IDisposable
 {
   private readonly TaskManager _taskManager;
   private readonly ItemPricingPipeline _pricing;
   private readonly Func<int, int> _applyJitter;
-  private readonly IAddonLifecycle.AddonEventDelegate _skipRetainerDialog;
-  private readonly Action _removeTalkListeners;
 
   private Queue<ListableItem>? _queue;
 
@@ -80,61 +61,54 @@ internal sealed class ReconRunOrchestrator : IDisposable
   internal ReconRunOrchestrator(
     TaskManager taskManager,
     ItemPricingPipeline pricing,
-    Func<int, int> applyJitter,
-    IAddonLifecycle.AddonEventDelegate skipRetainerDialog,
-    Action removeTalkListeners)
+    Func<int, int> applyJitter)
   {
     _taskManager = taskManager;
     _pricing = pricing;
     _applyJitter = applyJitter;
-    _skipRetainerDialog = skipRetainerDialog;
-    _removeTalkListeners = removeTalkListeners;
   }
 
   /// <summary>
-  /// RECON'S WORK SET, composed fresh. The full listable bag scan (the Hawk
-  /// window's own gate answer - full scope, everything listable, RULED), deduped by
-  /// variant and filtered to the stale-or-missing half.
+  /// Composes recon's current work set: the full listable bag scan deduped by variant
+  /// and filtered to stale or unbanked items.
   ///
-  /// <para><b>FULL SCOPE FOR EVERY EVIDENCE-DERIVED VERDICT</b> (flagged in the 08-10
-  /// review, kept as ruled - the spec says full scope). Rows the confidence gate
-  /// routes elsewhere still get walked, and that is a CHOICE: those verdicts are
-  /// derived from the same market evidence recon is out here buying, so filtering on
-  /// them would mean trusting last night's answer to decide whether tonight's is
-  /// worth asking for.</para>
+  /// <para><b>Full scope for evidence-derived verdicts.</b> Items whose prior verdict
+  /// routed elsewhere still get scanned so stale market evidence never prevents fresh
+  /// board reads.</para>
   ///
-  /// <para><b>Except the always-vendor list</b> (Drift, 08-23: "that IS the exit. no
-  /// need to try to price it" - the Demimateria III that provoked it took a full
-  /// recon visit, banked a Hold, and was vendored by the same round's hawk). The
-  /// list is the player's own standing ruling, not a derived verdict - no market
-  /// read can change what the round does with the item, so the ~4s round trip buys
-  /// evidence for a question that is already answered. The 08-10 rationale never
-  /// covered this class; the exclusion narrows scope for it alone. A Re-Look skips
-  /// them too: it overrules the CACHE, not the player's config.</para>
+  /// <para><b>Always-vendor items are excluded.</b> Because always-vendor is a fixed
+  /// player exit that no market board read can alter, recon never spends a ~4s board
+  /// read on it - even during a Re-Look, which overrides the cache rather than player
+  /// rules.</para>
   ///
-  /// <para>Composed at FIRE time by the caller, never handed in from a frame ago:
-  /// the bell learned that lesson (its rows are recomposed at fire), and recon's
-  /// filter is time-dependent besides - a row that was stale when the deck drew it
-  /// is still stale a second later, but the reverse case (a row that went stale
-  /// while the player read the deck) is exactly the item recon exists to catch.</para>
+  /// <para>Composed fresh when launched because freshness is time-dependent: items can
+  /// become stale while the player reviews the deck.</para>
   /// </summary>
   /// <param name="bypassFreshness">
-  /// The Re-Look (unit 4): read the WHOLE listable set, filter ignored. Never a
-  /// default - it is a verb the player pressed, and a bypass that could arrive by
-  /// omission would eventually arrive by accident.
+  /// Re-Look mode: ignores the freshness filter and scans every listable item. Kept
+  /// explicit (never defaulted true) so it only triggers from an intentional Re-Look.
   /// </param>
   internal static List<ListableItem> ComposeWorkSet(bool bypassFreshness = false)
   {
+    Dictionary<(uint ItemId, bool IsHq), string> pullIntents;
+    try { pullIntents = GilStorage.GetOpenPullIntents(); }
+    catch (Exception ex)
+    {
+      Svc.Log.Debug($"[Recon] Open pull intents unreadable: {ex.Message}");
+      pullIntents = [];
+    }
+    var pullKeys = pullIntents.Count > 0 ? new HashSet<(uint, bool)>(pullIntents.Keys) : null;
+    var scope = Plugin.Accountant?.Conductor.Scope;
+
     List<ListableItem> listable;
-    try { listable = ListableInventoryScanner.Scan(); }
+    try { listable = ListableInventoryScanner.Scan(scope, pullKeys); }
     catch (Exception ex)
     {
       Svc.Log.Warning($"[Recon] Bag scan failed: {ex.Message}");
       return [];
     }
 
-    // The always-vendor list is the exit, ruled by the player - a board read can't
-    // move it, so recon never spends a visit on it (see the scope note above).
+    // Always-vendor items have a fixed exit unaffected by board reads (see ComposeWorkSet).
     listable.RemoveAll(static r => r.IsAlwaysVendor);
 
     // A Re-Look never reads the cache at all: the bank is exactly what it is
@@ -155,7 +129,7 @@ internal sealed class ReconRunOrchestrator : IDisposable
 
     return ReconFreshness.WorkSet(
       listable, r => (r.ItemId, r.IsHq), banked,
-      DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+      Plugin.Clock.UnixSeconds(),
       Plugin.Configuration.ReconFreshHours);
   }
 
@@ -166,21 +140,16 @@ internal sealed class ReconRunOrchestrator : IDisposable
   /// the un-walked half stale, which is the state that self-corrects.
   /// </summary>
   /// <param name="reason">
-  /// The executor's own words for the death, verbatim - it becomes the named gap on
-  /// the round's halt banner. Defaults to the plain cancellation this method was
-  /// written for (dispose); the pricing pipeline hands its own sentence when an
-  /// unguarded throw takes the pass down (review ruling S9), and so does the overlay's
-  /// draw catch (S20) - a halt that says "cancelled" over a draw error names the
-  /// wrong gap on the banner.
+  /// Failure reason recorded verbatim on the round's halt banner. Callers from the
+  /// pricing pipeline and overlay draw catch supply their specific fault messages so
+  /// the banner names the actual cause instead of a generic cancellation.
   /// </param>
-  internal void Abort(string reason = "the recon run was cancelled")
-    // The wasLive/Cancel/CancelRun/handover/conditional-report sequence is
-    // RunTeardown.Die's - the bell spelled out the identical one. What is left here
-    // is what only recon holds.
+  internal void Abort(string reason = "the bag scan was cancelled")
+    // Shared teardown in RunTeardown.Die handles lifecycle/run cleanup; clear recon-specific state here.
     => RunTeardown.Die(_run, RunKind.Recon, reason, () =>
     {
       _queue = null;
-      _removeTalkListeners();
+      LiveActor.StopSkippingChatter(LiveActor.PinchHostQueue);
     });
 
   /// <summary>
@@ -198,16 +167,16 @@ internal sealed class ReconRunOrchestrator : IDisposable
   /// </summary>
   internal void Tick()
   {
-    if (!_run.CheckStall(DateTime.UtcNow)) return;
+    if (!_run.CheckStall(Plugin.Clock.UtcDateTime())) return;
 
     var done = _run.Done;
     var total = _run.Total;
     _queue = null;
-    Plugin.Ledger.CancelRun();
     var recon = Plugin.CurrentRun;
+    RunCoordinator.Cancel(recon);
     Plugin.CurrentRun = null;
-    _removeTalkListeners();
-    Svc.Chat.PrintError("[Scrooge] Recon stopped responding - stopping the pass.");
+    LiveActor.StopSkippingChatter(LiveActor.PinchHostQueue);
+    Svc.Chat.PrintError("[Scrooge] Bag Scan stopped responding - stopping the pass.");
     RunFlow.ReportDied(RunKind.Recon,
       $"the market board stopped answering, aborted at {done}/{total}", recon);
   }
@@ -217,25 +186,21 @@ internal sealed class ReconRunOrchestrator : IDisposable
   /// roster -> hop to the first retainer with sell space and start on arrival;
   /// nowhere near a bell -> refuse loudly, naming the walk.
   ///
-  /// <para>The with-space hop is NOT an artefact of borrowing the hawk's road.
-  /// Verified in game 2026-08-10: a 20/20 sell list refuses to open the sell panel
-  /// at all - the game gates the PANEL, not the posting - so recon genuinely needs
-  /// one free slot to stand in. Because it never fills that slot, one serves the
-  /// whole pass, which is why there is no mid-run swap leg here and one in the
-  /// hawk.</para>
+  /// <para>The game refuses to open the sell panel when a retainer's sell list is
+  /// 20/20 (it gates opening the panel, not posting), so recon requires one retainer
+  /// with at least one free slot. Because recon never posts, that single slot serves
+  /// the whole pass with no mid-run retainer swap.</para>
   ///
-  /// <para><b>Every refusal on this road leaves a Re-Look armed</b> (review ruling
-  /// S6). There are four - another run still working, every sell list 20/20, the
-  /// grace window expiring on un-ready bell addons, and the sell view unreachable
-  /// once inside <see cref="StartReconRunCore"/> - and not one of them reads a board.
-  /// The latch is consumed by the work, so a refused Re-Look is still owed and the
-  /// next attempt still walks the whole bag.</para>
+  /// <para><b>Refusals along this path leave any Re-Look latch armed.</b> None of the
+  /// entry guards (busy task manager, all retainers 20/20, bell-addon grace timeout,
+  /// or sell-view failure in <see cref="StartReconRunCore"/>) read a board; the latch
+  /// is consumed only once board reading starts, so a retry after refusal still walks
+  /// the full bag.</para>
   /// </summary>
   internal void NavigateAndStartReconRun(List<ListableItem> items)
   {
-    // Every refusal on this road is LOUD, and every one of them REPORTS: recon is a
-    // round stage marked done at fire time, so a refusal nobody reported would
-    // leave the round walking on to the melt as though the boards had been read.
+    // Every refusal on this road notifies the player and reports completion/omission/death
+    // so the round never stalls waiting on an unreported stage.
     if (items.Count == 0)
     {
       // NOT a death, and this is the one refusal on the road that isn't. An empty
@@ -245,7 +210,7 @@ internal sealed class ReconRunOrchestrator : IDisposable
       // exists for the narrow race where the last stale item leaves the bags between
       // the frame that counted it and the press that fired. Halting the round over
       // "there was nothing to do" would make a good night look like a broken one.
-      Svc.Chat.Print("[Scrooge] Nothing to recon - every listable item's decision is still fresh.");
+      Svc.Chat.Print("[Scrooge] Nothing to scan - every listable item's decision is still fresh.");
       return;
     }
     if (_taskManager.IsBusy)
@@ -262,22 +227,18 @@ internal sealed class ReconRunOrchestrator : IDisposable
         StartReconRunCore(items);
         break;
       case Spine.Rung.SelfNavigate:
-        // The deeper refusal lives inside the hop (all retainers 20/20, list not
-        // ready). Unlike the bell's call site, recon REPORTS it: the 20/20 wall is
-        // the one refusal this stage was warned about, and a silent false here
-        // would be a stage marked done with no run behind it.
-        if (!RetainerSellNav.EnqueueToSellView(
-              _taskManager, _skipRetainerDialog, _removeTalkListeners,
-              RetainerSellNav.ReconAllFull, _ => StartReconRunCore(items)))
-          RunFlow.ReportDied(RunKind.Recon,
-            "recon needs one open sell slot - every sell list is 20/20", run: null);
+        // Inner refusals live inside the hop (all retainers 20/20 vs unreadable roster)
+        // and recon reports both so the stage never hangs. A full fleet reports an omission
+        // (nothing read or banked; round advances to bell/turn-in), while an unreadable
+        // roster reports stage death. Neither starts a run (RunFacts.None).
+        if (ReconOmission.Ending(RetainerSellNav.EnqueueToSellView(
+              _taskManager,
+              RetainerSellNav.ReconAllFull, _ => StartReconRunCore(items))) is { } ending)
+          RunFlow.Report(ending);
         break;
       default:
-        // THE GRACE (2026-07-26), for the same reason the bell has it: the round
-        // walks the player to the bell and AutoRetainer summons a retainer the
-        // instant it opens, and during that summon neither bell addon is ready. A
-        // read that lands in the gap must not kill a run with the player standing
-        // exactly where he was told to stand.
+        // Wait through the bell grace window when a retainer summon is transitioning
+        // addons so a mid-summon read does not fail while standing at the bell.
         if (GracePlan.ShouldWaitOut(eval, playerPressed: !Plugin.Accountant.RoundActive)
             && SpineGrace.Hold("the retainer bell", GracePlan.PlaceGraceMs,
                  met: () => SpineEvaluator.Evaluate(
@@ -308,7 +269,7 @@ internal sealed class ReconRunOrchestrator : IDisposable
   {
     if (items.Count == 0) return;
 
-    if (!GenericHelpers.TryGetAddonByName<AtkUnitBase>("RetainerSellList", out _))
+    if (!LiveGame.IsOpen("RetainerSellList"))
     {
       Svc.Chat.PrintError("[Scrooge] Not in retainer sell view - couldn't reach one. Summon your retainers and retry.");
       RunFlow.ReportDied(RunKind.Recon, "couldn't reach a retainer's sell view", run: null);
@@ -317,7 +278,7 @@ internal sealed class ReconRunOrchestrator : IDisposable
 
     // Read before mutating any run state - fail closed if the retainer can't be
     // resolved (avoids a half-started run).
-    var retainerName = GameSafe.ActiveRetainerName();
+    var retainerName = Plugin.Game.ActiveRetainerName();
     if (retainerName == null)
     {
       Svc.Chat.PrintError("[Scrooge] Couldn't read the active retainer - try reopening the sell list.");
@@ -325,48 +286,35 @@ internal sealed class ReconRunOrchestrator : IDisposable
       return;
     }
 
-    // THE RE-LOOK LATCH IS SPENT HERE, AND NOWHERE EARLIER (review ruling S6). Every
-    // refusal recon owns has now been asked and answered - the busy gate, the 20/20
-    // wall, the grace window, the two reads above - so this line is the first moment
-    // the pass is certainly going to read boards. A latch spent at the fire site was
-    // spent by all four refusals too, and the player's next Resume then re-derived an
-    // ordinary recon that found nothing stale and checked the stage off having read
-    // nothing. The work set for THIS run was already composed against the latch
-    // upstream; consuming it now cannot change what the run walks.
+    // Spend the Re-Look latch only once all entry guards pass and board reading is
+    // guaranteed to begin; earlier refusals keep the latch armed for the next attempt.
+    // The work set was already composed against the latch upstream.
     Plugin.Accountant.Conductor.ConsumeReLookLatch();
 
     _pricing.ClearState();
-    _run.Start(items.Count, RunValueUnit.None, DateTime.UtcNow, $"Recon {items.Count} items");
-    Plugin.CurrentRun = new RunData { Mode = RunMode.Recon };
+    _run.Start(items.Count, RunValueUnit.None, Plugin.Clock.UtcDateTime(), $"Bag Scan {items.Count} items");
+    RunCoordinator.Begin(new RunData { Mode = RunMode.Recon });
     _queue = new Queue<ListableItem>(items);
 
-    Plugin.Ledger.StartNewRun();
-    Plugin.Ledger.SetTotalItems(items.Count);
+    Plugin.RunLog.SetTotalItems(items.Count);
     // The retainer whose panel we are borrowing. Recon reads the SAME board from
     // whichever retainer it stands at - the market board is not per-retainer - so
     // this is a log-grouping fact, never a scoping one.
-    Plugin.Ledger.SetCurrentRetainer(retainerName);
+    Plugin.RunLog.SetCurrentRetainer(retainerName);
 
     // Auto-dismiss retainer greeting dialogs.
-    Svc.AddonLifecycle.RegisterListener(AddonEvent.PostSetup, "Talk", _skipRetainerDialog);
-    Svc.AddonLifecycle.RegisterListener(AddonEvent.PostUpdate, "Talk", _skipRetainerDialog);
+    LiveActor.SkipChatter(LiveActor.PinchHostQueue, () => _taskManager.IsBusy);
 
     _taskManager.Enqueue(ReconProcessNext, "ReconProcessNext");
   }
 
   /// <summary>
   /// Walks the next item: open its context menu, ask for the sell panel, ask the
-  /// board, wait for the WHOLE board, run the spine, bank, cancel.
+  /// board, wait for the full board, run the spine, bank, cancel.
   ///
-  /// <para><b>The escalating await windows are deliberate.</b> The chain holds the
-  /// decision until the captured board matches the proxy's own total (the x-of-y
-  /// work, 08-02: 949 of 1,744 receipts had been deciding at depth exactly 10 - the
-  /// page boundary - while pages for the same board were milliseconds out). Recon
-  /// banks its answer for a whole day and the act half spends it without re-asking,
-  /// so a censored page-1 read here is the most expensive one in the plugin. This is
-  /// where recon differed from the bell run it borrowed the chain from - until the
-  /// bell adopted the same ladder (ruled 2026-08-10, unit 3), which is why the whole
-  /// read is now one shared composition rather than two spellings of it.</para>
+  /// <para><b>Escalating await windows prevent truncated page-1 reads.</b> The
+  /// shared ladder holds until the captured board matches the proxy total, because
+  /// recon banks its answer for a day and later stages rely on it.</para>
   ///
   /// <para>Pacing between panel opens is the hawk's, unchanged: 100ms after the
   /// context menu, 100ms after Put Up for Sale, then the jittered
@@ -379,15 +327,14 @@ internal sealed class ReconRunOrchestrator : IDisposable
   {
     if (_queue == null || _queue.Count == 0)
     {
-      // The shared road back out (RetainerSellNav owns the close-up chain and the
-      // S18 latch's reasoning; both sell-view runs end on it).
-      RetainerSellNav.EnqueueSellViewCloseUp(_taskManager, _removeTalkListeners, () => {
-        if (!_run.Complete(DateTime.UtcNow)) return true;
-        Plugin.Ledger.EndRun();
+      // Shared close-up sequence owns resetting sell-view navigation state.
+      RetainerSellNav.EnqueueSellViewCloseUp(_taskManager, () => {
+        if (!_run.Complete(Plugin.Clock.UtcDateTime())) return true;
         var recon = Plugin.CurrentRun;
+        RunCoordinator.Complete(recon);
         Plugin.CurrentRun = null;
         _queue = null;
-        // No flash here (ruled 08-15) - the completion handler owns the taskbar.
+        // Taskbar flashing is owned by the round completion handler.
         // Recon changed nothing about the market, so there is no write-side event
         // to raise here - no standing book entry, no inventory-scope zombie round
         // (nothing left the bags). The completion exists so the round's cursor
@@ -406,23 +353,16 @@ internal sealed class ReconRunOrchestrator : IDisposable
       return true;
     }, $"ReconInitItem_{item.Name}");
     _taskManager.Enqueue(() => RetainerPanelActions.ClickInventoryItem(item), $"ReconClickItem_{item.Name}");
-    _taskManager.DelayNext(100);
+    _taskManager.DelayNext(Pacing.Click());
     _taskManager.Enqueue(RetainerPanelActions.ClickPutUpForSale, $"ReconPutUpForSale_{item.Name}");
-    _taskManager.DelayNext(100);
-    // The shared board read (unit 3 folded the ladder into ONE composition): ask,
-    // then hold for the whole board across the escalating windows. Recon used to
-    // spell this out itself because it was the only door that waited properly; since
-    // the bell adopted the ladder there is one chain and both doors enqueue it.
+    _taskManager.DelayNext(Pacing.Click());
+    // Shared board-read ladder waits until the full listing count arrives.
     _pricing.Board.EnqueueBoardRead("Recon", item.Name);
-    // SetNewPrice is where recon's whole difference lives: it runs the spine, writes
-    // the receipt, banks the decision cache row, and cancels the panel. See
-    // ItemPricingPipeline.BankReconDecision.
+    // SetNewPrice runs the spine, writes the receipt, banks the decision cache row, and cancels the panel.
     _taskManager.Enqueue(_pricing.SetNewPrice, $"ReconSpine_{item.Name}");
-    // A jittered beat before the next panel opens, on top of the two 100ms steps
-    // above - the same cadence discipline every click in the plugin gets.
-    _taskManager.DelayNext(_applyJitter(Configuration.MarketBoardKeepOpenMS));
+    // Pacing between items is provided by the next item's DelayMarketBoard wait.
     _taskManager.Enqueue(() => {
-      _run.RecordProgress(1, 0, DateTime.UtcNow);
+      _run.RecordProgress(1, 0, Plugin.Clock.UtcDateTime());
       return true;
     }, $"ReconBeat_{item.Name}");
     _taskManager.Enqueue(ReconProcessNext, "ReconProcessNext");

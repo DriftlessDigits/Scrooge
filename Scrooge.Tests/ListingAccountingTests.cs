@@ -153,6 +153,84 @@ public class ListingAccountingTests
   public void EvaluatedNess_IsAboutEvidence_NotAboutWhetherAPriceGotWritten(
     PricingResult result, bool refused, bool expected)
   {
-    Assert.Equal(expected, ListingAccounting.Evaluated(result, refused));
+    Assert.Equal(expected, ListingAccounting.Evaluated(result, refused, crashed: false));
+  }
+
+  [Theory]
+  [InlineData(PricingResult.Pending)]
+  [InlineData(PricingResult.Applied)]
+  [InlineData(PricingResult.Listed)]
+  [InlineData(PricingResult.LaneHeld)]
+  [InlineData(PricingResult.BelowFloor)]
+  [InlineData(PricingResult.NoData)]
+  [InlineData(PricingResult.Reconned)]
+  [InlineData(PricingResult.Skipped)]
+  public void ACrashedPass_DecidedNothing_SoItHealsNothing_WhateverResultItWasLeftHolding(PricingResult result)
+  {
+    // Ruled 2026-11-02: a crashed pass decided nothing, so it closes nothing and writes
+    // nothing; the next recon re-reads the item. Recon's abort leaves the result as it
+    // stood (any of these), and the hawk and the pinch land on Skipped.
+    Assert.False(ListingAccounting.Evaluated(result, cachedPostRefused: false, crashed: true));
+  }
+
+  [Fact]
+  public void StandingRepriceBatchOfThree_CountsEachRepriceOnce_TotalThree()
+  {
+    var batch = new[]
+    {
+      ListingAccounting.ProcessedIncrements(ListingAccounting.ProcessedStepKind.PricingPass, PricingResult.Applied),
+      ListingAccounting.ProcessedIncrements(ListingAccounting.ProcessedStepKind.PricingPass, PricingResult.Applied),
+      ListingAccounting.ProcessedIncrements(ListingAccounting.ProcessedStepKind.PricingPass, PricingResult.LaneHeld),
+    };
+
+    Assert.All(batch, step => Assert.Equal((1, 0), step));
+    Assert.Equal(3, batch.Sum(step => step.Ending + step.Executor));
+  }
+
+  [Fact]
+  public void MixedStandingBatchOfThree_CountsRepricePullAndVendorOnceEach_TotalThree()
+  {
+    var batch = new[]
+    {
+      ListingAccounting.ProcessedIncrements(ListingAccounting.ProcessedStepKind.PricingPass, PricingResult.Applied),
+      ListingAccounting.ProcessedIncrements(ListingAccounting.ProcessedStepKind.StandingPull),
+      ListingAccounting.ProcessedIncrements(ListingAccounting.ProcessedStepKind.VendorSale),
+    };
+
+    Assert.Equal((1, 0), batch[0]);
+    Assert.Equal((0, 1), batch[1]);
+    Assert.Equal((0, 1), batch[2]);
+    Assert.Equal(3, batch.Sum(step => step.Ending + step.Executor));
+  }
+
+  [Fact]
+  public void HawkVendorSell_CedesIncrementToVendorLeg_TotalOne()
+  {
+    Assert.False(ListingAccounting.EndingOwnsProcessedIncrement(PricingResult.VendorSell));
+    var increments = ListingAccounting.ProcessedIncrements(
+      ListingAccounting.ProcessedStepKind.HawkVendorFallback, PricingResult.VendorSell);
+
+    Assert.Equal((0, 1), increments);
+    Assert.Equal(1, increments.Ending + increments.Executor);
+  }
+
+  [Fact]
+  public void HighValueStack_AccumulatesIn64BitsWithout32BitOverflow()
+  {
+    // 99 * 30,000,000 = 2,970,000,000 (> int.MaxValue).
+    var total = ListingAccounting.ListedStackValue(30_000_000, 99);
+
+    Assert.Equal(2_970_000_000L, total);
+    Assert.True(total > int.MaxValue);
+  }
+
+  [Theory]
+  [InlineData(0, 99)]
+  [InlineData(-100, 99)]
+  [InlineData(30_000_000, 0)]
+  [InlineData(30_000_000, -1)]
+  public void NonPositivePriceOrQuantity_ReturnsZeroStackValue(int unitPrice, int quantity)
+  {
+    Assert.Equal(0L, ListingAccounting.ListedStackValue(unitPrice, quantity));
   }
 }

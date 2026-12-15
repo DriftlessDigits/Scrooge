@@ -7,9 +7,9 @@ namespace Scrooge.Tests;
 
 /// <summary>
 /// THE ACCOUNTANT'S PURE HALF (Rounds unit 5). The wizard is five thousand lines of
-/// Dalamud; these are the three sentences inside it that are about STATE rather than
+/// Dalamud; these are the sentences inside it that are about STATE rather than
 /// about pixels - what the Round's window is showing, what the pane is showing, and
-/// whether the one irreversible press is allowed - plus the rail's wording.
+/// what each step's fire verb renders - plus the rail's wording.
 /// </summary>
 public class AccountantPlanTests
 {
@@ -94,188 +94,64 @@ public class AccountantPlanTests
     }
   }
 
-  // ---- The hinge's Continue (ruled Q1) -------------------------------------
+  // ---- Fire verb (Ruling 4: no redundant Start: buttons at the bell) -------
 
   [Fact]
-  public void Continue_RefusesOverOpenRulings_TheLaunchGatesArithmeticInItsNewSeat()
+  public void FireVerbFor_PinchWithFitConfirmInFullRound_ReturnsOverrideButton()
   {
-    var gate = AccountantPlan.Continue(rulingsNeeded: 3, actHasWork: true);
+    var verb = AccountantPlan.FireVerbFor(
+      RoundStage.Pinch, RoundMode.FullRound, fitRequiresConfirm: true, estRoundMs: 1_500_000, ventureSecs: 600);
 
-    Assert.False(gate.CanContinue);
-    // The same sentence the launch control said, because it is the same count -
-    // GatePlan's queue, already narrowed to tonight's selected steps.
-    Assert.Equal("3 rulings needed", gate.Companion);
+    Assert.Equal(FireVerbKind.OverrideButton, verb.Kind);
+    Assert.StartsWith("Start anyway - ", verb.Label);
+    Assert.Contains("25m round vs 10m return", verb.Label);
   }
 
-  [Fact]
-  public void Continue_SaysOneRulingInTheSingular()
+  [Theory]
+  [InlineData(RoundStage.Pinch, RoundMode.FullRound, false, "Listings starts automatically at the bell")]
+  [InlineData(RoundStage.Pinch, RoundMode.RepriceListings, true, "Listings starts automatically at the bell")]
+  [InlineData(RoundStage.Recon, RoundMode.FullRound, false, "Bag Scan starts automatically at the bell")]
+  [InlineData(RoundStage.BellRun, RoundMode.FullRound, false, "Retainers starts automatically at the bell")]
+  [InlineData(RoundStage.BellRun, RoundMode.RepriceListings, false, "Retainers starts automatically at the bell")]
+  public void FireVerbFor_BellStagesWithoutOverride_RenderCalmAutoStartStatus(
+    RoundStage stage, RoundMode mode, bool requiresConfirm, string expectedLabel)
   {
-    Assert.Equal("1 ruling needed", AccountantPlan.Continue(1, actHasWork: true).Companion);
+    var verb = AccountantPlan.FireVerbFor(stage, mode, requiresConfirm);
+
+    Assert.Equal(FireVerbKind.BellAutoStatus, verb.Kind);
+    Assert.Equal(expectedLabel, verb.Label);
   }
 
-  [Fact]
-  public void Continue_WithNothingOpen_Passes()
+  [Theory]
+  [InlineData(RoundStage.Desynth, "Start: Desynth")]
+  [InlineData(RoundStage.TurnIn, "Start: GC Turn-in")]
+  public void FireVerbFor_NonBellStages_KeepStartButton(RoundStage stage, string expectedLabel)
   {
-    var gate = AccountantPlan.Continue(rulingsNeeded: 0, actHasWork: true);
-    Assert.True(gate.CanContinue);
-    Assert.Equal("", gate.Companion);
-  }
+    var verb = AccountantPlan.FireVerbFor(stage, RoundMode.FullRound, fitRequiresConfirm: false);
 
-  [Fact]
-  public void Continue_WithNoActWorkTonight_PassesEvenWithRulingsOpen()
-  {
-    // The hinge guards the act half. With nothing about to be spent there is nothing
-    // to guard, and refusing would be the gate arguing with the cursor about a stage
-    // neither of them is going to run - the cursor skips an empty hinge silently.
-    var gate = AccountantPlan.Continue(rulingsNeeded: 7, actHasWork: false);
-
-    Assert.True(gate.CanContinue);
-    Assert.Equal("", gate.Companion);
-  }
-
-  [Fact]
-  public void Continue_ANegativeOrZeroCount_IsNeverARefusal()
-  {
-    // Fail-open only on the count, never on the work: a count that arrived wrong must
-    // not wedge the Round at its own hinge with no way past.
-    Assert.True(AccountantPlan.Continue(0, true).CanContinue);
-    Assert.True(AccountantPlan.Continue(-1, true).CanContinue);
-  }
-
-  [Fact]
-  public void Continue_RefusesOverAnUnfinishedWalk_TheForcedWalkIsTheGatesRule()
-  {
-    // Ruled 08-15: "Continue itself should refuse until you've walked every page."
-    // A settled board the player never looked at is not a board he ruled on.
-    var gate = AccountantPlan.Continue(rulingsNeeded: 0, actHasWork: true, walkFinished: false);
-
-    Assert.False(gate.CanContinue);
-    Assert.Equal("pages left to walk", gate.Companion);
-  }
-
-  [Fact]
-  public void Continue_OpenRulingsOutrankTheUnfinishedWalk_TheCountIsTheSpecificRefusal()
-  {
-    // Both refusals hold at once; the companion names the rulings, because "what am I
-    // owed" is the reader's question and the page count is just where he answers it.
-    Assert.Equal("2 rulings needed",
-      AccountantPlan.Continue(2, actHasWork: true, walkFinished: false).Companion);
-  }
-
-  [Fact]
-  public void Continue_NoActWork_PassesEvenMidWalk()
-  {
-    // Nothing to guard = nothing to gate, walked or not - the same rule the ruling
-    // count already follows.
-    Assert.True(AccountantPlan.Continue(0, actHasWork: false, walkFinished: false).CanContinue);
-  }
-
-  [Fact]
-  public void Continue_AFinishedWalk_PassesExactlyAsBefore()
-  {
-    Assert.True(AccountantPlan.Continue(0, actHasWork: true, walkFinished: true).CanContinue);
-  }
-
-  // ---- The narrowed gate, end to end at the hinge seam ---------------------
-
-  /// <summary>
-  /// The window's own narrowing rule, modelled: a candidate feeding a step this Round
-  /// will not visit is dropped before the queue ever sees it (AccountantWindow's
-  /// JudgmentQueue does exactly this with <c>_skipped</c>). Reproduced here so the
-  /// SEAM - narrowing, then GatePlan, then the hinge's gate - is asserted as one
-  /// arithmetic rather than three that happen to agree today.
-  /// </summary>
-  private static int NarrowedRulings(
-    (RoundStage Stage, ConfidenceTier Tier, bool PlayerResolved)[] candidates,
-    params RoundStage[] skipped)
-    => GatePlan.Queue(candidates
-        .Where(c => Array.IndexOf(skipped, c.Stage) < 0)
-        .Select(c => ((object)c, c.Stage, c.Tier, c.PlayerResolved,
-          InReview: false, RidesWholePile: false, Deferred: false)))
-      .Count;
-
-  [Fact]
-  public void HingeGate_RefusesOverRowsFeedingTonightsSteps()
-  {
-    // Two Mixed rows nobody ruled, both feeding steps this Round will run. That is
-    // what the launch button used to refuse over, and it is what Continue refuses
-    // over now - the count did not change hands, its seat did.
-    var open = NarrowedRulings(new[]
-    {
-      (RoundStage.BellRun, ConfidenceTier.Mixed, false),
-      (RoundStage.TurnIn, ConfidenceTier.Mixed, false),
-    });
-
-    Assert.Equal(2, open);
-    Assert.False(AccountantPlan.Continue(open, actHasWork: true).CanContinue);
-  }
-
-  [Fact]
-  public void HingeGate_ARulingFeedingADeferredStepIsNotADecisionAboutTonight()
-  {
-    // THE NARROWING, and why it matters at this seat: the player unchecked GC
-    // turn-in, so the rows that would have ridden it are not part of this errand. If
-    // the hinge still refused over them the skip would be a TRAP - unchecking a step
-    // would lock the Round at the one gate that cannot be skipped.
-    var open = NarrowedRulings(new[]
-    {
-      (RoundStage.TurnIn, ConfidenceTier.Mixed, false),
-      (RoundStage.TurnIn, ConfidenceTier.Mixed, false),
-    }, RoundStage.TurnIn);
-
-    Assert.Equal(0, open);
-    Assert.True(AccountantPlan.Continue(open, actHasWork: true).CanContinue);
-  }
-
-  [Fact]
-  public void HingeGate_ARuledRowStopsBlocking_WhateverItsEvidenceSaid()
-  {
-    // The click IS the ruling (the ruled board, stage 1). A Mixed row the player
-    // resolved rides, so the queue drops it and the hinge opens - which is the whole
-    // shape of the loop: rule the rows in front of you, then Continue.
-    var before = NarrowedRulings(new[] { (RoundStage.BellRun, ConfidenceTier.Mixed, false) });
-    var after = NarrowedRulings(new[] { (RoundStage.BellRun, ConfidenceTier.Mixed, true) });
-
-    Assert.False(AccountantPlan.Continue(before, actHasWork: true).CanContinue);
-    Assert.True(AccountantPlan.Continue(after, actHasWork: true).CanContinue);
-  }
-
-  [Fact]
-  public void HingeGate_UnanimousRowsWereNeverWaitingOnAnybody()
-  {
-    // The maturation vector (GatePlan's own claim): as the confidence machinery
-    // improves, fewer rows fail the bar and the hinge stops having anything to say -
-    // with no change to the gate. A Round whose board is all Unanimous continues on
-    // the first press.
-    var open = NarrowedRulings(new[]
-    {
-      (RoundStage.BellRun, ConfidenceTier.Unanimous, false),
-      (RoundStage.Desynth, ConfidenceTier.Unanimous, false),
-    });
-
-    Assert.Equal(0, open);
-    Assert.True(AccountantPlan.Continue(open, actHasWork: true).CanContinue);
+    Assert.Equal(FireVerbKind.StartButton, verb.Kind);
+    Assert.Equal(expectedLabel, verb.Label);
   }
 
   // ---- The rail's wording ---------------------------------------------------
 
   [Fact]
-  public void RailLine_ACurrentStepCarriesItsCountAndItsMeasuredEta()
+  public void RailLine_ACurrentStepCarriesItsCountWithoutPerStageTimer()
   {
     var row = new RailRow(RoundStage.Recon, RailState.Current, 12, 48_000);
 
-    var line = AccountantPlan.RailLine(row, "recon", tally: "");
+    var line = AccountantPlan.RailLine(row, "Bag Scan", tally: "");
 
-    Assert.Equal(" > recon (12) - ~<1m", line);
+    Assert.Equal(" > Bag Scan (12)", line);
   }
 
   [Fact]
-  public void RailLine_AnUnmeasuredStepSaysSoRatherThanBorrowingANumber()
+  public void RailLine_PendingUnmeasuredStepDoesNotSayNoTimingYet()
   {
     var row = new RailRow(RoundStage.TurnIn, RailState.Pending, 4, null);
 
-    Assert.Equal(" . turn-in (4) - no timing yet",
-      AccountantPlan.RailLine(row, "turn-in", tally: ""));
+    Assert.Equal(" . GC Turn-in (4)",
+      AccountantPlan.RailLine(row, "GC Turn-in", tally: ""));
   }
 
   [Fact]
@@ -284,11 +160,11 @@ public class AccountantPlanTests
     // SF-P2: the vertical rail says exactly what the run log's horizontal one says,
     // because both now ask StageRail for the ETA slot instead of each hand-rolling it.
     var hinge = new RailRow(StageRail.Hinge, RailState.Current, 3, null, EtaBasis.WaitsOnYou);
-    Assert.Equal(" > triage (3) - waits on you",
-      AccountantPlan.RailLine(hinge, "triage", tally: ""));
+    Assert.Equal(" > Review (3) - waits on you",
+      AccountantPlan.RailLine(hinge, "Review", tally: ""));
 
     var walking = new RailRow(RoundStage.Pinch, RailState.Current, 0, 527_000, EtaBasis.LiveRun);
-    Assert.Equal(" > pinch - ~9m", AccountantPlan.RailLine(walking, "pinch", tally: ""));
+    Assert.Equal(" > Listings", AccountantPlan.RailLine(walking, "Listings", tally: ""));
   }
 
   [Fact]
@@ -298,20 +174,19 @@ public class AccountantPlanTests
     // quotes one - and the empty note is StageRail's single string.
     var row = new RailRow(RoundStage.Desynth, RailState.Empty, 0, null);
 
-    Assert.Equal(" . melt  (nothing to do)",
-      AccountantPlan.RailLine(row, "melt", tally: ""));
+    Assert.Equal(" . Desynth  (nothing to do)",
+      AccountantPlan.RailLine(row, "Desynth", tally: ""));
   }
 
   [Fact]
-  public void RailLine_ATallyReplacesTheEmptyNote()
+  public void RailLine_ATallyReplacesTheEmptyNote_AndDoesNotDuplicateFrozenCount()
   {
-    // A finished step says what it DID. The empty note is about a pile that was
-    // empty; a tally is about work that happened, and saying both would be the rail
-    // claiming a stage both did something and had nothing to do.
-    var row = new RailRow(RoundStage.Recon, RailState.Done, 0, null);
+    // A finished step says what it DID. Even when Row.Count carries the frozen
+    // stage tally, RailBody renders only the DoneTally phrase without repeating "(14)".
+    var row = new RailRow(RoundStage.Recon, RailState.Done, 14, null);
 
-    Assert.Equal(" x recon  14 lanes banked",
-      AccountantPlan.RailLine(row, "recon", tally: "14 lanes banked"));
+    Assert.Equal(" x Bag Scan  14 items scanned",
+      AccountantPlan.RailLine(row, "Bag Scan", tally: "14 items scanned"));
   }
 
   [Fact]
@@ -319,7 +194,7 @@ public class AccountantPlanTests
   {
     var row = new RailRow(RoundStage.BellRun, RailState.Halted, 7, null);
 
-    Assert.StartsWith(" ! bell", AccountantPlan.RailLine(row, "bell", tally: ""));
+    Assert.StartsWith(" ! Retainers", AccountantPlan.RailLine(row, "Retainers", tally: ""));
   }
 
   // ---- The done tally -------------------------------------------------------
@@ -327,40 +202,54 @@ public class AccountantPlanTests
   [Fact]
   public void DoneTally_OnlyFinishedStepsGetOne()
   {
-    // A pending step's count is a FORECAST, already rendered as one. Dressing it in
-    // the past tense - "14 lanes banked" over a recon that has not run - would be the
-    // rail claiming work nobody did.
     foreach (var state in new[]
       { RailState.Pending, RailState.Current, RailState.Empty, RailState.Halted })
       Assert.Equal("", AccountantPlan.DoneTally(state, RoundStage.Recon, 14));
 
-    Assert.Equal("14 lanes banked",
+    Assert.Equal("14 items scanned",
       AccountantPlan.DoneTally(RailState.Done, RoundStage.Recon, 14));
   }
 
   [Fact]
   public void DoneTally_AStepThatProcessedNothingSaysNothing()
   {
-    // A silently-skipped stage marks nothing and a completed run that touched no
-    // items has no story. "0 melted" is a sentence about nothing.
     Assert.Equal("", AccountantPlan.DoneTally(RailState.Done, RoundStage.Desynth, 0));
   }
 
   [Fact]
   public void DoneTally_TheHingeHasNoTally_BecauseItsExecutorProcessesNothing()
   {
-    // Its executor is a human press. There is no run, no processed count, and
-    // inventing one would be the rail measuring a decision.
     Assert.Equal("", AccountantPlan.DoneTally(RailState.Done, RoundStage.Triage, 9));
   }
 
   [Fact]
   public void DoneTally_EachRunStageSpeaksInItsOwnUnits()
   {
-    Assert.Equal("87 lanes read", AccountantPlan.DoneTally(RailState.Done, RoundStage.Pinch, 87));
-    Assert.Equal("1 lane banked", AccountantPlan.DoneTally(RailState.Done, RoundStage.Recon, 1));
-    Assert.Equal("6 worked at the bell", AccountantPlan.DoneTally(RailState.Done, RoundStage.BellRun, 6));
-    Assert.Equal("18 melted", AccountantPlan.DoneTally(RailState.Done, RoundStage.Desynth, 18));
-    Assert.Equal("4 turned in", AccountantPlan.DoneTally(RailState.Done, RoundStage.TurnIn, 4));
+    Assert.Equal("87 listings checked", AccountantPlan.DoneTally(RailState.Done, RoundStage.Pinch, 87));
+    Assert.Equal("1 listing checked", AccountantPlan.DoneTally(RailState.Done, RoundStage.Pinch, 1));
+    Assert.Equal("1 item scanned", AccountantPlan.DoneTally(RailState.Done, RoundStage.Recon, 1));
+    Assert.Equal("6 worked at retainers", AccountantPlan.DoneTally(RailState.Done, RoundStage.BellRun, 6));
+    Assert.Equal("18 desynthed", AccountantPlan.DoneTally(RailState.Done, RoundStage.Desynth, 18));
+    Assert.Equal("42 turned in", AccountantPlan.DoneTally(RailState.Done, RoundStage.TurnIn, 42));
+  }
+
+  [Fact]
+  public void StepperChipText_UsesFrozenDoneCountForDone_LiveCountForPendingOrCurrent_AndOmitsZero_WithoutGlyphs()
+  {
+    var done = new RailRow(RoundStage.Pinch, RailState.Done, 0, null);
+    var current = new RailRow(RoundStage.BellRun, RailState.Current, 54, 45_000);
+    var review = new RailRow(RoundStage.Triage, RailState.Current, 8, null, EtaBasis.WaitsOnYou);
+    var pending = new RailRow(RoundStage.Desynth, RailState.Pending, 17, 15_000);
+    var empty = new RailRow(RoundStage.TurnIn, RailState.Empty, 0, null);
+    var pendingZero = new RailRow(RoundStage.TurnIn, RailState.Pending, 0, null);
+    var halted = new RailRow(RoundStage.BellRun, RailState.Halted, 31, null);
+
+    Assert.Equal("Listings (126)", AccountantPlan.StepperChipText(done, "Listings", 126));
+    Assert.Equal("Retainers (54)", AccountantPlan.StepperChipText(current, "Retainers", 0));
+    Assert.Equal("Review (8)", AccountantPlan.StepperChipText(review, "Review", 0));
+    Assert.Equal("Desynth (17)", AccountantPlan.StepperChipText(pending, "Desynth", 0));
+    Assert.Equal("GC Turn-in", AccountantPlan.StepperChipText(empty, "GC Turn-in", 0));
+    Assert.Equal("GC Turn-in", AccountantPlan.StepperChipText(pendingZero, "GC Turn-in", 0));
+    Assert.Equal("Retainers (31)", AccountantPlan.StepperChipText(halted, "Retainers", 0));
   }
 }

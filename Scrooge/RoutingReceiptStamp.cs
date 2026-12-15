@@ -4,22 +4,16 @@ using System;
 namespace Scrooge;
 
 /// <summary>
-/// The two writes an executor owes the routing receipt when an exit actually
-/// fires, with the one guard-and-log policy both of them run under.
-///
-/// <para>Six executors stamped the executed act and three closed the never-cleared
-/// receipts, and every one of them spelled the write as a bare try/catch swallow -
-/// so a stamp that failed took assent-clears-dissent (v2.17) down with it silently,
-/// and nothing in /xllog said which item or which act. The guard was written in
-/// two of the nine places and missing from the other seven.</para>
+/// Centralized routing-receipt stamp helpers for executors with uniform
+/// warn-and-continue failure handling so a failed stamp logs the item and
+/// action without halting execution.
 /// </summary>
 internal static class RoutingReceiptStamp
 {
   /// <summary>
   /// Stamps the newest unexecuted routing receipt with the act that fired
-  /// (Listed / Vendored / Desynthed / TurnedIn) - the stamp assent-clears-dissent
-  /// keys off. A failure is a lost pardon, not a lost run, so it is logged and
-  /// the executor carries on.
+  /// (Listed / Vendored / Desynthed / TurnedIn). A failure logs a warning and
+  /// lets the executor continue.
   /// </summary>
   internal static void Executed(uint itemId, bool isHq, string action)
   {
@@ -29,11 +23,9 @@ internal static class RoutingReceiptStamp
   }
 
   /// <summary>
-  /// Outcome join (M4): a pull/vendor evicts the listing from the board WITHOUT an MB
-  /// sale, so the item's open decision receipts close as never-cleared - the forecast
-  /// never got its test, and that absence is the finding (design Section 4). A GilTrack
-  /// MB sale, by contrast, fills them cleared; the two paths never collide because a
-  /// sold item is skipped before it reaches a pull.
+  /// Closes open decision receipts as never-cleared when a pull/vendor removes
+  /// the listing without an MB sale. Confirmed MB sales close receipts via
+  /// GilTracker instead and never reach a pull.
   /// </summary>
   internal static void NeverCleared(uint itemId, bool isHq)
   {

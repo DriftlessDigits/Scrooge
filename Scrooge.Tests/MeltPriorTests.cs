@@ -1,4 +1,6 @@
+using System;
 using System.Collections.Generic;
+using System.IO;
 using Scrooge;
 using Xunit;
 
@@ -78,15 +80,59 @@ public class MeltPriorTests
   }
 
   [Fact]
-  public void StillThinAfterWidening_HasNoPrior()
+  public void StillThinAfterWidening_FallsBackToBuiltInBaseline()
   {
     var table = MeltPriorTable.Build([Obs(660, 2, 2_000), Obs(610, 1, 1_000)]);
-    Assert.Null(table.For(660)); // 3 attempts across 150 ilvl names no number
+    var prior = table.For(660);
+    Assert.NotNull(prior);
+    Assert.True(prior!.Value.IsBuiltIn);
+    Assert.False(prior.Value.Widened);
+    Assert.Equal(0, prior.Value.Attempts);
+    Assert.Equal(0, prior.Value.SourceItems);
+    Assert.Equal(1_300, prior.Value.ValuePerAttempt);
+    Assert.Equal("ilvl 650-699", prior.Value.BandLabel);
+  }
+
+  [Theory]
+  [InlineData(1, 1_050, "ilvl 0-49")]
+  [InlineData(50, 2_000, "ilvl 50-99")]
+  [InlineData(120, 1_500, "ilvl 100-149")]
+  [InlineData(170, 1_200, "ilvl 150-199")]
+  [InlineData(210, 1_700, "ilvl 200-249")]
+  [InlineData(260, 1_400, "ilvl 250-299")]
+  [InlineData(310, 1_450, "ilvl 300-349")]
+  [InlineData(360, 1_500, "ilvl 350-399")]
+  [InlineData(410, 1_350, "ilvl 400-449")]
+  [InlineData(460, 1_800, "ilvl 450-499")]
+  [InlineData(510, 1_700, "ilvl 500-549")]
+  [InlineData(560, 2_050, "ilvl 550-599")]
+  [InlineData(610, 2_550, "ilvl 600-649")]
+  [InlineData(690, 1_300, "ilvl 650-699")]
+  [InlineData(720, 1_850, "ilvl 700-749")]
+  [InlineData(750, 2_750, "ilvl 750-799")]
+  [InlineData(810, 2_750, "ilvl 750-799")]
+  public void EmptyAlmanac_FallsBackToBuiltInSixteenBandBaseline(int ilvl, long expected, string expectedLabel)
+  {
+    var prior = MeltPriorTable.Empty.For(ilvl);
+    Assert.NotNull(prior);
+    Assert.True(prior!.Value.IsBuiltIn);
+    Assert.False(prior.Value.Widened);
+    Assert.Equal(0, prior.Value.Attempts);
+    Assert.Equal(0, prior.Value.SourceItems);
+    Assert.Equal(expected, prior.Value.ValuePerAttempt);
+    Assert.Equal(expectedLabel, prior.Value.BandLabel);
   }
 
   [Fact]
-  public void EmptyAlmanac_HasNoPrior()
-    => Assert.Null(MeltPriorTable.Build([]).For(690));
+  public void PersonalBandWithEnoughMelts_ReplacesBuiltInBaseline()
+  {
+    var table = MeltPriorTable.Build([Obs(610, 5, 10_500)]);
+    var prior = table.For(620);
+    Assert.NotNull(prior);
+    Assert.False(prior!.Value.IsBuiltIn);
+    Assert.Equal(2_100, prior.Value.ValuePerAttempt);
+    Assert.Equal(5, prior.Value.Attempts);
+  }
 
   [Fact]
   public void UnpricedYields_AreNotAPriorOfZero()
@@ -101,8 +147,19 @@ public class MeltPriorTests
   {
     // Mats and tokens melt too; they are not gear, and must not price ilvl-20 gear.
     var table = MeltPriorTable.Build([Obs(0, 100, 5_000_000), Obs(-1, 100, 5_000_000)]);
-    Assert.Null(table.For(20));
+    var prior = table.For(20);
+    Assert.NotNull(prior);
+    Assert.True(prior!.Value.IsBuiltIn);
+    Assert.Equal(1_050, prior.Value.ValuePerAttempt);
     Assert.Equal(0, table.SolidBandCount);
+  }
+
+  [Fact]
+  public void NonEquipmentOrNonDesynthable_NeverBorrowsGearBaseline()
+  {
+    Assert.Null(MeltPriorTable.Empty.For(610, isEquipment: false, isDesynthable: true));
+    Assert.Null(MeltPriorTable.Empty.For(610, isEquipment: true, isDesynthable: false));
+    Assert.Equal(2_550, MeltPriorTable.Empty.For(610, isEquipment: true, isDesynthable: true)!.Value.ValuePerAttempt);
   }
 
   [Fact]
@@ -243,5 +300,53 @@ public class MeltPriorRoutingTests
     // suppress it, and the higher of the two is what the comparison ran on.
     var v = RoutingRules.Evaluate(T.Gear(redSkillup: true, meltPrior: Prior(per: 100), vendor: 100), T.Batch());
     Assert.Equal(new RoutingConfig().SkillupWorthRed, v.Scores!.Value.Melt);
+  }
+
+  [Fact]
+  public void BlankDbIlvl610Gear_ResolvesBuiltIn2550_ThenPersonalBand2100_ThenMeasured1450()
+  {
+    // 1. Blank DB (0 personal melts): ilvl 610 resolves built-in baseline 2,550 (Prior).
+    var blankPrior = MeltPriorTable.Empty.For(610, isEquipment: true, isDesynthable: true);
+    var blankVerdict = RoutingRules.Evaluate(
+      T.Gear(seals: 100, vendor: 100, meltPrior: blankPrior), T.Batch(sealRate: 8));
+    Assert.Equal(RoutingExit.Desynth, blankVerdict.Exit);
+    Assert.Equal(2_550, blankVerdict.Scores!.Value.Melt);
+    Assert.Equal(MeltGrade.Prior, blankVerdict.Scores.Value.MeltGrade);
+    Assert.Equal(
+      "Desynth: ~2,550 gil expected (Estimated for ilvl 600-649 gear - your own desynths replace this).",
+      blankVerdict.Reason);
+
+    // 2. Personal melts in 600-649 averaging 2,100 replace the built-in seed.
+    var personalTable = MeltPriorTable.Build([new MeltObservation(620, 5, 10_500)]);
+    var personalPrior = personalTable.For(610, isEquipment: true, isDesynthable: true);
+    var personalVerdict = RoutingRules.Evaluate(
+      T.Gear(seals: 100, vendor: 100, meltPrior: personalPrior), T.Batch(sealRate: 8));
+    Assert.Equal(2_100, personalVerdict.Scores!.Value.Melt);
+    Assert.Equal(MeltGrade.Prior, personalVerdict.Scores.Value.MeltGrade);
+    Assert.Contains("band average", personalVerdict.Reason);
+
+    // 3. Item's own measured melt averaging 1,450 replaces the band average.
+    var measuredVerdict = RoutingRules.Evaluate(
+      T.Gear(seals: 100, vendor: 100, melt: 1_450, meltPrior: personalPrior), T.Batch(sealRate: 8));
+    Assert.Equal(1_450, measuredVerdict.Scores!.Value.Melt);
+    Assert.Equal(MeltGrade.Measured, measuredVerdict.Scores.Value.MeltGrade);
+    Assert.Contains("from your ledger", measuredVerdict.Reason);
+  }
+
+  [Fact]
+  public void DefaultRoutingBatch_AndNonEquipmentGuard_KeepNonNullPriors()
+  {
+    var batch = new RoutingBatch { Rules = new RoutingConfig(), NowUnix = T.BatchNowUnix };
+    Assert.NotNull(batch.MeltPriors);
+    Assert.Equal(2_550, batch.MeltPriors.For(610, isEquipment: true, isDesynthable: true)!.Value.ValuePerAttempt);
+    Assert.Null(batch.MeltPriors.For(610, isEquipment: false, isDesynthable: true));
+
+    var dir = new DirectoryInfo(AppContext.BaseDirectory);
+    while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "Scrooge", "RoutingInputs.cs")))
+      dir = dir.Parent;
+    Assert.NotNull(dir);
+
+    var inputsSource = File.ReadAllText(Path.Combine(dir!.FullName, "Scrooge", "RoutingInputs.cs"));
+    Assert.Contains("var meltPriors = MeltPriorTable.Empty;", inputsSource);
   }
 }

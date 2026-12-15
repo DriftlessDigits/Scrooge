@@ -5,8 +5,6 @@ using System.Text;
 using Dalamud.Game.Text.SeStringHandling;
 using Dalamud.Game.Text.SeStringHandling.Payloads;
 using ECommons.DalamudServices;
-using Lumina.Excel;
-using Lumina.Excel.Sheets;
 using Scrooge.Windows;
 
 namespace Scrooge;
@@ -18,53 +16,42 @@ namespace Scrooge;
 /// </summary>
 public static class Communicator
 {
-  private static readonly ExcelSheet<Item> ItemSheet = Svc.Data.GetExcelSheet<Item>();
-
-  /// <summary>Shows the price change details when an item is successfully pinched.</summary>
-  /// <param name="itemName">Raw item name from the game addon (may contain SeString control chars).</param>
-  /// <param name="oldPrice">The item's previous listing price.</param>
-  /// <param name="newPrice">The new price that was set.</param>
-  /// <param name="cutPercentage">Percentage change from old to new (negative = price cut).</param>
-  public static void PrintPriceUpdate(string itemName, int? oldPrice, int? newPrice, float cutPercentage)
+  /// <summary>
+  /// Prints one pre-composed chat line (<see cref="ChatVoice"/>), checking the configured
+  /// chat gate and resolving the raw item name into a clickable item link when possible.
+  /// </summary>
+  internal static void Print(in ChatLine line)
   {
-    if (!Plugin.Configuration.ShowPriceAdjustmentsMessages)
+    var open = line.Gate switch
+    {
+      ChatGate.PriceAdjustments => Plugin.Configuration.ShowPriceAdjustmentsMessages,
+      ChatGate.Errors => Plugin.Configuration.ShowErrorsInChat,
+      _ => throw new ArgumentOutOfRangeException(nameof(line), line.Gate, "A chat line with no knob."),
+    };
+    if (!open)
       return;
 
-    if (oldPrice == null || newPrice == null || oldPrice.Value == newPrice.Value)
-      return;
-
-    // THE ARTICLE RIDES THE NOUN. "a increase of 12%" was a hardcoded "a" in front of a
-    // word chosen at runtime; carrying the article with the word it belongs to is the
-    // fix that cannot come apart again, whatever nouns get added later.
-    var dec = oldPrice.Value > newPrice.Value ? "a cut" : "an increase";
-    var move = MathF.Abs(MathF.Round(cutPercentage, 2));
-    var itemPayload = RawItemNameToItemPayload(itemName);
-
+    var itemPayload = RawItemNameToItemPayload(line.ItemName);
     if (itemPayload != null)
     {
-      var seString = new SeStringBuilder()
-          .AddItemLink(itemPayload.ItemId, itemPayload.IsHQ)
-          .AddText($": Pinching from {oldPrice.Value:N0} to {newPrice.Value:N0} gil, {dec} of {move}%")
-          .Build();
+      var builder = new SeStringBuilder();
+      if (line.Before is { } before)
+        builder.AddText(before);
+      var seString = builder
+        .AddItemLink(itemPayload.ItemId, itemPayload.IsHQ)
+        .AddText(line.After)
+        .Build();
 
-      Svc.Chat.Print(seString);
+      if (line.IsError) Svc.Chat.PrintError(seString);
+      else Svc.Chat.Print(seString);
     }
-    else
-      Svc.Chat.Print($"{itemName}: Pinching from {oldPrice.Value:N0} to {newPrice.Value:N0}, {dec} of {move}%");
+    else if (line.IsError) Svc.Chat.PrintError(line.Unlinked);
+    else Svc.Chat.Print(line.Unlinked);
   }
 
   /// <summary>
-  /// Converts a raw item name string (from the game's addon text nodes) into
-  /// an ItemPayload for creating clickable item links in chat.
-  /// Handles the messy encoding: SeString control characters, multi-payload
-  /// names, and the HQ icon suffix (U+E03C).
-  /// Returns null if the item can't be found in the game data.
-  /// </summary>
-  /// <param name="itemName">Raw item name from the game addon (may contain SeString control chars and HQ icon).</param>
-  /// <returns>An ItemPayload with the resolved item ID and HQ flag, or null if lookup fails.</returns>
-  /// <summary>
-  /// Strips SeString control characters from a raw item name, returning clean display text.
-  /// Also returns whether the item is HQ via the out parameter.
+  /// Strips SeString control characters from a raw item name, returning clean display text
+  /// and setting <paramref name="isHq"/> when the HQ icon suffix (U+E03C) is present.
   /// </summary>
   internal static string CleanItemName(string itemName, out bool isHq)
   {
@@ -117,50 +104,17 @@ public static class Communicator
     return cleanedName;
   }
 
+  /// <summary>
+  /// Resolves a raw addon item name (which may contain SeString control characters and an HQ
+  /// icon suffix) into an <see cref="ItemPayload"/> for clickable chat links, or null if
+  /// not found in game data.
+  /// </summary>
   internal static ItemPayload? RawItemNameToItemPayload(string itemName)
   {
     var cleanedName = CleanItemName(itemName, out var isHq);
-
-    // Search for the item
-    var item = ItemSheet.FirstOrDefault(i =>
-        i.Name.ToString().Equals(cleanedName, StringComparison.OrdinalIgnoreCase));
-
-    if (item.RowId > 0)
-    {
-      var itemPayloadResult = new ItemPayload(item.RowId, isHq);
-      return itemPayloadResult;
-    }
-
-    return null;
-  }
-
-  /// <summary>
-  /// The one floor verdict in chat. Names the binding floor and both operands - the
-  /// honest ask that lost and the number it lost to - because "below the floor" with
-  /// no numbers sends the player looking through three settings for which one fired.
-  /// </summary>
-  /// <remarks>INTERNAL because <see cref="EffectiveFloor"/> is: the one floor law made
-  /// this line take the floor itself rather than re-deriving a label from config, and a
-  /// public method cannot accept an internal operand. Nothing outside the plugin calls
-  /// it.</remarks>
-  internal static void PrintBelowPriceFloorError(string itemName, EffectiveFloor floor, long honestAsk)
-  {
-    // EVERY BINDING SPEAKS ITS OWN WORDING (the mechanical pile, 3b). The catch-all
-    // used to be the vendor's, so a FloorBinding.None floor would have named a vendor
-    // counter that never bound anything. Unreachable today - the verdict only fires
-    // when EffectiveFloor.Refuses did, and that needs a floor above zero - which is
-    // exactly why it is cheap insurance now and expensive the day a fifth binding
-    // lands. The pin under it is what keeps it unfolded.
-    var clause = floor.Binding switch
-    {
-      FloorBinding.PlayerMinimum => $"your {floor.Floor:N0} gil minimum",
-      FloorBinding.DomanEnclave => $"the Doman Enclave's {floor.Floor:N0} gil (2x vendor)",
-      FloorBinding.Vendor => $"the vendor's {floor.Floor:N0} gil",
-      _ => "the floor",
-    };
-    PrintItemError(itemName,
-      $"No legal ask - honest price {honestAsk:N0} gil/ea sits under {clause}. "
-      + "List sits out; the other exits compete.");
+    return ItemCatalog.TryResolveItemId(cleanedName, out var itemId)
+      ? new ItemPayload(itemId, isHq)
+      : null;
   }
 
   /// <summary>Prints a chat message when an item is vendor-sold through the retainer.</summary>
@@ -194,56 +148,6 @@ public static class Communicator
     Svc.Chat.Print(seString);
   }
 
-  /// <summary>
-  /// THE NO-PRICE LINE, CARRYING ITS REASON (V22). It said only that nothing was
-  /// written - over a row whose reason was already composed, already in the run log and
-  /// already banked - so the player got the refusal in chat and had to go somewhere
-  /// else to learn why. <see cref="PrintLaneHeld"/> has printed the row's own reason
-  /// since Phase 3b (<see cref="PricingVoice.HeldReason"/>); this is that pattern at
-  /// the other door.
-  ///
-  /// <para>Printed here rather than through <see cref="PrintItemError"/> because the
-  /// sentence names the item INSIDE itself: that helper prefixes the link and would put
-  /// the name on the line twice. Same chat gate, same link, one copy of one fact.</para>
-  /// </summary>
-  /// <param name="itemName">Raw item name from the game addon.</param>
-  /// <param name="reason">
-  /// The row's own reason. Defaults to the sentence the only caller's run-log row
-  /// already speaks - the board came back with nothing - so chat and the transcript
-  /// cannot carry two wordings of one refusal. Empty prints the bare verdict.
-  /// </param>
-  public static void PrintNoPriceToSetError(string itemName, string? reason = null)
-  {
-    if (!Plugin.Configuration.ShowErrorsInChat)
-      return;
-
-    var why = reason ?? RunLogVoice.Reasons.NoBoardData;
-    var clause = string.IsNullOrWhiteSpace(why) ? "." : $" - {Closed(why)}";
-    const string tail = " Set it manually if you want it up.";
-
-    var itemPayload = RawItemNameToItemPayload(itemName);
-    if (itemPayload != null)
-    {
-      var seString = new SeStringBuilder()
-        .AddText("No price to set for ")
-        .AddItemLink(itemPayload.ItemId, itemPayload.IsHQ)
-        .AddText($"{clause}{tail}")
-        .Build();
-      Svc.Chat.PrintError(seString);
-    }
-    else
-      Svc.Chat.PrintError(
-        $"No price to set for {CleanItemName(itemName, out _)}{clause}{tail}");
-  }
-
-  /// <summary>One trailing period, never two. The reason sentences arrive from several
-  /// composers and most of them already end in one.</summary>
-  private static string Closed(string text)
-  {
-    var trimmed = text.Trim();
-    return trimmed.Length == 0 || trimmed[^1] is '.' or '!' or '?' ? trimmed : trimmed + ".";
-  }
-
   /// <summary>Error: user tried to auto-pinch but all retainers are disabled in config.</summary>
   public static void PrintAllRetainersDisabled()
   {
@@ -254,25 +158,6 @@ public static class Communicator
         .Build();
 
     Svc.Chat.PrintError(seString);
-  }
-
-  /// <summary>Shared helper for printing item error messages to chat with item link.</summary>
-  private static void PrintItemError(string itemName, string chatMessage)
-  {
-    if (!Plugin.Configuration.ShowErrorsInChat)
-      return;
-
-    var itemPayload = RawItemNameToItemPayload(itemName);
-    if (itemPayload != null)
-    {
-      var seString = new SeStringBuilder()
-          .AddItemLink(itemPayload.ItemId, itemPayload.IsHQ)
-          .AddText($": {chatMessage}")
-          .Build();
-      Svc.Chat.PrintError(seString);
-    }
-    else
-      Svc.Chat.PrintError($"{itemName}: {chatMessage}");
   }
 
   /// <summary>Chat summary after a triage run completes.</summary>
@@ -294,7 +179,7 @@ public static class Communicator
   }
 
   /// <summary>
-  /// Celebrates a gil goal crossing — headline in gold, a line of counting-house
+  /// Celebrates a gil goal crossing - headline in gold, a line of counting-house
   /// flavor, and a clickable link to the dashboard. Never fires mid-run
   /// (goal evaluation only runs at snapshot writes).
   /// </summary>
@@ -309,56 +194,5 @@ public static class Communicator
         .Build();
 
     Svc.Chat.Print(seString);
-  }
-
-  /// <summary>Chat message when the player's own sale history prices a market-silent item.</summary>
-  public static void PrintOwnSalesFallback(string itemName, int price, int daysAgo)
-  {
-    if (!Plugin.Configuration.ShowPriceAdjustmentsMessages)
-      return;
-
-    var ageLabel = OnMarket.DayAge(daysAgo);
-    var itemPayload = RawItemNameToItemPayload(itemName);
-    if (itemPayload != null)
-    {
-      var seString = new SeStringBuilder()
-        .AddItemLink(itemPayload.ItemId, itemPayload.IsHQ)
-        .AddText($": Market is silent — using your own sale history ({price:N0} gil, sold {ageLabel})")
-        .Build();
-      Svc.Chat.Print(seString);
-    }
-    else
-      Svc.Chat.Print($"{itemName}: Market is silent — using your own sale history ({price:N0} gil, sold {ageLabel})");
-  }
-
-  /// <summary>
-  /// Chat message when the lane holds an item for the player's call.
-  ///
-  /// <para><b>IT SPEAKS THE ROW'S OWN REASON</b> (V12, ruled B7). The prefix used to be
-  /// the hardcoded "(not enough sales)" - printed over an item whose evidence might say
-  /// the board never answered at all, which is a different silence and sends the player
-  /// looking at the wrong thing. <see cref="PricingVoice.HeldReason"/> already answered
-  /// this per row and nothing was calling it. The long-form evidence is not repeated
-  /// here: the two are documented as two LENGTHS of one fact, never two versions, and
-  /// printing both in one line would say the same thing twice. The numbers behind it
-  /// ride the run-log row's hover, where every other evidence layer lives.</para>
-  /// </summary>
-  /// <param name="reason">The row's own held reason, from <see cref="PricingVoice.HeldReason"/>.</param>
-  public static void PrintLaneHeld(string itemName, string reason)
-  {
-    if (!Plugin.Configuration.ShowPriceAdjustmentsMessages)
-      return;
-
-    var itemPayload = RawItemNameToItemPayload(itemName);
-    if (itemPayload != null)
-    {
-      var seString = new SeStringBuilder()
-        .AddItemLink(itemPayload.ItemId, itemPayload.IsHQ)
-        .AddText($": Held - {reason}")
-        .Build();
-      Svc.Chat.Print(seString);
-    }
-    else
-      Svc.Chat.Print($"{itemName}: Held - {reason}");
   }
 }

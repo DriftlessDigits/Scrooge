@@ -3,13 +3,13 @@ using System.Collections.Generic;
 using System.IO;
 using ECommons.DalamudServices;
 using Microsoft.Data.Sqlite;
+using Scrooge.Capture;
 
 namespace Scrooge;
 
 /// <summary>
-/// SQLite-backed persistent storage for gil tracking data and quotes.
-/// Replaces the old JSON-based GilData approach. All database access
-/// goes through this class — no other file touches SQL. The class is split
+/// SQLite-backed persistent storage for gil tracking data and quotes. All database access
+/// goes through this class - no other file touches SQL. The class is split
 /// across <c>GilStorage.*.cs</c> partials, one per table family; this file
 /// holds the connection itself and the lifecycle that opens, resets, prunes
 /// and closes it.
@@ -26,16 +26,13 @@ internal static partial class GilStorage
       "GilStorage is not initialized — Initialize() failed or Dispose() already ran");
 
   /// <summary>
-  /// Whether storage is open and climbed. False before Initialize(), after a failed
-  /// Initialize(), and after Dispose() — the one thing a caller can ASK instead of
-  /// finding out by exception.
+  /// Whether storage is open and migrated. False before <c>Initialize()</c>, after a failed
+  /// <c>Initialize()</c>, and after <c>Dispose()</c>.
   ///
-  /// <para>It exists because "gil tracking disabled" used to be a log line and
-  /// nothing else: a migration that threw left the connection assigned and every
-  /// caller happily querying a half-climbed database. Now a failure nulls the
-  /// connection, so <see cref="Connection"/> throws honestly everywhere and this
-  /// flag lets the startup path skip the dependents it knows about rather than
-  /// building them against a corpse.</para>
+  /// <para>Failed initialization disposes and nulls the connection so <see cref="Connection"/>
+  /// throws rather than serving a half-migrated schema, allowing startup to skip dependent
+  /// subsystems cleanly. Also queried via reflection by <c>Scrooge.Bench</c> as an entry-point
+  /// invariant - preserve the property name and signature.</para>
   /// </summary>
   internal static bool StorageAvailable => _connection != null;
 
@@ -49,7 +46,7 @@ internal static partial class GilStorage
   ///
   /// <para>FAIL CLOSED: if the climb or the prune throws, the connection is disposed
   /// and dropped before the exception leaves. A half-migrated database is not a
-  /// degraded database to read around — it is one whose shape no longer matches what
+  /// degraded database to read around - it is one whose shape no longer matches what
   /// the queries believe, and every read off it is a wrong answer wearing numbers.</para>
   /// </summary>
   internal static void Initialize()
@@ -65,15 +62,9 @@ internal static partial class GilStorage
       using (var walCmd = new SqliteCommand("PRAGMA journal_mode=WAL;", _connection))
         walCmd.ExecuteNonQuery();
 
-      // All first-time setup lives in the bootstrap file. The ladder is
-      // Dalamud-free (linked-source tested); the real sinks are wired here,
-      // once, before the climb.
-      GilStorageBootstrap.LogInfo = m => Svc.Log.Info(m);
-      GilStorageBootstrap.LogDebug = m => Svc.Log.Debug(m);
-      GilStorageBootstrap.LogError = (m, ex) => Svc.Log.Error(ex, m);
-      GilStorageBootstrap.JsonDirProvider = () => Plugin.PluginInterface.GetPluginConfigDirectory();
-      GilStorageBootstrap.JsonImporter = ImportLegacyJson;
-      GilStorageBootstrap.Run(_connection);
+      // All first-time setup lives in the bootstrap file; the ladder is Dalamud-free
+      // and receives its live logging and JSON-import hooks explicitly per run.
+      GilStorageBootstrap.Run(_connection, Plugin.Clock, options: LiveBootstrapOptions());
 
       Prune();
     }
@@ -86,10 +77,9 @@ internal static partial class GilStorage
   }
 
   /// <summary>
-  /// THE V1 LEGACY-JSON IMPORT (moved here from the bootstrap when the ladder went
-  /// Dalamud-free, 08-22): reads gil_data.json and writes it through this class's
-  /// own insert methods. The ladder calls it through the JsonImporter seam and owns
-  /// the transaction, the .bak rename, and the retry-on-failure semantics.
+  /// Legacy JSON v1 importer invoked by <see cref="GilStorageBootstrap"/> through the
+  /// <c>JsonImporter</c> seam: reads <c>gil_data.json</c> and inserts via this class while
+  /// bootstrap owns the transaction, <c>.bak</c> rename, and retry semantics.
   /// </summary>
   private sealed class LegacyGilData
   {
@@ -99,17 +89,24 @@ internal static partial class GilStorage
     public System.Collections.Generic.List<ListingRecord> CurrentListings { get; set; } = [];
   }
 
+  private static BootstrapOptions LiveBootstrapOptions() => new(
+    LogInfo: m => Svc.Log.Info(m),
+    LogDebug: m => Svc.Log.Debug(m),
+    LogError: (m, ex) => Svc.Log.Error(ex, m),
+    JsonDirProvider: () => Plugin.PluginInterface.GetPluginConfigDirectory(),
+    JsonImporter: ImportLegacyJson);
+
   private static bool ImportLegacyJson(string jsonPath)
   {
     var json = File.ReadAllText(jsonPath);
     var data = System.Text.Json.JsonSerializer.Deserialize<LegacyGilData>(json);
-    if (data == null) return false; // Corrupt/empty — fail, retry next time
+    if (data == null) return false; // Corrupt/empty - fail, retry next time
 
     foreach (var sale in data.Sales)
-      InsertTransaction(sale.SaleTimestamp, "earned", "retainer_sale",
-          sale.TotalGil, sale.ItemId, sale.ItemName, sale.Category,
-          sale.Quantity, sale.UnitPrice, sale.IsHQ, sale.RetainerName,
-          sale.BuyerName);
+      Book(Booking.Item(sale.SaleTimestamp, "earned", GilSources.RetainerSale, sale.TotalGil,
+          itemId: sale.ItemId, itemName: sale.ItemName, category: sale.Category,
+          quantity: sale.Quantity, unitPrice: sale.UnitPrice, isHq: sale.IsHQ,
+          counterparty: sale.BuyerName, retainerName: sale.RetainerName, walletBacked: false));
 
     foreach (var snap in data.GilHistory)
     {
@@ -139,17 +136,10 @@ internal static partial class GilStorage
   /// <summary>Drops all tables, restores JSON backup if available, and re-runs bootstrap. Debug only.</summary>
   internal static void ResetDatabase()
   {
-    // Derive the drop list from the live schema — a hardcoded list goes stale
+    // Derive the drop list from the live schema - a hardcoded list goes stale
     // every migration, leaving orphan tables at user_version 0 that make the
     // re-run migrations throw.
-    var tables = new List<string>();
-    using (var listCmd = new SqliteCommand(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'", _connection))
-    using (var reader = listCmd.ExecuteReader())
-    {
-      while (reader.Read())
-        tables.Add(reader.GetString(0));
-    }
+    var tables = SchemaGuards.UserTables(Connection);
 
     foreach (var table in tables)
     {
@@ -165,7 +155,7 @@ internal static partial class GilStorage
     if (!File.Exists(jsonPath) && File.Exists(bakPath))
       File.Move(bakPath, jsonPath);
 
-    GilStorageBootstrap.Run(_connection!);
+    GilStorageBootstrap.Run(_connection!, Plugin.Clock, options: LiveBootstrapOptions());
     _categoryGroupCache = null;
     Prune();
   }
@@ -183,11 +173,8 @@ internal static partial class GilStorage
   // =========================================================================
 
   /// <summary>
-  /// Every scalar the sitrep dump quotes, in one pass. The dump used to hold its
-  /// own SQL strings and hand them to an arbitrary-SQL escape hatch, which put ten
-  /// queries in a file that formats text - and made this class's "no other file
-  /// touches SQL" header a claim rather than a fact. The statements now sit beside
-  /// the tables they name; Sitrep formats the struct.
+  /// Reads every scalar count quoted in the sitrep diagnostic dump in one pass so all SQL
+  /// stays inside <see cref="GilStorage"/>.
   /// </summary>
   internal static SitrepCounts ReadSitrepCounts() => new(
     Scalar("SELECT COUNT(*) FROM listings"),
@@ -202,90 +189,22 @@ internal static partial class GilStorage
     Scalar("SELECT COUNT(*) FROM market_events"));
 
   /// <summary>Returns 0 on NULL (empty table aggregate, or no row at all).</summary>
-  private static long Scalar(string sql)
-  {
-    using var cmd = new SqliteCommand(sql, _connection);
-    var result = cmd.ExecuteScalar();
-    return result is null or DBNull ? 0L : Convert.ToInt64(result);
-  }
+  private static long Scalar(string sql) => SchemaGuards.Scalar(Connection, sql);
 
   // =========================================================================
-  // Maintenance — Pruning (runs on every startup)
+  // Maintenance - the retention sweep (runs on every startup)
   // =========================================================================
 
   /// <summary>
-  /// Prunes old data on startup:
-  /// - Transactions older than 90 days: deleted
-  /// - Gil snapshots older than 30 days: thinned to one per day
-  /// - Market snapshots older than 30 days: thinned to one per day
-  /// - Orphaned retainer snapshots: deleted
-  /// - Banked recon decisions older than 90 days: deleted
-  /// - Round headers (and any transcript still hanging off them) older than 90 days: deleted
+  /// Runs <see cref="Retention"/> against the open connection and logs what it shed.
+  /// Retention rules live in <see cref="Retention"/> (Dalamud-free, tested).
+  /// <c>transactions</c> is never pruned; the income ledger retains full history.
   /// </summary>
   private static void Prune()
   {
-    var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-    var ninetyDays = now - (90L * 24 * 3600);
-    var thirtyDays = now - (30L * 24 * 3600);
-
-    // Delete old transactions
-    using (var cmd = new SqliteCommand(
-      "DELETE FROM transactions WHERE timestamp < @cutoff",
-      _connection))
-    {
-      cmd.Parameters.AddWithValue("@cutoff", ninetyDays);
-      cmd.ExecuteNonQuery();
-    }
-
-    // Thin old gil snapshots: keep one per day for entries older than 30 days.
-    // Delete child retainer_snapshots first — FK constraint blocks parent delete otherwise.
-    const string thinFilter = @"timestamp < @cutoff
-      AND id NOT IN (
-        SELECT MAX(id) FROM gil_snapshots
-        WHERE timestamp < @cutoff
-        GROUP BY DATE(timestamp, 'unixepoch')
-      )";
-
-    using (var cmd = new SqliteCommand(
-      $@"DELETE FROM retainer_snapshots
-      WHERE snapshot_id IN (SELECT id FROM gil_snapshots WHERE {thinFilter})",
-      _connection))
-    {
-      cmd.Parameters.AddWithValue("@cutoff", thirtyDays);
-      cmd.ExecuteNonQuery();
-    }
-
-    using (var cmd = new SqliteCommand(
-      $"DELETE FROM gil_snapshots WHERE {thinFilter}",
-      _connection))
-    {
-      cmd.Parameters.AddWithValue("@cutoff", thirtyDays);
-      cmd.ExecuteNonQuery();
-    }
-
-    // Thin old market snapshots: same pattern
-    using (var cmd = new SqliteCommand(
-      @"DELETE FROM market_snapshots
-      WHERE timestamp < @cutoff
-      AND id NOT IN (
-        SELECT MAX(id) FROM market_snapshots
-        WHERE timestamp < @cutoff
-        GROUP BY DATE(timestamp, 'unixepoch')
-      )",
-      _connection))
-    {
-      cmd.Parameters.AddWithValue("@cutoff", thirtyDays);
-      cmd.ExecuteNonQuery();
-    }
-
-    // THE ROUNDS TABLES' SLOW BURN (the minors batch, 2026-08-12). Both were written
-    // with a bound on the wrong axis: the decision cache upserts per item so it cannot
-    // grow within a night but never sheds a variant, and the supersede bounds the
-    // transcript but leaves one header row per round standing forever. Neither is
-    // urgent and both are unbounded, which is precisely what this sweep is for.
-    var cacheDropped = DecisionCacheSchema.PruneStale(Connection, ninetyDays);
-    var runsDropped = RoundLogSchema.PruneOldRuns(Connection, ninetyDays);
-    if (cacheDropped > 0 || runsDropped > 0)
-      Svc.Log.Info($"[Prune] Dropped {cacheDropped} banked decisions and {runsDropped} round headers older than 90 days");
+    var r = Retention.Run(Connection, Plugin.Clock.UnixSeconds());
+    if (r.GilSnapshotsThinned + r.MarketSnapshotsThinned + r.DecisionsDropped + r.RoundsDropped > 0)
+      Svc.Log.Info($"[Prune] Thinned {r.GilSnapshotsThinned} gil and {r.MarketSnapshotsThinned} market snapshots past 30 days; "
+                 + $"dropped {r.DecisionsDropped} banked decisions and {r.RoundsDropped} round headers past 90 days");
   }
 }

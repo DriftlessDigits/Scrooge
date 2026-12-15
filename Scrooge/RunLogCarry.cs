@@ -17,25 +17,13 @@ internal static class RunLogCap
 }
 
 /// <summary>
-/// THE ROUND'S ONE TRANSCRIPT (Drift, 2026-07-26: <i>"each stage seems to reset the run
-/// log"</i>).
+/// Unified transcript across all stages of a round. Individual runs still construct
+/// their own <see cref="RunData"/> (keeping per-run counters and summaries isolated);
+/// while <see cref="Holding"/> is true, each finished stage's entries are appended here
+/// so the Run Log renders the entire round as one continuous transcript.
 ///
-/// <para>Thirty-seven melt lines vanished the moment the bell stage started, and the
-/// window retitled itself from "Desynth Run Log" to "Triage Run Log" while it did.
-/// Nothing was clearing anything: each run builds a fresh <c>RunData</c> with its own
-/// entry list, and the log window simply follows whichever run is current. That is
-/// exactly right for a standalone run and exactly wrong for a round, because a round
-/// is ONE errand - the stages are its chapters, not four separate books.</para>
-///
-/// <para>So the carry sits beside the current run rather than inside it: when the log
-/// is HOLDING, each finished run's entries are adopted into a transcript the window
-/// renders in front of the live run's own. The per-run objects stay untouched, which
-/// matters more than it looks - every run summary counts over its OWN
-/// <c>LogEntries</c> (skipped, no-data, lane outcomes), and seeding the next run's
-/// list with the last one's would have double-counted every one of them.</para>
-///
-/// <para>Generic in the entry type only so it can stay pure: the log item types live
-/// in the ImGui window file and cannot link into the test project.</para>
+/// <para>Generic in the entry type so this class stays pure and test-linked while ImGui
+/// log types remain in the window layer.</para>
 /// </summary>
 internal sealed class RunLogCarry<T>
 {
@@ -61,19 +49,9 @@ internal sealed class RunLogCarry<T>
   internal IReadOnlyList<T> Entries => _carried;
 
   /// <summary>
-  /// THE WRITE-THROUGH (Rounds unit 4). Every batch this carry adopts is handed to
-  /// the sink as well, so the transcript is banked at the same instant it is
-  /// carried - never on a timer, never at round end.
-  ///
-  /// <para>The adoption points ARE the checkpoints, which is why this hangs off
-  /// <see cref="Adopt"/> rather than off a save call of its own: a stage's entries
-  /// are adopted exactly when that stage finishes, so "state and run log bank at the
-  /// checkpoint" is a fact about where the call sits rather than a rule someone has
-  /// to remember at every stage boundary. The Look half completing is the big one,
-  /// and it needs no special case here at all.</para>
-  ///
-  /// <para>Null when nothing is banking (a standalone run, a session with storage
-  /// down), which costs the transcript nothing it had before this unit.</para>
+  /// Write-through persistence sink invoked whenever <see cref="Adopt"/> appends a
+  /// completed stage's entries, keeping banked <c>round_log</c> rows synchronized
+  /// at stage completion boundaries. Null for standalone runs or when storage is down.
   /// </summary>
   internal Action<IReadOnlyList<T>>? WriteThrough { get; set; }
 
@@ -107,19 +85,9 @@ internal sealed class RunLogCarry<T>
   }
 
   /// <summary>
-  /// The round ended - cancelled, or the player pressed done. Stops carrying; does
-  /// NOT wipe what was carried (review ruling S11, 2026-08-12).
-  ///
-  /// <para>The wipe was the bug. A round's whole point is that its stages are one
-  /// book, and the moment the round ended this method emptied that book - so the
-  /// player pressed done and read nothing about the errand he had just run. The
-  /// banked copy survived and said so in a comment, but the only surface that reads
-  /// it is the restore, and a round that has ended is not a round that restores.</para>
-  ///
-  /// <para>What supersedes the standing transcript is the next thing written: a new
-  /// round's <see cref="Hold"/> clears it, and outside a round the next run's own
-  /// start does (the log window's rule, unchanged since the pinch log). Holding goes
-  /// false here so nothing further is ADOPTED into a book whose round is over.</para>
+  /// Ends carrying when the round finishes or cancels while preserving carried
+  /// entries for review until the next round calls <see cref="Hold"/> or a standalone
+  /// run starts. Sets <see cref="Holding"/> false so later runs are not folded in.
   /// </summary>
   internal void Release() => Holding = false;
 

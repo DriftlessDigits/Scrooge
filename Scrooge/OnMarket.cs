@@ -5,40 +5,26 @@ using System.Linq;
 namespace Scrooge;
 
 /// <summary>
-/// Pure core for the Ledger's ON MARKET tab (ruled ledger, stage 3): what we have
-/// asked for, on which retainer, at what price, and when we asked it - and WHY it
-/// took the queue slot it took, in the numbers the decision banked (V35). Renders
-/// from BANKED data only - the V20+ decision receipts. No fetch machinery lives
-/// here or upstream of here: nothing on this tab can cause a read.
+/// Pure core for the Ledger's On Market projection: what we have asked for, on which
+/// retainer, at what price, when we asked it, and why it took its queue slot, built
+/// solely from banked <c>decision_receipts</c> data with no live board reads.
 ///
-/// <para><b>What "currently listed" means, and what it does not.</b> A decision
-/// receipt is the record of an ask we wrote. It closes three ways: a GilTrack
-/// sale confirm ('cleared'), an observed pull/evict ('never_cleared'), or the
-/// pinch reconciler finding the lane absent from a full sell-list read
-/// ('gone_unobserved' - see GilStorage.CloseReceiptsGoneUnobserved, 08-02). So an
-/// OPEN receipt means <i>the lane stood at the last full read</i> - a listing that
-/// sold or expired while the game was shut stays open only until the next pinch
-/// proves its absence.</para>
+/// <para><b>What an open receipt means.</b> A decision receipt closes on a sale confirm
+/// (<c>'cleared'</c>), an observed pull/evict (<c>'never_cleared'</c>), or a full
+/// sell-list read finding the lane absent (<c>'gone_unobserved'</c> via
+/// <c>GilStorage.CloseReceiptsGoneUnobserved</c>). An open receipt therefore means the
+/// lane stood at the last full read, and <see cref="Caveat"/> states that boundary
+/// explicitly.</para>
 ///
-/// <para>The tab therefore claims only what the receipt can prove: the ask, the
-/// retainer, and the moment it was written ("listed 2h ago at 48,997"). It never
-/// says "on the board right now". <see cref="Caveat"/> puts that limit on the
-/// surface rather than in a comment nobody reads.</para>
+/// <para><b>Supersession.</b> Repricing a listing writes a new open receipt for the
+/// same <c>(ItemId, IsHq, Retainer)</c> lane without closing the prior row, so only the
+/// newest open receipt per lane represents the current ask.</para>
 ///
-/// <para><b>Supersession.</b> Repricing the same listing writes a NEW receipt for
-/// the same lane (item, quality, retainer) without closing the old one - the old
-/// ask simply stopped standing when its successor was written. That is the same
-/// rule the A9 final backfill uses ("superseded beats sold"), so only the NEWEST
-/// open receipt per lane speaks for a listing here. Older opens are history, not
-/// extra listings, and counting them would inflate the tab.</para>
-///
-/// <para>In the LanePricing/BoardListings mold: no game reads, no storage, no
-/// Dalamud statics, linked into Scrooge.Tests.</para>
+/// <para>Pure and Dalamud-free (linked into <c>Scrooge.Tests</c>).</para>
 /// </summary>
 
 /// <summary>
-/// One banked decision receipt, projected for this tab. The window resolves the
-/// item name (a game read) and hands it in, exactly as the Listed pile does.
+/// One banked decision receipt, projected for this tab with the caller-resolved item name.
 /// </summary>
 internal readonly record struct ReceiptLine(
   long Id,
@@ -51,25 +37,16 @@ internal readonly record struct ReceiptLine(
   long? DecidedPrice,
   int? QueuePosition,
   string OutcomeState,
-  //
-  // The A9 interim verdict, carried here and not drawn on THIS tab. The stamps do
-  // reach a surface - the detail pane's receipt trail draws them off its own read
-  // (BoardDetail.Stamp) - but the On Market tab has never spent its copy. It rides
-  // here because the column that would show it is a layout decision, not a
-  // plumbing one, and the plumbing is already done.
-  //
+  // Optional banked interim grading stamp carried on the receipt projection.
   string? InterimGrade,
-  // The V35 story-in-numbers: the anchor cluster's headcount and the gil spans
-  // of the stepped-over prefix and the real line. Zero/null = pre-V35, or no
-  // such rows in that verdict.
+  // Anchor cluster headcount and gil spans of the stepped-over prefix and target cluster
+  // (zero/null when unrecorded).
   int ClusterSize = 0,
   long? CrasherFloor = null,
   long? CrasherCeiling = null,
   long? ClusterFloor = null,
   long? ClusterCeiling = null,
-  // The V37 headcount: what the stepped-over pack was outnumbered BY - the whole
-  // competitor queue behind it, which is the number the A11 test actually read.
-  // Null = no pack step in that verdict, or pre-V37.
+  // Total competitor queue depth behind the stepped-over prefix (null when no prefix was stepped).
   int? CrowdBehind = null);
 
 /// <summary>One drawn row: the banked facts, ready to draw.</summary>
@@ -79,34 +56,26 @@ internal readonly record struct OnMarketRow(
   string ItemName,
   string Retainer,
   int Quantity,
-  // The V26 decided_price - the absolute ask. Null on a receipt that could not name one.
+  // Banked decided_price (absolute unit ask), or null if not recorded.
   long? Price,
-  // The receipt's created_at: when we decided this ask, not when the item hit the board.
+  // Receipt creation unix timestamp (decision time, not board listing time).
   long ListedAt,
-  // "2h ago" - relative to the frame's clock.
+  // Relative age label against the current frame clock.
   string ListedLabel,
-  // The V25 queue_position at decision time. Null = held, or written pre-V25.
+  // Queue insertion index at decision time, or null when held/unrecorded.
   int? QueuePosition,
-  // The queue position's story in numbers ("stepped over 16 at 795-999 - the
-  // line: 24 at 1,000-1,500"), or null when the receipt banked no spans. Drawn
-  // as the Pos@list tooltip: a raw queue number without its story is
-  // uninterpretable - slot 16 could be bait-riddled dominance or genuine
-  // trouble, and only the prices say which (Drift, 08-02).
+  // Full price-span breakdown for tooltips ("Skipped N low balls (...) - Undercut ..."),
+  // or null when no spans were banked.
   string? QueueStory,
-  // The same verdict in the fewest plain words ("behind 16 low balls"), drawn IN
-  // the cell since Movement 4 - the story it summarises is one hover away. Null
-  // whenever the story is: no banked spans, no tag.
+  // Short plain-language summary ("behind N low balls" / "under N sellers") for table cells;
+  // null whenever QueueStory has no banked spans.
   string? QueueTag,
-  // Carried for the A9 column fast-follow. No cell on this tab draws it; the
-  // detail pane's trail is where the stamps surface today.
+  // Optional banked interim grading stamp carried for projection callers.
   string? InterimGrade,
-  // The four-score strip in board order - List (the relist preview), Melt, GC,
-  // Vend (walk unit 3, 08-02). Null = the window supplied no scores; a null
-  // ELEMENT = that exit has no evidence, drawn as a dash like every board dash.
+  // Four-score exit strip in board order (List, Melt, GC, Vend). Null array when scores
+  // are omitted; null element when that individual exit has no evidence.
   long?[]? Scores = null,
-  // What the Melt score IS (08-03): a measurement of this item, the ilvl band's
-  // average, or the skill-up knob. The strip has four numbers and no room for
-  // provenance, so the grade rides beside them and the cell wears the tell.
+  // Provenance grade for the Melt score slot (exact item, ilvl band, or skill-up prior).
   MeltGrade MeltGrade = MeltGrade.None);
 
 internal static class OnMarket
@@ -149,10 +118,8 @@ internal static class OnMarket
   internal static string RelativeAt(long at, long now) => Relative(Math.Max(0, now - at));
 
   /// <summary>
-  /// "today" / "3d ago" for evidence already counted in WHOLE DAYS - see
-  /// <see cref="Durations.DayAge"/>, which owns the grammar now (08-22). Kept under
-  /// this name because the voice layer's four sentences all call it here, exactly as
-  /// <see cref="Relative"/> keeps its name over <see cref="Durations.Ago"/>.
+  /// Whole-day age formatting delegated to <see cref="Durations.DayAge"/>.
+  /// Kept here alongside <see cref="Relative"/> so voice callers share one facade.
   /// </summary>
   internal static string DayAge(int days) => Durations.DayAge(days);
 
@@ -161,66 +128,36 @@ internal static class OnMarket
   // ========================================================================
 
   /// <summary>
-  /// The Pos@list number's story, in the numbers the decision banked (V35) -
-  /// never the run log's novel (Drift, 08-02: the run log "writes a novel that I
-  /// don't think needs to fit in the ledger. But I do want to know what the
-  /// crashers were"). "stepped over 16 at 795-999, outnumbered by the 24 behind
-  /// them - the line: 8 at 1,000-1,500". Null when the receipt banked no spans
-  /// (pre-V35, or a held row) - no numbers, no story, never a hedge.
-  ///
-  /// <para>The old glimpse note died here: a live below-count merely restated
-  /// Pos@list, because the walk lists behind bait on purpose (Drift, 08-02: "I
-  /// can infer N from the pos. number. that isn't useful").</para>
+  /// Concise factual summary of the queue position in the numbers the decision banked
+  /// (e.g. <c>Skipped 1 low ball (185) · Undercut 2 sellers (5,000)</c>). Returns
+  /// <c>null</c> when the receipt banked no spans.
   /// </summary>
   internal static string? QueueStory(ReceiptLine r)
   {
-    var parts = new List<string>();
+    var parts = new List<string>(2);
     if (r.QueuePosition is int q and > 0 && r.CrasherFloor is long cf)
     {
-      var stepped = q == 1
-        ? $"stepped over a lone lowball at {cf:N0} - nobody near it"
-        : $"stepped over {q} at {Span(cf, r.CrasherCeiling ?? cf)}";
-      // NAME THE COUNT THAT WON THE TEST (V37). A pack is stepped because the
-      // sellers BEHIND it outnumber it - and the cluster we then undercut is a
-      // different, usually smaller number. Printing only the cluster read
-      // "stepped over 4 - the line: 3" on a board twenty deep (Drift, 08-03), so
-      // the story now says what the pack lost to.
-      if (r.CrowdBehind is int crowd && crowd > 0)
-        stepped += $", outnumbered by the {crowd} behind them";
-      parts.Add(stepped);
+      var span = Span(cf, r.CrasherCeiling ?? cf);
+      parts.Add(q == 1
+        ? $"Skipped 1 low ball ({span})"
+        : $"Skipped {q} low balls ({span})");
     }
-    // TWO LONERS, TWO STORIES (08-03). "Stepped over a lone lowball" and
-    // "undercut a loner" were one sentence shape in one visual slot, and they
-    // are opposite events: the first is a row we refused to price against
-    // because nothing stood near it and it sat far under everything that
-    // clears; the second is a legitimate seller with no company, which the
-    // lone-crazy test looked at and let stand. The cell has to say which act
-    // it was, because the reader's next move differs.
     if (r.ClusterFloor is long lf)
+    {
+      var span = Span(lf, r.ClusterCeiling ?? lf);
       parts.Add(r.ClusterSize > 1
-        ? $"the line: {r.ClusterSize} at {Span(lf, r.ClusterCeiling ?? lf)}"
-        : $"undercut the lone competitor at {lf:N0} - alone, but not nonsense");
-    return parts.Count == 0 ? null : string.Join(" - ", parts);
+        ? $"Undercut {r.ClusterSize} sellers ({span})"
+        : $"Undercut cheapest seller ({span})");
+    }
+    return parts.Count == 0 ? null : string.Join(" · ", parts);
   }
 
   /// <summary>
-  /// MOVEMENT 4 - THE QUEUE STORY, RE-LAYERED (ruled 2026-08-13). The story is a
-  /// full sentence with four numbers in it, and it was drawn INLINE beside the item
-  /// name on every row standing behind bait - a paragraph in a table cell, on a
-  /// surface whose whole job is a scan. Nothing is deleted: the sentence moves to
-  /// the hover (the same trade Movement 1 made of the run log) and the cell keeps
-  /// this - the verdict, in the fewest plain words that still say WHY the row is
-  /// sitting where it is.
-  ///
-  /// <para>Plain words, not the tag vocabulary: "low balls", never
-  /// crashers/bait/dreamers - <see cref="RunLogVoice"/>'s rule 4, which exists
-  /// precisely so the internal names stay in the evidence layer.</para>
-  ///
-  /// <para>The stepped-over pack wins when both facts are banked: it is the one
-  /// that explains the POSITION, which is the number the reader is looking at when
-  /// the tag catches his eye. The line it undercut is in the hover with everything
-  /// else. Null when the receipt banked no spans - no numbers, no tag, exactly as
-  /// <see cref="QueueStory"/> refuses to hedge.</para>
+  /// Short plain-language summary of why the ask sits at its queue position
+  /// (<c>"behind N low balls"</c> or <c>"under N sellers"</c>), keeping full span
+  /// details in <see cref="QueueStory"/> for tooltips. Uses plain wording rather than
+  /// internal cluster tags, prefers the stepped-over prefix when present to explain
+  /// non-zero queue positions, and returns <c>null</c> when no spans were banked.
   /// </summary>
   internal static string? QueueTag(ReceiptLine r)
   {

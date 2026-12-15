@@ -3,18 +3,11 @@ using System.Collections.Generic;
 namespace Scrooge;
 
 /// <summary>
-/// Phase B of the Rattan Sofa arc (2026-08-30): the melt run's category walk.
+/// Category walk order for bag-only desynthesis runs. The desynthesis addon displays one
+/// category at a time, and bag items span only <see cref="Equipment"/> (0) and
+/// <see cref="Housing"/> (1); armoury categories are excluded.
 ///
-/// The game's desynthesis window shows ONE category at a time, and the run can
-/// only melt what the window shows (acts fire by list index through the addon
-/// callback). Melt is BAGS-ONLY, and bag items appear under exactly two of the
-/// eight SalvageItemCategory values - Equipment/Items (0) and Housing (1) - so
-/// a run that has drained its starting view owes a visit to the bag categories
-/// it has not seen, and never the armoury four.
-///
-/// Pure and Dalamud-free: the ints mirror SalvageItemCategory's ordinals
-/// (InventoryEquipment = 0, InventoryHousing = 1), pinned by the tests so a
-/// ClientStructs renumbering is caught at the seam rather than in a live melt.
+/// Pure and Dalamud-free: integer constants mirror <c>SalvageItemCategory</c> ordinals.
 /// </summary>
 internal static class MeltWalk
 {

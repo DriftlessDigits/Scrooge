@@ -8,21 +8,13 @@ namespace Scrooge;
 internal readonly record struct CofferPull(uint Container, uint ItemId, int Quantity, bool IsHq);
 
 /// <summary>
-/// The coffer watcher's OTHER pure half: pairing the two edges of a pull - the
-/// bag count falling (the arm) and the "You obtain" chat line (the reward) -
-/// regardless of which one the game delivers first.
+/// Pure matcher pairing the two edges of a Materiel Container pull - a bag-count drop
+/// (<see cref="Arm"/>) and a "You obtain" chat line (<see cref="Obtain"/>) - regardless of
+/// which event the game delivers first.
 ///
-/// <para>Live receipt 2026-09-01, two boxes two minutes apart: on the first the
-/// Framework poll armed 6ms BEFORE the chat line and the pull banked; on the second
-/// the chat line landed 13ms BEFORE the poll and the pull was dropped on the
-/// handler's disarmed-state guard. Frame-vs-chat ordering is a coin flip, so a
-/// watcher that only listens after arming captures half the book.</para>
-///
-/// <para>So both edges are held, each for one window, and whichever arrives second
-/// closes the pair. An obtain line with no arm behind it and none ahead of it
-/// inside the window is somebody else's loot and expires unbanked - the scope guard
-/// (only a watched container's count can arm) is untouched; what changed is that
-/// the arm may now look BACK as well as forward.</para>
+/// <para>Frame polling and chat events can arrive in either order within milliseconds, so
+/// both edges are held for one time window and whichever arrives second closes the pair.
+/// Unpaired obtain lines expire unbanked so unrelated loot never enters the table.</para>
 /// </summary>
 internal sealed class CofferPullMatch
 {

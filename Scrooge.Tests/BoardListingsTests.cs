@@ -6,18 +6,15 @@ namespace Scrooge.Tests;
 
 /// <summary>
 /// Tests for the Listed-item pure core (M6 session 3): per-retainer grouping,
-/// honest age labels, outlier own-listing detection (the Highland Fence smell),
-/// vendor-floor pull-forward, doubt-branch classification, and the Contradicted-row
-/// objection note. All render from captured data - no game reads anywhere.
+/// melt-beats-ask contests, doubt-branch classification, the Contradicted-row
+/// objection note, and the next-round price note. All render from captured data
+/// - no game reads anywhere.
 /// </summary>
 public class BoardListingsTests
 {
   private static ListedLine Line(string retainer = "Karen", long price = 1000,
     int qty = 1, long firstSeen = 0, string name = "Thing", bool hq = false, uint id = 1)
     => new(retainer, id, name, hq, price, qty, firstSeen);
-
-  private static LaneModel Lane(double median = 1000, int n = 5)
-    => new() { Median = median, SampleCount = n, WeightedAgeDays = 1, Source = LaneSource.Local };
 
   // ---- Item 1: per-retainer grouping + gil at ask ----
 
@@ -47,100 +44,6 @@ public class BoardListingsTests
     // A synthetic/held row can carry qty 0; gil-at-ask never multiplies to zero.
     var groups = BoardListings.GroupByRetainer(new[] { Line(price: 500, qty: 0) });
     Assert.Equal(500, groups[0].GilAtAsk);
-  }
-
-  // ---- Item 2: honest age labels ----
-
-  [Fact]
-  public void AgeDays_WholeDaysSinceFirstSeen()
-  {
-    Assert.Equal(3, BoardListings.AgeDays(firstSeen: 0, now: 3 * 86400 + 500));
-    Assert.Equal(0, BoardListings.AgeDays(firstSeen: 100, now: 50)); // never negative
-  }
-
-  [Fact]
-  public void Tier_BandsByConfig()
-  {
-    var cfg = new ListedAgeConfig { AgingDays = 7, StaleDays = 30 };
-    Assert.Equal(ListedAgeTier.Fresh, BoardListings.Tier(6, cfg));
-    Assert.Equal(ListedAgeTier.Aging, BoardListings.Tier(7, cfg));
-    Assert.Equal(ListedAgeTier.Aging, BoardListings.Tier(29, cfg));
-    Assert.Equal(ListedAgeTier.Stale, BoardListings.Tier(30, cfg));
-  }
-
-  [Fact]
-  public void AgeLabel_ExactVsLowerBound()
-  {
-    Assert.Equal("3d listed", BoardListings.AgeLabel(3, exact: true));
-    Assert.Equal(">=3d listed", BoardListings.AgeLabel(3, exact: false));
-  }
-
-  [Fact]
-  public void AgeIsExact_LowerBoundWhenPresentAtFirstObservation()
-  {
-    // first_seen at or before our first-ever scan = we can't know the true start.
-    Assert.False(BoardListings.AgeIsExact(firstSeen: 100, firstObservationEver: 100));
-    Assert.False(BoardListings.AgeIsExact(firstSeen: 90, firstObservationEver: 100));
-    // Seen strictly after we started observing = an exact age.
-    Assert.True(BoardListings.AgeIsExact(firstSeen: 200, firstObservationEver: 100));
-    // No observation history known = treat as exact (nothing to bound against).
-    Assert.True(BoardListings.AgeIsExact(firstSeen: 200, firstObservationEver: 0));
-  }
-
-  // ---- Item 3: outlier own-listing detection ----
-
-  [Fact]
-  public void IsOutlierListing_AtOrAboveWallBoundary_IsOutlier()
-  {
-    var cfg = new LaneConfig(); // CeilingMult 3.0, MinHistorySamples 3
-    // Lane median 1000, wall boundary 3000.
-    Assert.True(BoardListings.IsOutlierListing(3000, Lane(1000), cfg));
-    Assert.True(BoardListings.IsOutlierListing(55_000_000, Lane(1000), cfg));
-    Assert.False(BoardListings.IsOutlierListing(2999, Lane(1000), cfg));
-  }
-
-  [Fact]
-  public void IsOutlierListing_ThinLane_NeverOutlier()
-  {
-    // A thin lane can't say a price is an outlier - no invented certainty.
-    var cfg = new LaneConfig();
-    Assert.False(BoardListings.IsOutlierListing(999_999, Lane(1000, n: 2), cfg));
-  }
-
-  [Fact]
-  public void OutlierReason_NamesWhereTheTapeSettledAndHowFarAboveTheAskSits()
-  {
-    // The specimen, verbatim. "the going rate" is retired: the tape does not name
-    // a price the item is owed, it names where sales settled. The multiple stays -
-    // it is distance from that group, which is what makes 55M a self-inflicted wall.
-    var r = BoardListings.OutlierReason(55_000_000, Lane(1000));
-    Assert.Equal("Listed at 55,000,000; the tape settles around 1,000 - 55000x above it. "
-               + "It has been sitting because nothing looked at it. Pull and reprice, or vendor.", r);
-    Assert.DoesNotContain("going rate", r);
-  }
-
-  // ---- Item 4: vendor-floor pull-forward ----
-
-  [Fact]
-  public void VendorBeatsBoard_LaneAtOrBelowVendor()
-  {
-    Assert.True(BoardListings.VendorBeatsBoard(lanePrice: 100, vendorPrice: 100));
-    Assert.True(BoardListings.VendorBeatsBoard(lanePrice: 80, vendorPrice: 100));
-    Assert.False(BoardListings.VendorBeatsBoard(lanePrice: 101, vendorPrice: 100));
-    // No vendor price = nothing to pull forward to.
-    Assert.False(BoardListings.VendorBeatsBoard(lanePrice: 5, vendorPrice: 0));
-  }
-
-  [Fact]
-  public void VendorFloorReason_StatesBothPrices()
-  {
-    // The specimen, verbatim. "the board only clears ~X" claimed a settlement the
-    // operand cannot support - lanePrice is where the line stands, not a clearing
-    // this listing was promised.
-    var r = BoardListings.VendorFloorReason(lanePrice: 80, vendorPrice: 100);
-    Assert.Equal("The vendor pays 100, the line stands at ~80 - "
-               + "never keep listing what the vendor beats. Pull and vendor.", r);
-    Assert.DoesNotContain("clears", r);
   }
 
   // ---- The doubt branch a HELD flag acted through ----

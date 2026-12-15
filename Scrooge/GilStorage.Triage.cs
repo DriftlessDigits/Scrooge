@@ -10,7 +10,7 @@ namespace Scrooge;
 ///
 /// <para>A standing flag is a lane (item + HQ + retainer + reason) held open until it
 /// is acted on, dismissed, or self-heals because the condition that raised it stopped
-/// being true. The lane is the identity — not the row — which is why the writes here
+/// being true. The lane is the identity - not the row - which is why the writes here
 /// are upserts and status transitions rather than inserts.</para>
 /// </summary>
 internal static partial class GilStorage
@@ -36,7 +36,7 @@ internal static partial class GilStorage
       StandingMemory.EvidenceSnapshot? evidence = null, int minHistorySamples = 0,
       string scope = "")
   {
-    var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    var now = Plugin.Clock.UnixSeconds();
 
     // Evidence-keyed path: read the stored snapshot, let the pure core decide.
     var action = StandingMemory.FlagAction.Refresh; // legacy default: always UPDATE-then-INSERT
@@ -94,7 +94,7 @@ internal static partial class GilStorage
   }
 
   /// <summary>
-  /// Item ids with an open lane_held flag — the standing thin-history set.
+  /// Item ids with an open lane_held flag - the standing thin-history set.
   /// Feeds the community-history prefetch at run start (the triage table IS
   /// the persistent list of items that will hold thin again next pinch).
   /// </summary>
@@ -113,7 +113,7 @@ internal static partial class GilStorage
   /// <summary>
   /// The evidence snapshot stored on the open flag for a key. NULL means no
   /// open row exists; an empty string means a row exists WITHOUT a snapshot
-  /// (pre-V17 legacy) — DecideUpsert adopts that row rather than duplicating
+  /// (pre-V17 legacy) - DecideUpsert adopts that row rather than duplicating
   /// it. Deterministic pick: prefer an evidenced row, then the newest, so a
   /// not-yet-deduped pair never feeds a legacy '' to the gate.
   /// </summary>
@@ -131,29 +131,35 @@ internal static partial class GilStorage
     cmd.Parameters.AddWithValue("@reason", reason);
     var result = cmd.ExecuteScalar();
     return result == null ? null
-      : result == DBNull.Value ? "" // row exists, no snapshot — adopt, don't duplicate
+      : result == DBNull.Value ? "" // row exists, no snapshot - adopt, don't duplicate
       : (string)result;
   }
 
   /// <summary>
-  /// Self-heal (M2): closes every open flag on this (item, hq, retainer) whose
-  /// reason did NOT re-fire this pass - the resolved live rules and the dead-
-  /// producer strays (upward_held/outlier_warn) alike. StandingMemory.FlagsToClose
-  /// makes the pick (pure/tested); this method just reads the rows and stamps
-  /// the closes as 'resolved'. Returns the number of flags healed.
+  /// Self-heal: closes open flags whose reason did not re-fire this pass via
+  /// <see cref="StandingMemory.FlagsToClose"/>, marking them as <c>'resolved'</c>.
+  /// Board passes match <c>(item, hq, retainer)</c> on non-inventory flags; inventory passes
+  /// (Recon / Hawk) match <c>(item, hq)</c> across retainers on <c>scope = 'inventory'</c>
+  /// because bag items are not bound to a single retainer.
   /// </summary>
   internal static int SelfHealStandingFlags(uint itemId, bool isHq, string retainerName,
-      IReadOnlySet<string> raisedThisPass)
+      IReadOnlySet<string> raisedThisPass,
+      StandingMemory.FlagScope runScope = StandingMemory.FlagScope.Board)
   {
     var open = new List<(long Id, string Reason)>();
+    var isInventory = runScope == StandingMemory.FlagScope.Inventory;
     using (var cmd = new SqliteCommand(
-      @"SELECT id, reason FROM triage_flags
-        WHERE item_id = @iid AND is_hq = @hq AND retainer_name = @ret AND status = 'open'",
+      isInventory
+        ? @"SELECT id, reason FROM triage_flags
+            WHERE item_id = @iid AND is_hq = @hq AND scope = 'inventory' AND status = 'open'"
+        : @"SELECT id, reason FROM triage_flags
+            WHERE item_id = @iid AND is_hq = @hq AND retainer_name = @ret AND scope <> 'inventory' AND status = 'open'",
       _connection))
     {
       cmd.Parameters.AddWithValue("@iid", (long)itemId);
       cmd.Parameters.AddWithValue("@hq", isHq ? 1 : 0);
-      cmd.Parameters.AddWithValue("@ret", retainerName);
+      if (!isInventory)
+        cmd.Parameters.AddWithValue("@ret", retainerName);
       using var reader = cmd.ExecuteReader();
       while (reader.Read())
         open.Add((reader.GetInt64(0), reader.GetString(1)));
@@ -165,14 +171,17 @@ internal static partial class GilStorage
     return toClose.Count;
   }
 
-  /// <summary>Open triage flags, newest first. Loaded by the Accountant's hinge alongside the current run's items.</summary>
+  /// <summary>
+  /// Open board-scoped standing flags, newest first. Inventory-scoped bag holds are excluded
+  /// because unlisted bag items are routed through the bag table rather than standing Review.
+  /// </summary>
   internal static List<StandingFlag> GetOpenStandingFlags()
   {
     var flags = new List<StandingFlag>();
     using var cmd = new SqliteCommand(
       @"SELECT id, created_at, item_id, is_hq, retainer_name, slot_index,
-               reason, detail, old_price, flagged_price, status
-        FROM triage_flags WHERE status = 'open'
+               reason, detail, old_price, flagged_price, status, scope
+        FROM triage_flags WHERE status = 'open' AND scope <> 'inventory'
         ORDER BY created_at DESC",
       _connection);
     using var reader = cmd.ExecuteReader();
@@ -191,6 +200,7 @@ internal static partial class GilStorage
         OldPrice = reader.GetInt32(8),
         FlaggedPrice = reader.GetInt32(9),
         Status = reader.GetString(10),
+        Scope = reader.IsDBNull(11) ? string.Empty : reader.GetString(11),
       });
     }
     return flags;
@@ -249,7 +259,7 @@ internal static partial class GilStorage
       "UPDATE triage_flags SET status = @status, acted_at = @now WHERE id = @id",
       _connection);
     cmd.Parameters.AddWithValue("@status", status);
-    cmd.Parameters.AddWithValue("@now", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+    cmd.Parameters.AddWithValue("@now", Plugin.Clock.UnixSeconds());
     cmd.Parameters.AddWithValue("@id", flagId);
     cmd.ExecuteNonQuery();
   }
@@ -261,7 +271,7 @@ internal static partial class GilStorage
   /// <summary>
   /// Books one answered contest against its flag class. Evidence fields are
   /// nullable and stay null where the path held no fact - a receipt never
-  /// invents one. Append-only; the read surface is a later release.
+  /// invents one. Append-only.
   /// </summary>
   /// <param name="doubtBranch">
   /// The stable doubt-branch key the row acted through (V38), or "" when the
@@ -286,7 +296,7 @@ internal static partial class GilStorage
     cmd.Parameters.AddWithValue("@branch",
       string.IsNullOrEmpty(doubtBranch) ? DBNull.Value : doubtBranch);
     cmd.Parameters.AddWithValue("@raised", raisedAt);
-    cmd.Parameters.AddWithValue("@now", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+    cmd.Parameters.AddWithValue("@now", Plugin.Clock.UnixSeconds());
     cmd.Parameters.AddWithValue("@iid", (long)itemId);
     cmd.Parameters.AddWithValue("@hq", isHq ? 1 : 0);
     cmd.Parameters.AddWithValue("@ret", retainerName);
@@ -302,17 +312,16 @@ internal static partial class GilStorage
   }
 
   // =========================================================================
-  // Zombie lane_held flag heal (V19) — container-scoped close
+  // Container-scoped lane_held flag heal (V19)
   // =========================================================================
 
   /// <summary>
-  /// The zombie round (M4): closes open lane_held flags whose item has left the
-  /// container this run observed — but ONLY the container this run type can prove.
-  /// A pinch passes FlagScope.Board with the sell-list item ids it saw; a Hawk run
-  /// passes FlagScope.Inventory with the inventory item ids it saw. StandingMemory makes
-  /// the pick (pure/tested); a flag pointing at the other container, or an Unknown-
-  /// scope legacy flag, is left OPEN (fail toward open). Closes as 'item_gone' — a
-  /// later GilTrack confirm may relabel it 'sold'. Returns the number closed.
+  /// Closes open <c>lane_held</c> flags whose item has left the container observed by
+  /// this run (<see cref="StandingMemory.FlagScope.Board"/> for pinch,
+  /// <see cref="StandingMemory.FlagScope.Inventory"/> for Hawk) via
+  /// <see cref="StandingMemory.ZombieFlagsToClose"/>. Flags targeting the other container
+  /// or legacy Unknown-scope flags remain open (fail toward open). Marks closed flags as
+  /// <c>'item_gone'</c>. Returns the number closed.
   /// </summary>
   internal static int ZombieRoundLaneHeldFlags(string retainerName,
       StandingMemory.FlagScope runScope, IReadOnlySet<uint> observedItemIds)

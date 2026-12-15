@@ -142,7 +142,7 @@ internal static class GilGoals
       Kind = kind,
       Target = target,
       Detail = detail,
-      AchievedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+      AchievedAt = Plugin.Clock.UnixSeconds(),
     });
     Svc.Log.Info($"[GilGoals] Goal reached ({kind}): target {target:N0} — {detail}");
   }

@@ -1,7 +1,5 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Windowing;
-using ECommons;
-using FFXIVClientStructs.FFXIV.Component.GUI;
 using System;
 
 namespace Scrooge;
@@ -35,27 +33,24 @@ internal sealed class DesynthLauncher : Window, IDisposable
 
   public override void Draw()
   {
-    // ALWAYS ON (ruled 2026-08-23): every other overlay button in the plugin -
-    // Auto Pinch, Round, the sell-list button - draws unconditionally, and this
-    // was the lone opt-out. Its config gate is retired; the field dies in 3.1.
+    // Always shown whenever a desynth run is not already active.
     if (Plugin.DesynthOrchestrator?.IsRunning == true) return; // hide while running
 
     unsafe
     {
-      if (!GenericHelpers.TryGetAddonByName<AtkUnitBase>("SalvageItemSelector", out var addon)
-          || !GenericHelpers.IsAddonReady(addon))
+      if (!LiveGame.TryGetReadyWindow("SalvageItemSelector", out var addon))
         return;
 
       // Anchor inside the title bar, left of the X close button. Using
       // RootNode with no positionOverride would size the overlay to the full
-      // addon and steal title-bar drag input — positionOverride forces a 1x1
+      // addon and steal title-bar drag input - positionOverride forces a 1x1
       // base so we only capture clicks where the button actually renders.
       var node = addon->RootNode;
       if (node == null) return;
 
       var position = AutoPinchOverlay.GetNodePosition(node);
       var scale = AutoPinchOverlay.GetNodeScale(node);
-      // Offsets are estimates — tune in-game if the button drifts off the X.
+      // Offsets are estimates - tune in-game if the button drifts off the X.
       const float rightOffset = 160f; // button width (~130) + X button (~30) - tuned in-game
       const float topOffset = 9f;
       var topRight = new System.Numerics.Vector2(

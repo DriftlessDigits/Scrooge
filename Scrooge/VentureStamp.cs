@@ -11,11 +11,8 @@ namespace Scrooge;
 /// welded to Lumina and the game's chat. Sheet lookup and DB reads stay on the
 /// Dalamud side; the derivations they feed are linked-source testable.</para>
 ///
-/// <para>The whole leg exists because of one ruling (Drift, 08-15): <b>we don't need
-/// a mod knob for a thing we can directly measure in game.</b> The retired
-/// VentureTokensPerVenture config value guessed "believed 2" at every venture's
-/// token cost; the sheet knows the real number per venture, so the rate below is
-/// measured, not configured.</para>
+/// <para>Uses per-venture token costs directly from the <c>RetainerTask</c> sheet
+/// so the empirical seal-to-gil rate is measured rather than assumed.</para>
 /// </summary>
 internal static class VentureStamp
 {
@@ -36,7 +33,7 @@ internal static class VentureStamp
   /// Non-random rows are targeted item hunts.</para>
   ///
   /// <para>Null when the row claims random but no name resolved - an unstamped
-  /// category is honest, and per the 08-15 ruling nothing downstream imputes it.</para>
+  /// category stays null rather than being imputed downstream.</para>
   /// </summary>
   internal static string? Category(bool isRandom, string? randomTaskName)
   {
@@ -55,7 +52,7 @@ internal static class VentureStamp
   /// <para>Unstamped rows (venture_cost NULL - captured before V42, or a stamp read
   /// that failed) are excluded from both halves of the fraction, value included.
   /// Counting their gil against a cost they never declared would inflate the rate by
-  /// exactly the history we refuse to impute (ruled 08-15).</para>
+  /// exactly the history we refuse to impute.</para>
   ///
   /// <para>Null until <see cref="MinStampedVentures"/> stamped rows exist, and null
   /// when the stamped costs total zero - a rate over no measured spend is a divide,

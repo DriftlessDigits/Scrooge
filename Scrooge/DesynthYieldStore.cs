@@ -8,7 +8,7 @@ namespace Scrooge;
 /// <summary>
 /// CRUD layer for desynth_runs and desynth_yields. Mirrors GilStorage's
 /// pattern (single shared connection owned by GilStorage). Methods use
-/// the borrowed connection directly — they do not dispose it.
+/// the borrowed connection directly - they do not dispose it.
 /// </summary>
 internal sealed class DesynthYieldStore
 {
@@ -82,27 +82,15 @@ internal sealed class DesynthYieldStore
     cmd.ExecuteNonQuery();
   }
 
-  // The recent-yields query that fed the Ledger's "Fresh yields" side door left
-  // with it (WALK unit 4): a fresh yield is just a listable bag item, and the
-  // one-door bell reads the bags directly through the Hawk gate. The yields table
-  // stays - it is the melt's receipt trail - it just no longer has a UI consumer.
+  // desynth_yields serves as the melt receipt trail; the bell stage scans bags directly via the Hawk gate.
 
   /// <summary>
-  /// EVERY VARIANT THIS ROUND'S MELTS PRODUCED - invariant B's one declared exception
-  /// (the unit-5 addendum). The bell may admit a row that was not on the board the
-  /// human ruled if and only if the Round's own melt made it, and this is the join
-  /// that answers it: the melt's run ids, which the Round records as each melt
-  /// completes, against the yield rows those runs banked.
+  /// Returns distinct item variants produced by the given melt runs so the bell stage can
+  /// admit yields produced within a committed Round.
   ///
-  /// <para>Reads <c>desynth_yields</c> straight through <c>ix_desynth_yields_run</c> -
-  /// the index that has covered <c>(run_id, attempt_seq)</c> since V10 - so the query
-  /// is a handful of index seeks. Called on a melt's completion and on a restore,
-  /// never per frame.</para>
-  ///
-  /// <para>The ids are inlined rather than parameterised, which is safe here in the
-  /// one way that matters: they are <c>long</c>s from the caller's own list, so there
-  /// is no string to escape. An empty list short-circuits rather than building
-  /// <c>IN ()</c>, which SQLite rejects.</para>
+  /// <para>Reads <c>desynth_yields</c> via <c>ix_desynth_yields_run</c>. Run IDs are
+  /// <c>long</c> values inlined into <c>IN (...)</c> (safe from injection); an empty list
+  /// short-circuits cleanly without querying.</para>
   /// </summary>
   internal HashSet<(uint ItemId, bool IsHq)> YieldVariantsForRuns(IReadOnlyList<long> runIds)
   {
@@ -183,7 +171,7 @@ internal sealed class DesynthYieldStore
     return results;
   }
 
-  /// <summary>Total yield row count — for the tab's pagination footer.</summary>
+  /// <summary>Total yield row count - for the tab's pagination footer.</summary>
   internal long Count()
   {
     using var cmd = new SqliteCommand("SELECT COUNT(*) FROM desynth_yields;", _connection);
@@ -216,24 +204,14 @@ internal sealed class DesynthYieldStore
   /// Universalis DC sales. Local wins wherever it exists - the community weight is a
   /// fallback, never an override.</para>
   ///
-  /// <para><b>The floor rung is the VENDOR price (V28, 07-26).</b> A yield's realizable
-  /// value is <c>MAX(best market evidence, what the counter pays)</c> - not a third
-  /// fallback but a FLOOR, because vendor gil is gil the melt provably realizes whether
-  /// or not anyone ever lists the mat. Clear Demimateria III is the receipt: 5,000 gil
-  /// each at the counter, ZERO on this scale, while Drift's Always Vendor rule collected
-  /// 20,000 of it in one round. Market beats vendor where the market is better; vendor
-  /// beats an empty market; a mat with neither still reads 0.</para>
+  /// <para><b>Vendor floor.</b> Realizable value is <c>MAX(best market evidence,
+  /// vendor price)</c> because vendor gil is guaranteed whether or not a material trades on
+  /// the market board; items with neither read 0.</para>
   ///
-  /// <para><b>The zero is not always a gap.</b> Elemental catalysts (shards,
-  /// crystals, clusters - item ids 2-19) are deliberately valued at NOTHING.
-  /// Drift's ruling, 07-26: <i>"they have uses but effectively are 0 gil."</i> They
-  /// are never fetched, so they never get a community row, so this COALESCE
-  /// lands on 0 for them by construction rather than by accident. Any OTHER
-  /// yield still reading 0 here is a material Universalis has not answered for
-  /// yet - see <see cref="MeltYieldPrices.MaterialsNeedingPrice"/>.
-  /// <b>The vendor floor leaves the ruling standing</b>, twice over: catalysts are
-  /// excluded from the vendor worklist, AND they carry PriceLow 0 - so crystals weigh
-  /// nothing even if someone later deletes the exclusion.</para>
+  /// <para><b>Elemental catalysts stay 0 gil.</b> Shards, crystals, and clusters (item IDs
+  /// 2-19) are excluded from community fetches and vendor worklists and carry PriceLow 0,
+  /// so they evaluate to 0 intentionally. Any other yield reading 0 is awaiting community
+  /// pricing in <see cref="MeltYieldPrices.MaterialsNeedingPrice"/>.</para>
   /// </summary>
   internal List<DesynthSourceSummary> ReadSourceSummary(long sinceUnixSeconds)
   {
@@ -276,20 +254,10 @@ internal sealed class DesynthYieldStore
   }
 
   /// <summary>
-  /// ONE SOURCE ITEM'S MELT ROLLUP, WITH THE SPREAD (triage walk, Task 3). The Desynth
-  /// tab's <see cref="ReadSourceSummary"/> answers count and total for every source at
-  /// once, which is the right shape for a tab and the wrong one for a case: the
-  /// tribunal's melt argument is "N of your own melts returned X on average, between
-  /// LOW and HIGH", and the spread is the half that says how much the average is worth.
-  /// A rollup with no spread would have to print a range nobody measured, so the query
-  /// goes per attempt.
-  ///
-  /// <para>Same weights, same joins, same <c>MAX(market, vendor)</c> floor rung as the
-  /// summary above - the case must never price a melt differently from the scorer that
-  /// put the number in the cell.</para>
-  ///
-  /// <para>Zero attempts returns all zeroes, which is the honest "you have never melted
-  /// one" the band prior fires on.</para>
+  /// Per-source-item melt rollup with min/max spread across individual attempts.
+  /// Uses the same price joins and <c>MAX(market, vendor)</c> floor as
+  /// <see cref="ReadSourceSummary"/> so summary cells and case pages agree; returns all
+  /// zeroes when no attempts exist.
   /// </summary>
   internal (int Attempts, long Average, long Low, long High) SourceRollup(uint itemId, bool isHq)
   {
@@ -365,13 +333,9 @@ internal sealed class DesynthSourceSummary
 }
 
 /// <summary>
-/// THE WITNESS THE VALUE COULD NOT NAME (ruled 08-22). The summary's number is a
-/// MAX over three price rungs inside the SQL, and until the per-rung sums above the
-/// cell wore a blanket "~" - claiming the DC's weaker witness for values your own
-/// sale book had priced. Pure voice over the three sums: the MARK follows the rung
-/// that priced the most of the value (own outranks community outranks vendor on a
-/// tie - the stronger witness keeps ties), and the hover names every rung that
-/// contributed, in gil, so a mixed number says it is mixed.
+/// Provenance formatting for per-source desynth yield values across Own, Community, and
+/// Vendor price rungs. Chooses the dominant contributing rung (ties prefer stronger
+/// witnesses: Own &gt; Community &gt; Vendor) and formats the hover breakdown.
 /// </summary>
 internal static class DesynthWitness
 {
@@ -395,21 +359,21 @@ internal static class DesynthWitness
       _ => "?",
     };
 
-  /// <summary>One hover line per rung that contributed - a mixed number says so.</summary>
+  /// <summary>One hover line naming every price source that contributed.</summary>
   internal static string Hover(long own, long community, long vendor)
   {
     var parts = new List<string>(3);
-    if (own > 0) parts.Add($"your own sales priced {own:N0} gil of it");
-    if (community > 0) parts.Add($"~DC sales priced {community:N0} gil");
-    if (vendor > 0) parts.Add($"the vendor floor priced {vendor:N0} gil");
+    if (own > 0) parts.Add($"your sales ({own:N0}g)");
+    if (community > 0) parts.Add($"DC sales (~{community:N0}g)");
+    if (vendor > 0) parts.Add($"vendor ({vendor:N0}g)");
     return parts.Count == 0
-      ? "No witness has priced these yields yet."
-      : char.ToUpperInvariant(parts[0][0]) + parts[0][1..] + (parts.Count > 1 ? "; " + string.Join("; ", parts.Skip(1)) : "") + ".";
+      ? "No price data for these materials yet."
+      : $"Priced from: {string.Join(", ", parts)}.";
   }
 }
 
 /// <summary>
-/// Joined row used by the Desynth Yields tab — yield + run start time.
+/// Joined row used by the Desynth Yields tab - yield + run start time.
 /// </summary>
 internal sealed class DesynthYieldRow
 {

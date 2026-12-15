@@ -6,35 +6,21 @@ using Dalamud.Bindings.ImGui;
 namespace Scrooge.Windows;
 
 /// <summary>
-/// THE SHARED GRAMMAR. The named helpers more than one tab speaks through - the
-/// source labels, the time-window cutoffs, the pager strip, the data-range
-/// disclaimer and the category-chain tooltips. A tab keeps its own state and its
-/// own draw; anything two tabs would otherwise each spell out lives here once.
+/// Shared Dashboard grammar across <see cref="GilWindow"/> tabs: time-window cutoffs,
+/// paging strip, data-range disclaimer, and category-chain tooltips.
 /// </summary>
 internal sealed partial class GilWindow
 {
-  private static string FormatSourceLabel(string source)
+  private static readonly string[] RangeLabels = ["7d", "30d", "90d", "All"];
+
+  /// <summary>Returns whole days covered by the shared 7d/30d/90d/All filter index (0 for All).</summary>
+  private static int RangeDays(int filterIndex) => filterIndex switch
   {
-    return source switch
-    {
-      "retainer_sale" => "Retainer Sale",
-      "vendor_sale" => "Vendor Sale",
-      "npc_purchase" => "NPC Purchase",
-      "npc_sale" => "NPC Sale",
-      "npc_buyback" => "NPC Buyback",
-      "mb_purchase" => "MB Purchase",
-      "teleport" => "Teleport",
-      "quest_reward" => "Quest Reward",
-      "duty_reward" => "Duty Reward",
-      "fate_reward" => "FATE Reward",
-      "repair" => "Repair",
-      "fc_chest" => "FC Chest",
-      "custom_delivery" => "Custom Delivery",
-      "wondrous_tails" => "Wondrous Tails",
-      "other" => "Other (untracked)",
-      _ => source,
-    };
-  }
+    0 => 7,
+    1 => 30,
+    2 => 90,
+    _ => 0,
+  };
 
   /// <summary>
   /// The dashboard's time combo, as the cutoff a query wants: "7 days" / "30 days"
@@ -45,9 +31,9 @@ internal sealed partial class GilWindow
   /// </summary>
   private static long? SinceFor(int filterIndex, long now) => filterIndex switch
   {
-    0 => now - 7 * 86400L,
-    1 => now - 30 * 86400L,
-    2 => now - 90 * 86400L,
+    0 => Durations.DaysAgo(now, 7),
+    1 => Durations.DaysAgo(now, 30),
+    2 => Durations.DaysAgo(now, 90),
     _ => null,
   };
 
@@ -57,8 +43,8 @@ internal sealed partial class GilWindow
   /// </summary>
   private static long SinceForDesynth(int filterIndex, long now) => filterIndex switch
   {
-    0 => now - 30 * 86400L,
-    1 => now - 90 * 86400L,
+    0 => Durations.DaysAgo(now, 30),
+    1 => Durations.DaysAgo(now, 90),
     _ => 0L,
   };
 
@@ -95,7 +81,7 @@ internal sealed partial class GilWindow
     if (!HasDataRangeDisclaimer(since, earliest)) return;
 
     var from = DateTimeOffset.FromUnixTimeSeconds(earliest!.Value).LocalDateTime;
-    var days = (int)((DateTimeOffset.UtcNow.ToUnixTimeSeconds() - earliest.Value) / 86400);
+    var days = Durations.WholeDays(Plugin.Clock.UnixSeconds() - earliest.Value);
     ImGui.TextDisabled($"Data only available from {from.ToString("d", System.Globalization.CultureInfo.CurrentCulture)} ({days} days)");
   }
 

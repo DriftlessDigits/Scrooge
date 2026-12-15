@@ -7,18 +7,11 @@ namespace Scrooge;
 /// THE STANCE THE HAND WAS HOLDING when a price was written, as one banked
 /// string (V45, decision_receipts.undercut_posture).
 ///
-/// <para>The 4.0 scoreboard's undercut report card is the consumer, and its
-/// question is a revealed-value question: "in reality, you base decisions on
-/// value x". It cannot be asked of a corpus that records only outcomes. Two
-/// receipts with the same decided_price and the same queue_position are the same
-/// row today whether one ran with UndercutSelf on and a 50% climb cap armed and
-/// the other ran with neither - so the pegs those decisions were actually made
-/// under have to ride ON the decision.</para>
+/// <para>Feeds post-hoc undercut analysis: receipts carrying the same <c>decided_price</c>
+/// and <c>queue_position</c> may have run under different undercut settings, so the
+/// posture travels alongside each decision.</para>
 ///
-/// <para><b>Capture only.</b> Nothing in the plugin reads this back; it is
-/// written and left alone, exactly like the other write-only corpus columns.
-/// This class exists so the corpus is whole the day 4.0 opens rather than
-/// starting from the day someone remembers.</para>
+/// <para><b>Capture only.</b> Write-only corpus column; nothing in the plugin reads it back.</para>
 ///
 /// <para><b>The grammar is the contract.</b> Semicolon-separated
 /// <c>key=value</c> pairs, fixed key order, invariant-culture numbers,
@@ -39,11 +32,8 @@ internal static class UndercutPosture
   internal const string AmountKey = "amt";
   internal const string SelfKey = "self";
   /// <summary>
-  /// RETIRED KEY (3.1 sweep) - the crasher-guard's threshold, banked while the
-  /// knob existed. Rows written before the sweep carry it (append-only corpus
-  /// contract: their meaning shifted skip-&gt;warn on 2026-08-21 and the 4.0
-  /// report card has to know which era a row is from); new rows omit the pair -
-  /// a stance can't move on a knob that no longer exists.
+  /// Retired key (<c>maxcut</c>) no longer emitted on new posture strings; kept
+  /// documented because historical append-only rows retain it.
   /// </summary>
   internal const string MaxCutKey = "maxcut";
   internal const string IncreaseCapKey = "inccap";
@@ -51,8 +41,7 @@ internal static class UndercutPosture
   internal const string CeilingKey = "ceil";
 
   /// <summary>
-  /// The posture as it will be banked. Every peg the undercut report card was
-  /// ruled over is here, plus the write style and step that spend them.
+  /// The posture as banked, covering every undercut knob along with the write style and step.
   ///
   /// <para><paramref name="increaseCapEnabled"/> and
   /// <paramref name="maxIncreasePct"/> are BOTH written, because they are two

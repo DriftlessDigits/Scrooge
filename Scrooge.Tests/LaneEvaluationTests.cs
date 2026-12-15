@@ -22,11 +22,11 @@ public class LaneEvaluationTests
 
     var answer = LaneEvaluation.Evaluate(tape, board, itemIsHq: false, hqPricing: false,
       L.Cfg(), L.Now, null, null, currentPrice: null);
-    var (seg, lane, d) = Scrooge.Tests.Tape.Price(tape, false, board);
+    var (window, lane, d) = Scrooge.Tests.Tape.Price(tape, false, board);
 
     Assert.Equal(d.Outcome, answer.Decision.Outcome);
     Assert.Equal(d.Anchor, answer.Decision.Anchor);
-    Assert.Equal(seg.SegmentCount, answer.Segment.SegmentCount);
+    Assert.Equal(window.Count, answer.Window.Count);
     Assert.Equal(lane.Median, answer.Lane!.Median);
   }
 
@@ -61,12 +61,12 @@ public class LaneEvaluationTests
   }
 
   [Fact]
-  public void FallbackVelocity_FiresOnlyWithoutALocalSegment()
+  public void FallbackVelocity_FiresOnlyWithoutALocalWindow()
   {
     var calls = 0;
     double? Probe() { calls++; return 9.55; }
 
-    // Local lane: the segment reports the pace; the fallback stays dark
+    // Local lane: the window reports the pace; the fallback stays dark
     // (Sarcenet: a dump spikes the rate while cratering the price).
     var local = LaneEvaluation.Evaluate(Tape(false, (1_000, 1), (1_050, 2), (980, 3)),
       L.Board(900), false, false, L.Cfg(), L.Now, null, Probe, null);
@@ -149,6 +149,69 @@ public class LaneEvaluationTests
     var d = LanePricing.Decide(new List<LaneListing>(), L.Lane(1_214, 1), null, L.Cfg());
     Assert.Equal(LaneOutcome.HeldThinHistory, d.Outcome);
     Assert.Null(LaneEvaluation.HonestRelist(d, Floor(75)));
+  }
+
+  [Fact]
+  public void EvaluateBanked_WithHqPricingOff_MatchesLiveCombinedQueueAndNqTape()
+  {
+    var clock = FakeClock.AtUnix(L.Now);
+    // NQ tape speaks (3 sales at 500), HQ tape empty; NQ seller at 480, HQ seller at 900.
+    // With HqPricing = false on an HQ item, live prices off the NQ tape and combined
+    // queue (anchor = 480, Undercut), instead of holding or skipping NQ rows.
+    var salesRaw = new[]
+    {
+      new SaleHistorySchema.BankedSale(500, 1, IsHq: false, L.Now - 86400, "Buyer1"),
+      new SaleHistorySchema.BankedSale(510, 1, IsHq: false, L.Now - 2 * 86400, "Buyer2"),
+      new SaleHistorySchema.BankedSale(490, 1, IsHq: false, L.Now - 3 * 86400, "Buyer3"),
+    };
+    var snapshot = new[]
+    {
+      new MarketEvents.BoardListing("NqSeller", 1, IsHq: false, UnitPrice: 480, IsOwn: false),
+      new MarketEvents.BoardListing("HqSeller", 1, IsHq: true, UnitPrice: 900, IsOwn: false),
+    };
+
+    var liveParity = LaneEvaluation.Evaluate(
+      salesRaw.Select(r => new LaneSale(r.UnitPrice, r.SaleTime, r.IsHq)).ToList(),
+      snapshot.Select(l => new LaneListing(l.UnitPrice, l.IsOwn, l.IsHq)).ToList(),
+      itemIsHq: true, hqPricing: false, L.Cfg(), L.Now, null, null, currentPrice: null);
+
+    var banked = LaneEvaluation.EvaluateBanked(
+      clock, salesRaw, snapshot, isHq: true, hqPricing: false, L.Cfg(),
+      communityProvider: null, fallbackVelocityProvider: null, currentAsk: null);
+
+    Assert.Equal(liveParity.Decision.Outcome, banked.Decision.Outcome);
+    Assert.Equal(480, banked.Decision.Anchor);
+    Assert.Equal(liveParity.Decision.Anchor, banked.Decision.Anchor);
+    Assert.Equal(liveParity.Decision.Census, banked.Decision.Census);
+  }
+
+  [Fact]
+  public void OneGilAnchor_HasIdenticalAskAndFloorLegality_AcrossRouterAndLiveWrite()
+  {
+    var tape = Tape(false, (1, 1), (1, 2), (1, 3));
+    var answer = LaneEvaluation.Evaluate(tape, L.Board(1), itemIsHq: false, hqPricing: false,
+      L.Cfg(), L.Now, null, null, currentPrice: null);
+    var decision = answer.Decision;
+
+    Assert.Equal(LaneOutcome.Undercut, decision.Outcome);
+    Assert.Equal(1L, decision.Anchor);
+    Assert.True(decision.AnchorIsListing);
+
+    var fixedOne = new UndercutStyle(UndercutMode.FixedAmount, Amount: 1, HumanizedMaxPinch: 3);
+    int LiveUndercut(int listing, bool cross)
+      => UndercutWrite.Apply(listing, isOwnListing: false, cross, fixedOne, new FakeDice());
+
+    Assert.Equal(1L, LaneEvaluation.HonestAsk(decision));
+    Assert.Equal(1, LiveUndercut(1, decision.CrossQualityCapped));
+    Assert.Equal(1L, LanePricing.StrictlyUnder(1, 1));
+
+    Assert.Null(LaneEvaluation.HonestRelist(decision, Floor(75)));
+    Assert.Equal(new AnchorVerdict(AnchorOutcome.BelowFloor, 1),
+      LaneEvaluation.WriteAnchor(decision, LiveUndercut, () => Floor(75)));
+
+    Assert.Equal(1L, LaneEvaluation.HonestRelist(decision, Floor(0)));
+    Assert.Equal(new AnchorVerdict(AnchorOutcome.Written, 1),
+      LaneEvaluation.WriteAnchor(decision, LiveUndercut, () => Floor(0)));
   }
 
   /// <summary>The effective floor a preview asks with - the player's own minimum,

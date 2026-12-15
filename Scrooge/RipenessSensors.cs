@@ -3,15 +3,9 @@
 namespace Scrooge;
 
 /// <summary>
-/// Pure core for the Ledger's ripeness line (v3.x stretch: SENSORS, not gates).
-/// Reports how stale the reads are - the age of the last full pinch scan and of
-/// recon's last banked decision - so the player can judge whether the Ledger is
-/// speaking from a fresh board or last night's. The since-scan market-events tally
-/// this class used to compose died 08-22: it only ever counted what our own looks
-/// wrote, so it reported Scrooge's own observation as movement in the world.
-/// Deliberately no thresholds and no colors: cadence GATES are 4.0 work, tuned
-/// from receipts, not guessed here (the fence lesson - a number nobody measured
-/// reads like a rule).
+/// Pure core for the Ledger's ripeness line. Reports how old the last full pinch board
+/// scan and recon's last banked decision are so the player can tell whether prices reflect
+/// a fresh board or an older pass. Deliberately exposes no thresholds or color gates.
 /// </summary>
 internal static class RipenessSensors
 {
@@ -22,24 +16,12 @@ internal static class RipenessSensors
   /// </summary>
   internal static string AgeText(long seconds) => Durations.Elapsed(seconds);
   /// <summary>
-  /// THE HEADER'S TWO CLOCKS (ruled 08-21, pen 6). What the pinch last read, and what
-  /// recon last banked - the two reads every verdict on the board is scored against.
+  /// Formats the header's two age clocks: the last full pinch board scan and recon's
+  /// last banked decision.
   ///
-  /// <para><b>The events count is gone from here.</b> It was a market_events tally
-  /// counted since the last scan, and market_events are only written when one of our
-  /// own runs LOOKS - so the header was reporting Scrooge's own observation back at
-  /// the player as if the market had moved under him. A number that only grows when
-  /// we look is not news about the world.</para>
-  ///
-  /// <para>Each clock says "never" plainly rather than dating itself to the epoch: a
-  /// fresh install has no reads, and a zero-age board is a different claim.</para>
-  ///
-  /// <para><b>THE TWINS COLLAPSE WHEN THEY READ THE SAME</b> (ruled 08-22). A pinch
-  /// and the recon that follows it inside one Round land minutes apart, so both clocks
-  /// render the identical age string and the header spends two clauses saying one fact.
-  /// The test is the RENDERED string, not a tolerance: no threshold is invented here,
-  /// and the collapse can only ever hide a difference the reader could not have seen
-  /// anyway.</para>
+  /// <para>Prints "no board scan yet" / "no bag scan yet" instead of an epoch age
+  /// when unrecorded, and collapses both clocks into one clause when their rendered
+  /// age strings match so the header does not repeat the same age twice.</para>
   /// </summary>
   /// <param name="lastScanAt">Unix seconds of the last full board read, 0 for never.</param>
   /// <param name="now">Unix seconds, now.</param>
@@ -53,10 +35,10 @@ internal static class RipenessSensors
 
     if (boardAge is not null && reconAge is not null
         && string.Equals(boardAge, reconAge, StringComparison.Ordinal))
-      return $"board and recon both read {boardAge} old, {items}";
+      return $"board and bag scan both read {boardAge} old, {items}";
 
     var board = boardAge is not null ? $"board read {boardAge} old" : "no board scan yet";
-    var recon = reconAge is not null ? $"recon {reconAge} old on {items}" : "no recon read yet";
+    var recon = reconAge is not null ? $"bag scan {reconAge} old on {items}" : "no bag scan yet";
     return $"{board}; {recon}";
   }
 }

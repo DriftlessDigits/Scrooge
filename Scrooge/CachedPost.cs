@@ -12,31 +12,18 @@ internal enum CachedPostRoute
 }
 
 /// <summary>
-/// ONE item's answer to "does the act leg pay the four seconds again?".
-///
-/// <para><see cref="Reason"/> is not decoration. Every FullChain verdict here is a
-/// REFUSAL to spend a banked answer, and the refusals are exactly the receipts that
-/// will eventually tune <c>ReconFreshHours</c> - "how often did the round re-read
-/// something recon had already priced, and why". A route with no reason would make
-/// that question unanswerable from the run log.</para>
+/// Per-item cached-post routing plan deciding whether the bell listing leg can reuse a
+/// banked recon decision or must query the full market board chain.
 /// </summary>
-/// <para><see cref="ItemId"/> and <see cref="IsHq"/> are the plan's OWN identity, not
-/// a convenience: the plan is composed at enqueue time against a bag slot and spent
-/// later against whatever the sell panel actually opened on. Those are the same item
-/// almost always, and the almost is the problem - the slot guard upstream compares
-/// item ids only, so an NQ plan meeting an HQ panel would post the NQ price on the HQ
-/// item with no board read to catch it. The plan carries what it was built for so the
-/// post can refuse to be spent on anything else.</para>
-/// <para><see cref="ReceiptId"/> rides along for the TRUE-UP (unit 4). A cached post
-/// writes no receipt of its own - the spine did not run - so the only receipt
-/// describing this listing is the one recon wrote, and its decided_price still holds
-/// recon's anchor rather than the gil that actually got posted. Carrying the id on the
-/// plan is what lets the ordinary true-up at the end of the pricing pass correct a
-/// receipt written hours earlier, with no second code path to keep in step (see
-/// <see cref="CachedPostTrueUp"/>).</para>
-/// <para>A lane median rode beside it from V40 until the doctrine sweep
-/// (2026-08-15): the true-up used to recompute position_in_lane, and that ratio's
-/// writer is retired. The id is all the ending needs now.</para>
+/// <remarks>
+/// <para><see cref="Reason"/> records every refusal to spend a cached answer so the run log
+/// explains why an item re-queried the board.</para>
+/// <para><see cref="ItemId"/> and <see cref="IsHq"/> preserve the exact planned variant
+/// because upstream slot checks compare item IDs only and must not apply an NQ plan to
+/// an HQ sell panel.</para>
+/// <para><see cref="ReceiptId"/> links the recon receipt for post-time true-up of
+/// <c>decided_price</c> via <see cref="CachedPostTrueUp"/>.</para>
+/// </remarks>
 internal readonly record struct CachedPostPlan(
   CachedPostRoute Route, uint ItemId, bool IsHq, long Price, long BankedAt, string Reason,
   long? ReceiptId = null)
@@ -62,56 +49,22 @@ internal readonly record struct CachedPostPlan(
 }
 
 /// <summary>
-/// THE CHEAP GUARD, resolved against the config as it stands RIGHT NOW. One number
-/// since the one floor law (2026-08-21): the minimum and the mode floor are one rule
-/// with one answer, and this door asks it exactly the way the pinch does.
-///
-/// <para>It is arithmetic, not a fetch, which is the whole reason it is
-/// re-asked at post time instead of trusted from the recon pass. The config can
-/// have changed between the Look and the Act - the player raises his minimum
-/// listing price between the recon stage and the list stage of the same round, and
-/// every banked price under the new floor is suddenly a price he has said he does
-/// not want posted. Recon's own guard verdict was honest when it was made; it was
-/// made against a different rule. Re-running a comparison costs nothing and is the
-/// difference between "the cache is a saved server round trip" and "the cache is a
-/// way to post prices the current settings forbid".</para>
-///
-/// <para>Floor arrives pre-resolved (the mode switch and the vendor-price lookup
-/// are the game's business) so this file stays Dalamud-free. Zero means "no floor",
-/// matching the pipeline's own convention.</para>
+/// Pre-resolved effective price floor checked at post time against current settings.
+/// Re-evaluating the floor prevents stale recon decisions from posting prices below a
+/// newly raised minimum listing price. Zero means no floor; kept Dalamud-free.
 /// </summary>
 internal readonly record struct PostGuards(long EffectiveFloor);
 
 /// <summary>
-/// THE FORK (Rounds unit 3): the list stage's per-item choice between spending a
-/// banked decision and paying the board again.
+/// Pure gate deciding whether a bell item reuses a banked recon decision or pays the full
+/// Compare Prices board-read chain.
 ///
-/// <para><b>The freshness question is asked with unit 2's predicate, verbatim.</b>
-/// <see cref="ReconFreshness"/> owns it for recon's work set and it owns it here,
-/// because the ruling was that these are one rule at two doors - "fresh enough to
-/// skip re-reading" and "fresh enough to act on" are the same sentence. A second
-/// implementation of that sentence would eventually disagree with the first, and
-/// the two ways it could disagree are both bad: re-reading an item we were about to
-/// post from cache anyway, or posting from a row recon had just declared too old to
-/// walk past.</para>
+/// <para><b>Unified freshness rule.</b> Uses <see cref="ReconFreshness"/> verbatim so
+/// recon's scan skip rule and the bell's post-from-cache rule share one cutoff.</para>
 ///
-/// <para><b>Every ambiguity resolves toward the chain.</b> No row, a stale row, a
-/// row recon banked with no price, a price the current guards refuse - all of them
-/// pay the full ComparePrice chain, which is exactly what the plugin did before this
-/// unit existed. The failure mode of this gate is therefore "the round is as slow as
-/// it used to be", never "the round posted something blind". That matters most on
-/// the path nobody plans for: a Round resumed days after its Look half, where every
-/// row falls out of the window at once and the act leg quietly goes back to reading
-/// real boards.</para>
-///
-/// <para><b>A null-price row is a decision, and it still pays the chain.</b> Recon
-/// banks null for two different verdicts - the spine held on thin history, and the
-/// guards rejected the price it built - and neither leaves a number anyone could
-/// post. Reading such a row and holding the item would be defensible, but it would
-/// bank a hold made minutes ago against a board nobody has looked at since, on the
-/// one leg of the round that is standing at the panel with the item in hand and can
-/// simply ask. So the row's existence buys recon a skip, not the act leg a
-/// shortcut.</para>
+/// <para><b>Fail-safe to full chain.</b> Missing rows, stale rows, held rows with null
+/// prices, and prices below the current floor all fall back to the full Compare Prices
+/// chain so a cached post never posts blind.</para>
 /// </summary>
 internal static class CachedPostGate
 {
@@ -125,11 +78,9 @@ internal static class CachedPostGate
       return CachedPostPlan.Chain("the banked decision is stale");
 
     if (banked.DecidedPrice is not long price || price <= 0)
-      return CachedPostPlan.Chain("recon banked a hold, not a price");
+      return CachedPostPlan.Chain("bag scan banked a hold, not a price");
 
-    // THE ONE FLOOR LAW at the cache's door (ruled 2026-08-21). The guards arrive
-    // pre-resolved so this file stays Dalamud-free; the max() is the whole rule, and
-    // a banked price that fails it is a price today's settings forbid.
+    // Pre-resolved effective floor (max of minimum and mode floor); reject banked prices below it.
     if (guards.EffectiveFloor > 0 && price < guards.EffectiveFloor)
       return CachedPostPlan.Chain("the banked price is under today's floor");
 
@@ -140,49 +91,12 @@ internal static class CachedPostGate
 }
 
 /// <summary>
-/// THE RECEIPT TRUE-UP FOR CACHED POSTS (ruled 2026-08-10), and an honest account of
-/// what it is worth.
+/// Adopts the recon receipt id for post-time true-up when a cached post actually lists.
 ///
-/// <para><b>The bug it closes.</b> decided_price's spec is "the ABSOLUTE gil the
-/// decision wrote" (V26). A receipt is inserted at DECISION time, when only the
-/// anchor is known, so every pricing pass ends by correcting it with the gil that
-/// actually got posted - the Golden Silk receipt banked 195 while the market got 190.
-/// A cached post skipped that ending entirely: the receipt it lists against was
-/// written during recon, recon posted nothing, and so the row kept recon's anchor
-/// while a real listing stood at a different number. The lie is small and permanent,
-/// and it is exactly the fossilised-measurement shape - a number that reads like a
-/// measurement six months later because nothing on the row says it was never trued
-/// up.</para>
-///
-/// <para><b>What it touches, said plainly - CORRECTED 2026-08-15.</b> This paragraph
-/// used to claim "the queue-coordinate grading spine does not consume decided_price",
-/// and that was false when it was written. Two kinds of surface read the column. The
-/// READER surfaces - the On Market tab, the receipt trail in the detail pane, any
-/// later analysis that takes decided_price at its word - are the obvious ones, and a
-/// reader that quietly disagrees with the market by 5 gil is a reader nobody can check
-/// anything against. But <see cref="ReceiptGrading"/> reads it too, today: every pass
-/// gates on a receipt HAVING a decided_price - the interim one compares settle prices
-/// against it, the chain verdict compares the SUCCESSOR's decided_price against it, and
-/// the margin measurement subtracts it from the tape. So the true-up also changes what
-/// the grader sees - and that is correct,
-/// not a side effect to apologise for. decided_price's spec is the ABSOLUTE gil the
-/// decision wrote (V26); until this ran, a cached post's receipt was not carrying that,
-/// and a grade against a price nobody ever posted is a grade of nothing.</para>
-///
-/// <para><b>One call site, not two.</b> The correction is the SAME call the classic
-/// chain already makes at the end of the pass - it needs a receipt id on the item in
-/// hand, and it does not care where that id came from. So a cached post ADOPTS recon's
-/// receipt id onto the item and the existing ending fires unchanged. A second true-up
-/// path would be a second thing to keep in step with a rule that has already changed
-/// twice (S13 added the retainer half; the doctrine sweep took the lane median back
-/// out).</para>
-///
-/// <para><b>A refused cached post adopts NOTHING.</b> The refusal - the plan meeting a
-/// panel it was not built for - posts no listing, so there is no applied price for a
-/// correction to be made from. It is refused here rather than only downstream because
-/// "did we post this" is a fact this file already knows, and the ending's own guard (a
-/// held result contributes no listing value) should be the second door, not the
-/// first.</para>
+/// <para>Receipts record the anchor at decision time and are finalized with the applied ask
+/// at post time. Because both UI readers and <see cref="ReceiptGrading"/> consume
+/// <c>decided_price</c>, a cached post reuses the standard true-up path by adopting recon's
+/// receipt id - unless the plan was refused at the panel, in which case nothing posted.</para>
 /// </summary>
 internal static class CachedPostTrueUp
 {
@@ -197,12 +111,8 @@ internal static class CachedPostTrueUp
 }
 
 /// <summary>
-/// What a post-time board read amounts to, as far as the veto cares.
-///
-/// <para>Two facts, because the Q3 arithmetic only ever needed two: whether the
-/// read is the WHOLE board (the x-of-y question - a page-1 packet is not a board),
-/// and what the cheapest foreign row asks (the front of the line, the only number a
-/// partial read can honestly be compared on).</para>
+/// Summary of an incidental post-time board read used for cached-post veto arbitration:
+/// completeness and cheapest foreign ask.
 /// </summary>
 internal readonly record struct FreshBoardRead(bool Complete, long? FrontOfLine);
 
@@ -221,51 +131,17 @@ internal enum VetoVerdict
 }
 
 /// <summary>
-/// THE PANEL VETO (Q3 arithmetic, ruled 2026-08-10) - and, today, a seam with
-/// nothing behind it.
+/// Arbitrates whether fresh incidental board data should override a cached post decision.
 ///
-/// <para><b>Why it is built anyway.</b> Verified in game 2026-08-10: opening the
-/// RetainerSell panel WITHOUT pressing Compare Prices produces zero market-board
-/// traffic - no orphan offerings drop, no history packet. Only Compare Prices
-/// fetches the board, and the cached post's entire value is not pressing it. So the
-/// provider returns null on every item and case 3 is the only branch that runs. The
-/// arbitration exists because the OTHER two cases are the ones that are dangerous to
-/// invent later under pressure, and because the day a fresh source does appear
-/// (a passive packet, a community read, a second retainer's incidental board) the
-/// question "what do we do with it" must already have an answer that was reasoned
-/// about rather than guessed at the keyboard.</para>
+/// <para>Opening RetainerSell without Compare Prices produces no market-board packets, so
+/// the live provider currently returns null and Case 3 runs. The arbitration seam exists
+/// so any future passive/community provider follows defined rules, though
+/// <see cref="FreshBoardRead"/> intentionally carries no listing rows yet - connecting a
+/// real provider requires wiring the listings hand-off in the same change.</para>
 ///
-/// <para><b>THE SEAM IS HALF-BUILT: verdicts exist, the data hand-off does not
-/// (ruled 2026-08-12: stays this way until a real provider matters).</b>
-/// <see cref="FreshBoardRead"/> deliberately carries two facts - completeness and
-/// front-of-line - and no listings. So cases 1 and 2 can RULE "re-run the spine on
-/// the fresh data" but cannot HAND the spine that data: a provider wired up today
-/// would send the spine to price against an empty board, confidently and silently
-/// wrong. Wiring a provider therefore requires building the listings hand-off in
-/// the same change - do not connect one without the other.</para>
-///
-/// <para><b>Case 1 - a fresh COMPLETE board: re-run the spine, always, cache
-/// ignored.</b> No threshold guards this and none should. The recalculation is
-/// microseconds against evidence that is strictly better than the banked evidence;
-/// a threshold in front of a free recalculation is ceremony that can only ever
-/// produce a worse answer.</para>
-///
-/// <para><b>Case 2 - a fresh PARTIAL read: the threshold arbitrates.</b> This is
-/// the only place a knob belongs, and it exists because the comparison is genuinely
-/// between two flawed readings: a complete-but-banked board and a fresh-but-censored
-/// one. A page-1 packet knows the front of the line and nothing about depth, walls,
-/// or foreign spread - the very context the spine prices on. So the front of the
-/// line is all it may vote with: if it disagrees with the banked anchor by more than
-/// the caller's tolerance, the market has moved under us and being fresh beats being
-/// complete; inside the band, the complete board wins and the banked price
-/// posts.</para>
-///
-/// <para><b>Case 3 - nothing fresh: post cached.</b> The gate already established
-/// the row is inside the freshness window; there is nothing here to arbitrate.</para>
-///
-/// <para>Pure and Dalamud-free; the provider is a func so the arbitration can be
-/// exercised against a fake source in the tests, which is the only way any of the
-/// unreachable branches get proven at all.</para>
+/// <para><b>Rules:</b> (1) a fresh complete board always triggers re-pricing; (2) a fresh
+/// partial read overrides only when the front-of-line ask diverges beyond the configured
+/// tolerance; (3) no fresh data keeps the cached price. Pure and Dalamud-free.</para>
 /// </summary>
 internal static class CachedPostVeto
 {
@@ -311,14 +187,8 @@ internal static class CachedPostVeto
 }
 
 /// <summary>
-/// PROVENANCE, said out loud. A cached post must never dress as a fresh board read.
-///
-/// <para>The run log is the round's transcript and it is read later, cold, to answer
-/// "why is this listed at that". A line reading like every other listing line would
-/// make a decision taken hours ago at a board nobody has seen since indistinguishable
-/// from one taken against a board read seconds earlier - which is the same
-/// fossilised-measurement failure the receipts already paid for once. So the line
-/// carries the age, in the same house grammar every other outcome uses.</para>
+/// Formats cached-post run-log entries with the age of the underlying recon decision so
+/// cached posts remain distinguishable from fresh market-board reads.
 /// </summary>
 internal static class CachedPostNote
 {

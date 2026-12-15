@@ -10,8 +10,8 @@ namespace Scrooge;
 ///
 /// <para>Its whole job is to stop a BLINK from killing a stage. A precondition read
 /// false for a handful of frames at a stage boundary is not a world the player needs
-/// to fix - it is the previous stage still putting its toys away (see
-/// <see cref="TransientGrace"/> for both 07-26 incidents). So the refusal path now
+/// to fix - it is the previous stage still finishing UI cleanup (see
+/// <see cref="TransientGrace"/>). So the refusal path now
 /// goes through here: keep asking, and only say it out loud if the gap is still
 /// there when the window closes.</para>
 ///
@@ -22,8 +22,7 @@ namespace Scrooge;
 ///
 /// <para>ONE hold at a time. Two stages cannot both be mid-fire (the busy gates see
 /// to that), and stacking waiters would mean two continuations racing one sensor. A
-/// second request is refused and the caller takes its own refusal path, exactly as it
-/// did before this file existed.</para>
+/// second request is refused and the caller takes its own immediate refusal path.</para>
 /// </summary>
 internal static class SpineGrace
 {
@@ -61,7 +60,7 @@ internal static class SpineGrace
     Svc.Log.Debug($"[Spine] {what} read blocked - holding {graceMs}ms before believing it.");
 
     _window = new TransientGrace(graceMs);
-    _window.Observe(false, Environment.TickCount64);
+    _window.Observe(false, Plugin.Clock.NowMs);
     _met = met;
     _onReturned = onReturned;
     _onExpired = onExpired;
@@ -84,7 +83,7 @@ internal static class SpineGrace
       return;
     }
 
-    switch (_window?.Observe(met, Environment.TickCount64) ?? GraceVerdict.Expired)
+    switch (_window?.Observe(met, Plugin.Clock.NowMs) ?? GraceVerdict.Expired)
     {
       case GraceVerdict.Met:
         Finish(expired: false)?.Invoke();

@@ -4,39 +4,18 @@ using System.Collections.Generic;
 namespace Scrooge;
 
 /// <summary>
-/// THE LIST SCORE'S EVIDENCE, ACROSS A RELOAD (07-26).
+/// Persists Universalis DC-scope sale history across restarts so <c>CommunityMedian</c>,
+/// <c>CommunitySampleCount</c>, and <see cref="LanePricing.BuildLane"/> retain community
+/// evidence immediately on cold start instead of forfeiting items while lazy fetches refill.
 ///
-/// <para><b>The hole.</b> <see cref="UniversalisHistory"/> was memory-only by
-/// design ("a within-session rescue doesn't need to survive restarts"). It does:
-/// the DC-scope settled sales are what <c>CommunityMedian</c> /
-/// <c>CommunitySampleCount</c> are derived from, and those two are the whole of
-/// the LIST score's community case. A reload emptied the cache, so every ledger
-/// row whose list verdict rested on "the DC pays ~11-30k" lost its evidence and
-/// re-routed to Melt BY FORFEIT until the lazy fetches trickled back - five rows
-/// sat at a ~2k melt verdict for ten minutes on Drift's live run.</para>
+/// <para>Raw sales are stored rather than derived medians because both the router and
+/// recency-weighted lane pricing consume them directly. <c>fetched_at</c> and
+/// <c>last_upload_at</c> are persisted verbatim so TTL and trust checks remain identical
+/// across restarts. Scoped by DC name so alts on different data centers remain isolated.</para>
 ///
-/// <para><b>The fill.</b> The V27 pattern, one table over: the fetch write-throughs
-/// here, a cold start reads back through, and TryGet's contract does not change by
-/// one line. The RAW sales are banked rather than the median, because the median is
-/// only one of the two things the cache feeds - the community LANE
-/// (<see cref="LanePricing.BuildLane"/>) reads timestamps and half-life-weights
-/// them. Banking the derived number would have restored the router and left the
-/// lane still forfeiting, and two representations of one fetch is exactly the dual
-/// state we don't build.</para>
-///
-/// <para><b>No new freshness policy.</b> <c>fetched_at</c> and
-/// <c>last_upload_at</c> are persisted verbatim, so the TTL and the trust window
-/// are evaluated after a restart against the same instants they were evaluated
-/// against before it. This table makes yesterday's answer survive; it never makes
-/// it fresher than it was.</para>
-///
-/// <para>Scoped by DC name because the cache is: an alt on another data center
-/// gets its own rows rather than poisoning the ones it isn't asking about
-/// (<c>EnsureScope</c>'s in-memory rule, written down in SQL).</para>
-///
-/// <para>Dalamud-free so the seam is linked-source testable (the
-/// MeltYieldPrices / SaleHistorySchema model): this owns the DDL, the round-trip
-/// and the evidence derivation; the shell owns only the fetch.</para>
+/// <para>Dalamud-free and linked into <c>Scrooge.Tests</c>; this class owns DDL, storage
+/// round-trips, and community evidence calculation while <see cref="UniversalisHistory"/>
+/// owns fetching and caching.</para>
 /// </summary>
 internal static class CommunityHistorySchema
 {

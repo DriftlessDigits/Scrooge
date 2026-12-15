@@ -121,74 +121,58 @@ public class OnMarketTests
   [Fact]
   public void QueueStory_SpeaksTheCrasherSpanAndTheLine()
   {
-    // Drift, 08-02: "I do want to know what the crashers were." The 16-crasher
-    // receipt that provoked it was a board bug - and only the PRICES could have
-    // said so at a glance.
     var r = R(queuePos: 16, crashFloor: 795, crashCeil: 999,
       cluster: 24, lineFloor: 1000, lineCeil: 1500);
-    Assert.Equal("stepped over 16 at 795-999 - the line: 24 at 1,000-1,500",
+    Assert.Equal("Skipped 16 low balls (795-999) · Undercut 24 sellers (1,000-1,500)",
       OnMarket.QueueStory(r));
   }
 
   [Fact]
   public void QueueStory_ALoneLowballIsNamedAsOne()
   {
-    var r = R(queuePos: 1, crashFloor: 200, crashCeil: 200,
-      cluster: 4, lineFloor: 1200, lineCeil: 1222);
-    Assert.Equal("stepped over a lone lowball at 200 - nobody near it - the line: 4 at 1,200-1,222",
+    var r = R(queuePos: 1, crashFloor: 185, crashCeil: 185,
+      cluster: 2, lineFloor: 5000, lineCeil: 5000);
+    Assert.Equal("Skipped 1 low ball (185) · Undercut 2 sellers (5,000)",
       OnMarket.QueueStory(r));
   }
 
   [Fact]
   public void QueueStory_ALoneLowballAndALoneCompetitor_AreDifferentStories()
   {
-    // The two loners shared a sentence shape in one visual slot (08-03), and
-    // they are opposite acts: one row we refused to price against, one row we
-    // priced under. The words have to disagree, because the reader's next move
-    // does.
+    // The two single-row cases are opposite acts: one row we stepped over, one
+    // row we undercut. The words stay distinct and drop retired jargon.
     var lowball = OnMarket.QueueStory(R(queuePos: 1, crashFloor: 750, crashCeil: 750))!;
     var competitor = OnMarket.QueueStory(R(queuePos: 0, cluster: 1, lineFloor: 750, lineCeil: 750))!;
 
-    Assert.Equal("stepped over a lone lowball at 750 - nobody near it", lowball);
-    Assert.Equal("undercut the lone competitor at 750 - alone, but not nonsense", competitor);
-    // Same price, same "one row, no company" - and no shared verb to confuse them.
-    Assert.DoesNotContain("stepped over", competitor);
-    Assert.DoesNotContain("undercut", lowball);
+    Assert.Equal("Skipped 1 low ball (750)", lowball);
+    Assert.Equal("Undercut cheapest seller (750)", competitor);
+    Assert.DoesNotContain("Skipped", competitor);
+    Assert.DoesNotContain("Undercut", lowball);
+    Assert.DoesNotContain("nobody near it", lowball);
+    Assert.DoesNotContain("alone, but not nonsense", competitor);
   }
 
   [Fact]
   public void QueueStory_FrontOfTheQueueStillNamesItsLine()
   {
-    // Pos 0 with a cluster: nothing stepped, but the line we undercut is still
+    // Pos 0 with a cluster: nothing skipped, but the sellers we undercut are still
     // the row's context.
     var r = R(queuePos: 0, cluster: 12, lineFloor: 2871, lineCeil: 3000);
-    Assert.Equal("the line: 12 at 2,871-3,000", OnMarket.QueueStory(r));
+    Assert.Equal("Undercut 12 sellers (2,871-3,000)", OnMarket.QueueStory(r));
 
     var loner = R(queuePos: 0, cluster: 1, lineFloor: 5000, lineCeil: 5000);
-    Assert.Equal("undercut the lone competitor at 5,000 - alone, but not nonsense",
+    Assert.Equal("Undercut cheapest seller (5,000)",
       OnMarket.QueueStory(loner));
   }
 
   [Fact]
-  public void QueueStory_NamesTheCrowdThatWonTheOutnumberingTest()
+  public void QueueStory_OmitsRetiredCrowdOutnumberingProse()
   {
-    // The Golden Silk misread (Drift, 08-03): the cell said "stepped over 4 - the
-    // line: 3" while the crowd that actually convicted the pack was twenty deep.
-    // The cluster is not the count the test read; the crowd is.
     var r = R(queuePos: 4, crashFloor: 1, crashCeil: 60, crowd: 20,
       cluster: 3, lineFloor: 1200, lineCeil: 1222);
-    Assert.Equal("stepped over 4 at 1-60, outnumbered by the 20 behind them - the line: 3 at 1,200-1,222",
-      OnMarket.QueueStory(r));
-  }
-
-  [Fact]
-  public void QueueStory_NoCrowdBankedSaysNothingAboutOne()
-  {
-    // Pre-V37 receipts, and every lone-crazy step (which convicts on aloneness,
-    // not on a headcount). A missing crowd is silence, never a zero.
-    var r = R(queuePos: 2, crashFloor: 500, crashCeil: 600, cluster: 3,
-      lineFloor: 900, lineCeil: 950);
-    Assert.DoesNotContain("outnumbered", OnMarket.QueueStory(r));
+    var story = OnMarket.QueueStory(r);
+    Assert.Equal("Skipped 4 low balls (1-60) · Undercut 3 sellers (1,200-1,222)", story);
+    Assert.DoesNotContain("outnumbered", story);
   }
 
   [Fact]
@@ -204,7 +188,7 @@ public class OnMarketTests
   {
     var r = R(queuePos: 2, crashFloor: 500, crashCeil: 500,
       cluster: 3, lineFloor: 900, lineCeil: 950);
-    Assert.Equal("stepped over 2 at 500 - the line: 3 at 900-950",
+    Assert.Equal("Skipped 2 low balls (500) · Undercut 3 sellers (900-950)",
       OnMarket.QueueStory(r));
   }
 
@@ -223,7 +207,7 @@ public class OnMarketTests
     Assert.Equal("2h ago", row.ListedLabel);
     Assert.Equal(2, row.QueuePosition);
     Assert.Equal(3, row.Quantity);
-    Assert.Equal("stepped over 2 at 500-600 - the line: 5 at 48,998-49,500", row.QueueStory);
+    Assert.Equal("Skipped 2 low balls (500-600) · Undercut 5 sellers (48,998-49,500)", row.QueueStory);
   }
 
   [Fact]
@@ -292,7 +276,7 @@ public class OnMarketTests
 
     Assert.Equal("behind 16 low balls", OnMarket.QueueTag(r));
     // Nothing was deleted - the sentence is still there for the hover.
-    Assert.Equal("stepped over 16 at 795-999 - the line: 24 at 1,000-1,500",
+    Assert.Equal("Skipped 16 low balls (795-999) · Undercut 24 sellers (1,000-1,500)",
       OnMarket.QueueStory(r));
   }
 
@@ -330,6 +314,6 @@ public class OnMarketTests
     }, Now);
 
     Assert.Equal("behind 3 low balls", rows[0].QueueTag);
-    Assert.Contains("stepped over 3", rows[0].QueueStory);
+    Assert.Contains("Skipped 3 low balls", rows[0].QueueStory);
   }
 }

@@ -110,15 +110,15 @@ public class PricingVoiceTests
     var enclave = PriceFloor.Effective(PriceFloorMode.DomanEnclave, 1_159, 0);
     var minimum = PriceFloor.Effective(PriceFloorMode.None, 1_159, 5_000);
 
-    Assert.Contains("the vendor's 1,159",
+    Assert.Contains("vendor (1,159g)",
       PricingVoice.ReconHoldReason(item, Decision(LaneOutcome.HeldThinHistory), vendor));
-    Assert.Contains("the Enclave's 2,318",
+    Assert.Contains("Doman Enclave (2,318g)",
       PricingVoice.ReconHoldReason(item, Decision(LaneOutcome.HeldThinHistory), enclave));
-    Assert.Contains("your 5,000 minimum",
+    Assert.Contains("your 5,000g minimum",
       PricingVoice.ReconHoldReason(item, Decision(LaneOutcome.HeldThinHistory), minimum));
 
     // The operand is the honest ask that lost, never the floor and never the board.
-    Assert.Contains("900/ea",
+    Assert.Contains("900g",
       PricingVoice.ReconHoldReason(item, Decision(LaneOutcome.HeldThinHistory), vendor));
   }
 

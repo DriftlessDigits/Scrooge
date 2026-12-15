@@ -4,7 +4,7 @@ namespace Scrooge.Tests;
 
 /// <summary>
 /// The 07-25 case-study boards and the 07-26 investigations, end to end:
-/// banked tape -> segment -> band -> decision. Every fixture's numbers are read
+/// banked tape -> window -> band -> decision. Every fixture's numbers are read
 /// from the ring (a COPY of the live DB, queried 2026-07-26) and its board from
 /// the same pinch's snapshot, so these are receipts, not scenarios.
 ///
@@ -16,8 +16,11 @@ namespace Scrooge.Tests;
 /// arithmetic so a wrong answer stays arguable.</para>
 ///
 /// <para>Ages are days before <see cref="L.Now"/> and preserve the tape's own
-/// order; the pipeline's shape is reproduced exactly - quality filter, newest
-/// first, Resolve, BuildLane, Decide.</para>
+/// order; the pipeline's shape is reproduced exactly - the window (quality
+/// filter, newest first, twenty), BuildLane, Decide. Since Board Pricing
+/// ruling 3 (2026-10-18) nothing cuts an era out of the window: the cliff and
+/// glide readings the 07-25 studies were named for are history, and each case
+/// below says what moved when the whole window started voting.</para>
 ///
 /// <para>Where a board row was ours it is dropped (own listings are the thing
 /// being repriced, never the market). Where the ring no longer holds an item
@@ -30,16 +33,15 @@ internal static class Tape
   public static List<LaneSale> Of(bool hq, params (long Price, double DaysAgo)[] rows)
     => rows.Select(r => new LaneSale(r.Price, L.Now - (long)(r.DaysAgo * 86400), hq)).ToList();
 
-  /// <summary>The live pricing path, minus the game: segment, lane, decision.</summary>
-  public static (RegimeSegmentModel Seg, LaneModel Lane, LaneDecision D) Price(
+  /// <summary>The live pricing path, minus the game: window, lane, decision.</summary>
+  public static (List<LaneSale> Window, LaneModel Lane, LaneDecision D) Price(
     List<LaneSale> tape, bool hq, List<LaneListing> board, long? current = null)
   {
     var cfg = L.Cfg();
-    var newestFirst = tape.Where(s => s.IsHq == hq).OrderByDescending(s => s.Timestamp).ToList();
-    var seg = RegimeSegment.Resolve(newestFirst, cfg, L.Now);
-    var lane = LanePricing.BuildLane(seg.Sales, hq, cfg, L.Now);
-    var d = LanePricing.Decide(board, lane, RegimeSegment.VelocityPerDay(seg.Sales), cfg, current);
-    return (seg, lane!, d);
+    var window = LanePricing.Window(tape, hq);
+    var lane = LanePricing.BuildLane(window, hq, cfg, L.Now);
+    var d = LanePricing.Decide(board, lane, LanePricing.VelocityPerDay(window), cfg, current);
+    return (window, lane!, d);
   }
 }
 
@@ -72,13 +74,20 @@ public class A10ConvictingExhibitTests
       (1_699, 4.59), (1_004, 4.61), (1_200, 4.89), (1_198, 4.89), (1_199, 4.89));
     var board = L.Board(1_500, 1_670, 1_675, 1_690, 1_700, 1_749, 1_750, 2_900, 2_994, 3_000);
 
-    var (seg, lane, d) = Tape.Price(tape, false, board, current: 4_000);
+    var (window, lane, d) = Tape.Price(tape, false, board, current: 4_000);
 
-    // The tape reads exactly as the live receipt did: "Sells 3,800-4,000, 6
-    // sales, they agree." The band is not wrong - it is just not in charge.
-    Assert.Equal(6, seg.SegmentCount);
-    Assert.Equal(3_800, lane.BandLow);
-    Assert.Equal(4_000, lane.BandHigh);
+    // The live receipt read "Sells 3,800-4,000, 6 sales, they agree" - the
+    // glide test had cut the window to the six newest. Since ruling 3 all
+    // fifteen vote: all are 1.5-4.9 days old (weights 0.96-0.89, near equal),
+    // so the walk is the plain ranks of the fifteen sorted ascending - 1,004,
+    // 1,198, 1,199, 1,200, 1,699, 2,204, 2,500, 2,500, 2,999, 3,500, 3,800,
+    // 3,900, 3,968, 4,000, 4,000: the 4th crosses a quarter (1,200), the 8th
+    // crosses half (2,500), the 12th crosses three quarters (3,900). The band
+    // is not in charge either way; the decision is the same.
+    Assert.Equal(15, window.Count);
+    Assert.Equal(1_200, lane.BandLow);
+    Assert.Equal(2_500, lane.Median);
+    Assert.Equal(3_900, lane.BandHigh);
 
     Assert.Equal(LaneOutcome.Undercut, d.Outcome);
     Assert.Equal(1_500, d.Anchor);
@@ -86,7 +95,7 @@ public class A10ConvictingExhibitTests
     Assert.Equal(7, d.ClusterSize);
     Assert.Equal(0, d.CraziesSkipped);
     Assert.Contains("7 sellers from 1,500 to 1,750", d.Evidence);
-    Assert.Contains("Sells 3,800-4,000, 6 sales, they agree.", d.Evidence);
+    Assert.Contains("Sells 1,200-3,900, 15 sales, they disagree.", d.Evidence);
   }
 
   [Fact]
@@ -108,9 +117,9 @@ public class A10ConvictingExhibitTests
       (1_000, 41.66), (850, 41.66), (845, 41.66));
     var board = L.Board(500, 600, 618, 619, 620, 645, 646, 650, 650, 728);
 
-    var (seg, lane, d) = Tape.Price(tape, false, board, current: 1_298);
+    var (window, lane, d) = Tape.Price(tape, false, board, current: 1_298);
 
-    Assert.Equal(19, seg.SegmentCount);
+    Assert.Equal(19, window.Count);
     Assert.Equal(1_000, lane.BandLow);
     Assert.Equal(1_298, lane.BandHigh);
 
@@ -175,9 +184,9 @@ public class RegimeInvestigationTests
       (994, 3.13), (999, 3.35), (999, 3.35));
     var board = L.Board(3, 100, 203, 497, 1_000, 1_003, 1_900);
 
-    var (seg, lane, d) = Tape.Price(tape, false, board, current: 1_100);
+    var (window, lane, d) = Tape.Price(tape, false, board, current: 1_100);
 
-    Assert.Equal(11, seg.SegmentCount);
+    Assert.Equal(11, window.Count);
     Assert.Equal(500, lane.BandLow);
     Assert.Equal(995, lane.Median);
     Assert.Equal(1_300, lane.BandHigh);
@@ -194,7 +203,7 @@ public class RegimeInvestigationTests
     // 73-115 board bait). Seven sellers walk from 73 to 115 in steps of a few
     // percent - the definition of a crowd. The tape remembers 144-232 and the
     // tape is a witness, not a judge: undercut 73 and let the market be what it
-    // is today. The 2,800 row sits above the 3x rail and is named as unreachable.
+    // is today. The 2,800 row sits past 3x the going rate and is named as flagged.
     var tape = Tape.Of(false,
       (234, 18.40), (232, 18.40), (151, 18.40), (204, 18.40), (144, 18.40), (150, 18.40), (150, 18.40),
       (19, 19.34), (20, 19.34), (20, 19.34),
@@ -203,9 +212,9 @@ public class RegimeInvestigationTests
       (249, 60.65), (245, 60.65), (241, 60.65), (230, 60.65), (220, 60.65), (216, 60.65));
     var board = L.Board(73, 74, 77, 78, 94, 105, 115, 263, 2_800);
 
-    var (seg, lane, d) = Tape.Price(tape, false, board, current: 76);
+    var (window, lane, d) = Tape.Price(tape, false, board, current: 76);
 
-    Assert.Equal(20, seg.SegmentCount);
+    Assert.Equal(20, window.Count);
     Assert.Equal(144, lane.BandLow);
     Assert.Equal(232, lane.BandHigh);
     Assert.Equal(LaneOutcome.Undercut, d.Outcome);
@@ -214,7 +223,7 @@ public class RegimeInvestigationTests
     // "cluster" may not stretch past the quarter of its own anchor - 73..91 is
     // this crowd's story; 94/105/115 are the next tier's.
     Assert.Equal(4, d.ClusterSize);
-    Assert.Contains("above the 3x ceiling", d.Evidence);
+    Assert.Contains($"1 listing at 2,800+ asks past 3x what it sells for lately", d.Evidence);
   }
 
   [Fact]
@@ -240,17 +249,24 @@ public class RegimeInvestigationTests
     Assert.Equal(901, d.Anchor);
     Assert.Equal(5, d.ClusterSize);
     Assert.Contains("Sells 800-995, 16 sales", d.Evidence);
-    // The 3,000+ rows are over 3x the 848 going rate: a rail, not a verdict.
-    Assert.Contains("3 listings at 3,000+ sit above the 3x ceiling", d.Evidence);
+    // The 3,000+ rows are over 3x the 848 going rate: a flag, not a verdict.
+    Assert.Contains("3 listings at 3,000+ ask past 3x what it sells for lately", d.Evidence);
   }
 
   [Fact]
-  public void CheeseCollection_TheCliffCutsAndTheBoardIsJustACrowd()
+  public void CheeseCollection_TheBoardIsJustACrowd_WhateverTheTapeRemembers()
   {
     // Old: 15,947 -> 7,999 [bait] - the June/July cluster at ~28,000 was still
     // voting, so the 6,994 board read as a race and we parked at the 0.5x floor.
-    // The cliff demotes it; A8 then called the board competition and A10 calls it
-    // a five-row cluster. Same anchor, three models, one honest reason.
+    // The cliff then demoted it (median 5,000); since ruling 3 the whole window
+    // votes again. The walk: the five fresh clears (0.8-1.6 days, 0.97 each)
+    // are 4.87 of 15.75 total weight and cross a quarter (3.94) at 5,000; the
+    // four at 14,899-15,000 (7.8 days, 0.835 each) cross half (7.87) at
+    // 15,000; the June cluster (18.9 days, 0.65 each) crosses three quarters
+    // (11.81) at 28,944. Median 15,000, band 5,000-28,944. A10 calls
+    // the board a five-row cluster under every one of those readings: the pack
+    // test reads half the band's FLOOR (2,500), and 6,994 is nowhere near it.
+    // Same anchor, four models, one honest reason - the board.
     var tape = Tape.Of(false,
       (5_000, 0.81), (4_999, 0.81), (4_000, 0.81), (3_999, 0.81), (4_998, 1.62),
       (15_000, 7.79), (14_999, 7.88), (14_900, 7.88), (14_899, 7.88),
@@ -259,12 +275,12 @@ public class RegimeInvestigationTests
       (28_944, 18.87), (27_120, 18.87), (27_119, 18.87));
     var board = L.Board(6_994, 6_994, 6_995, 6_995, 8_000, 15_950, 15_990, 15_998, 20_000, 24_995);
 
-    var (seg, lane, d) = Tape.Price(tape, false, board, current: 15_947);
+    var (window, lane, d) = Tape.Price(tape, false, board, current: 15_947);
 
-    Assert.Equal(SegmentCut.Cliff, seg.Cut);
-    Assert.Equal(9, seg.SegmentCount);
-    Assert.Equal(20, seg.ElectorateCount);
-    Assert.Equal(5_000, lane.Median);
+    Assert.Equal(20, window.Count);
+    Assert.Equal(5_000, lane.BandLow);
+    Assert.Equal(15_000, lane.Median);
+    Assert.Equal(28_944, lane.BandHigh);
     Assert.Equal(LaneOutcome.Undercut, d.Outcome);
     Assert.Equal(6_994, d.Anchor);
     Assert.True(d.AnchorIsListing);
@@ -332,22 +348,17 @@ public class RegimeCaseStudyTests
     // THE SEAT IS THE WRITE'S: one gil under 6,999 is the front of the line,
     // and the sentence must say so - never a seat quoted off a different price.
     Assert.Equal(1, d.Census.Seat);
-    // The doctrine's shadow agrees here (ruled 08-23) - and rides the decision
-    // so the receipt banks both worlds even when they concur.
-    Assert.Equal(6_998, d.Shadow!.Value.Price);
-    Assert.Equal("front", d.Shadow.Value.Defense);
   }
 
   [Fact]
-  public void CS14_TheMidBandGap_LiveStepsWhereTheShadowJoins()
+  public void CS14_TheMidBandGap_LiveStepsTheCrashers()
   {
     // THE DIVERGENCE CLASS (the 08-23 audit: 31 receipts, 40.8k gil in the
     // 1.25x-3x band). Two crashers at 60/70 under a 150 anchor on a ~200 lane:
     // the live walk convicts them on tape (far below band) and the F1 gap test
-    // sees daylight (150 > 70 x 1.25), so it steps; the doctrine reads
-    // 150/70 = 2.1x - no ceiling-multiple hole - and joins the front. This
-    // board is exactly what the shadow corpus exists to count, and the pin
-    // proves live pricing DID NOT MOVE while the shadow disagrees beside it.
+    // sees daylight (150 > 70 x 1.25), so it steps. The queue-doctrine shadow
+    // would have joined the front at 59; graded on 4,089 paired receipts it
+    // lost this class (Board Pricing ruling 4, 2026-10-18), and the step stays.
     var tape = Tape.Of(false,
       (200, 2.1), (210, 3.4), (205, 5.0), (198, 7.7), (202, 9.1), (200, 11.4));
     var board = L.Board(60, 70, 150, 165, 180, 185);
@@ -357,9 +368,6 @@ public class RegimeCaseStudyTests
     Assert.Equal(LaneOutcome.CrazySkipped, d.Outcome);
     Assert.Equal(150, d.Anchor);
     Assert.Equal(2, d.CraziesSkipped);
-    Assert.Equal(59, d.Shadow!.Value.Price);
-    Assert.Equal(1, d.Shadow.Value.Seat);
-    Assert.Equal(0, d.Shadow.Value.SteppedRows);
   }
 
   [Fact]
@@ -379,11 +387,6 @@ public class RegimeCaseStudyTests
     Assert.Equal(150, d.Anchor);
     Assert.Equal(1, d.CraziesSkipped);
     Assert.Equal(2, d.Census.Seat);
-    // 150/47 = 3.2x - the queue itself convicts, so live and shadow agree on
-    // stepping a real cliff. The doctrine keeps the dump-step class (the audit's
-    // 27 receipts, ~171k protected).
-    Assert.Equal(149, d.Shadow!.Value.Price);
-    Assert.Equal(1, d.Shadow.Value.SteppedRows);
   }
 
   [Fact]
@@ -400,9 +403,8 @@ public class RegimeCaseStudyTests
       (136_455, 70.54), (136_445, 70.63), (125_000, 71.43), (119_999, 71.55), (119_990, 71.84));
     var board = L.Board(34_300, 34_300, 34_300, 34_349, 34_350, 34_555, 35_995, 35_999, 36_000, 36_550);
 
-    var (seg, _, d) = Tape.Price(tape, false, board, current: 44_950);
+    var (window, _, d) = Tape.Price(tape, false, board, current: 44_950);
 
-    Assert.Equal(SegmentCut.Glide, seg.Cut);
     Assert.Equal(LaneOutcome.Undercut, d.Outcome);
     Assert.Equal(34_300, d.Anchor);
     Assert.True(d.AnchorIsListing);
@@ -475,23 +477,31 @@ public class RegimeCaseStudyTests
   [Fact]
   public void CS5b_RoofTileHq_StepsOverTheLone71_AndTakesTheRealQueue()
   {
-    // Second receipt of the same pinch. The 2,900 round cluster is a month old
-    // and the cliff demotes it; the newest three clears (195-300, this morning)
-    // are the market now. A8 parked at 300, the top of that band. A10: the 71 is
-    // a lone crazy (0.16x the row behind it, 0.36x the 195 floor) and goes; the
-    // 450 is alone but nowhere near far below anything, so it is the queue and
-    // we cut in front of it. The 4,000 is over the 3x rail.
+    // Second receipt of the same pinch. The 2,900 round cluster is a month old;
+    // the cliff used to demote it and price off the newest three clears
+    // (195-300, median 292). Since ruling 3 all sixteen vote, the half-life
+    // doing the fading: this morning's four weigh 0.99 each, the 30-day 899
+    // weighs 0.49, the eleven 38-day rows 0.41 each, 8.99 in all. Ascending,
+    // 195 + 200 + 200 reach 1.82 and the 292 crosses a quarter (2.25); 300
+    // reaches 3.80 and the 749 crosses half (4.50); 899, 999, 1,500, 1,500
+    // reach 6.52 and the 2,000 crosses three quarters (6.74). Band 292-2,000
+    // around 749. A10 reads the same either
+    // way: the 71 is a lone crazy (0.16x the row behind it, 0.24x the 292
+    // floor - was 0.36x of 195) and goes; the 450 is alone but nowhere near
+    // far below anything, so it is the queue and we cut in front of it. The
+    // 4,000 is past the 3x flag line.
     var tape = Tape.Of(true,
       (300, 0.25), (292, 0.25), (195, 0.25), (749, 0.25), (899, 30.5),
       (4_989, 38.44), (2_400, 38.44), (2_499, 38.44), (2_500, 38.44), (2_899, 38.44),
       (2_000, 38.44), (1_500, 38.44), (1_500, 38.44), (999, 38.44), (200, 38.44), (200, 38.44));
     var board = L.Board(71, 450, 4_000);
 
-    var (seg, lane, d) = Tape.Price(tape, true, board, current: 750);
+    var (window, lane, d) = Tape.Price(tape, true, board, current: 750);
 
-    Assert.Equal(SegmentCut.Cliff, seg.Cut);
-    Assert.Equal(3, seg.SegmentCount);
-    Assert.Equal(292, lane.Median);
+    Assert.Equal(16, window.Count);
+    Assert.Equal(292, lane.BandLow);
+    Assert.Equal(749, lane.Median);
+    Assert.Equal(2_000, lane.BandHigh);
     Assert.Equal(LaneOutcome.CrazySkipped, d.Outcome);
     Assert.Equal(1, d.CraziesSkipped);
     Assert.Equal(450, d.Anchor);
@@ -522,13 +532,14 @@ public class RegimeCaseStudyTests
     // Held at 290 [thin, n=2] while its only two sales - 1,005 and 1,000, six
     // days old, half a percent apart - sat there refused. The spread gate lets
     // them speak; the lone 295 row is then a crazy by both arms (0.29x the band
-    // floor, nobody behind it), so the queue empties and rule 3 prices the item
-    // at the top of what actually cleared. Same 1,005 as A8, reached honestly.
+    // floor, nobody behind it), so the step is legal and the tape names the price
+    // at the top of what actually cleared - as a step, since the board was not
+    // empty (Board Pricing ruling 2). Same 1,005 as A8, reached honestly.
     var tape = Tape.Of(true, (1_005, 6.56), (1_000, 6.56));
     var (_, lane, d) = Tape.Price(tape, true, L.Board(295), current: 290);
 
     Assert.Equal(2, lane.SampleCount);
-    Assert.Equal(LaneOutcome.EmptyBoard, d.Outcome);
+    Assert.Equal(LaneOutcome.CrazySkipped, d.Outcome);
     Assert.Equal(1, d.CraziesSkipped);
     Assert.Equal(1_005, d.Anchor);
   }
@@ -578,8 +589,17 @@ public class RegimeCaseStudyTests
   {
     // RECONSTRUCTED from [[Session - 2026-07-25 - Scrooge]] - Blue Zircon cleared
     // out of the ring before the tape reader shipped, so these numbers are the
-    // session's, not the DB's. Segmentation still does its job: the old ~975
-    // cluster is demoted and the fresh run (223-439) IS the lane.
+    // session's, not the DB's. This board convicted the old electorate (the
+    // ~975 cluster outvoting seven fresh clears at 223-439) and birthed the
+    // cliff test; since ruling 3 the twenty newest vote with no cut and the
+    // median is back at 960: the window is the fresh seven (days 1-7, weights
+    // 0.98 down to 0.85, 6.39 together) plus the thirteen newest of the old
+    // cluster (days 10-12.4, 0.75-0.79 each, about 10.1); 1,010 and the four
+    // oldest fall out. A quarter of 16.5 is 4.1, which the fresh run crosses
+    // at its fifth cheapest (380); half is 8.25, which the old pile crosses
+    // at 940 (7.14), 950 (7.90), 960 (8.68). So the floor is 380, and half
+    // of that (190) is what the pack test reads: the 99/100 pair sits at
+    // 0.26x of it; the 200s do not.
     //
     // THE SEED CANARY - and it tripped (A11, 08-02). A8 anchored 296 by calling
     // the 99/100 pair bait; A10 rule 1 immunized them as a cluster and cut in at
@@ -597,10 +617,12 @@ public class RegimeCaseStudyTests
       (940, 12.4), (1_010, 12.6), (975, 12.8), (930, 13), (975, 13.2), (920, 13.4));
     var board = L.Board(99, 100, 200, 200, 296, 297, 299);
 
-    var (seg, lane, d) = Tape.Price(tape, false, board, current: 488);
+    var (window, lane, d) = Tape.Price(tape, false, board, current: 488);
 
-    Assert.Equal(7, seg.SegmentCount); // the old cluster is demoted, not decayed
-    Assert.Equal(320, lane.Median);
+    Assert.Equal(20, window.Count);
+    Assert.Equal(380, lane.BandLow);
+    Assert.Equal(960, lane.Median);
+    Assert.Equal(975, lane.BandHigh);
     Assert.Equal(LaneOutcome.CrazySkipped, d.Outcome);
     Assert.Equal(200, d.Anchor);
     Assert.Equal(2, d.CraziesSkipped);

@@ -3,9 +3,8 @@ using System;
 namespace Scrooge;
 
 /// <summary>
-/// The run log transcript's line grammar, for the copy-out. Pure - the log entry
-/// types live in the ImGui window and cannot link into the test project, so what
-/// crosses over is the string rule alone.
+/// The run log transcript's line grammar, for the copy-out (<see cref="RunLogText"/>,
+/// the one builder of the whole text, calls it per legacy row). Pure and test-linked.
 /// </summary>
 internal static class RunLogLines
 {

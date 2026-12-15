@@ -3,45 +3,38 @@ using System.Collections.Generic;
 using Dalamud.Game.Addon.Lifecycle;
 using Dalamud.Game.Addon.Lifecycle.AddonArgTypes;
 using ECommons.DalamudServices;
-using FFXIVClientStructs.FFXIV.Client.Game;
+using Scrooge.Capture;
 
 namespace Scrooge;
 
 /// <summary>
-/// Tracks gil changes inside exchange-style addons (shops, repair vendors,
-/// materia, etc.) by snapshotting gil on PostSetup and diffing on PreFinalize.
-/// Mirrors the CurrencyTracker "Exchange" component pattern.
-///
-/// Scope is intentionally small for the first pass: only the Repair addon.
-/// The WindowAddons / NormalAddons split, target-name capture, and the full
-/// ~20-addon list are follow-ups on this same branch.
-///
-/// While active, raises <see cref="GilTrackingState"/> so the future chat
-/// catch-all doesn't double-count the same spend.
+/// Opens and closes the span of an exchange-style addon - the Repairs window and the FC
+/// chest - on PostSetup and PreFinalize. The span adapter books every witnessed wallet
+/// change inside the window as its own row, named for the addon, spent or earned by the
+/// change's sign (an FC chest withdrawal is a rise). The repair span also carries the
+/// "N items repaired." lines as each row's quantity; the listener feeds it those.
+/// One window at a time: a hooked addon opening while another is open is ignored.
 /// </summary>
 internal sealed class ExchangeTracker : IDisposable
 {
   /// <summary>
-  /// Maps each hooked addon to its granular source string. Data is logged
-  /// verbatim — any grouping (e.g. "appearance" = glamour + dye) is a UI
-  /// concern layered on top, never baked into the stored source.
-  /// Extend one addon at a time; no generic fallback.
+  /// Maps each hooked addon to the span that books it under its capture class. Data is
+  /// logged verbatim - any grouping (e.g. "appearance" = glamour + dye) is a UI concern
+  /// layered on top, never baked into the stored capture class. One addon at a time; no generic
+  /// fallback.
   /// </summary>
-  private static readonly Dictionary<string, string> AddonSources = new()
+  private static readonly Dictionary<string, ISpan> AddonSpans = new()
   {
-    { "Repair", "repair" },
-    { "FreeCompanyChest", "fc_chest" },
+    { "Repair", GilTracker.Seam.Repair },
+    { "FreeCompanyChest", GilTracker.Seam.FcChest },
   };
 
-  private bool _active;
-  private long _openGil;
-  private string _counterparty = "";
-  private string _source = "";
-  private IDisposable? _catchallBlock;
+  /// <summary>The span of the window that is open, null when none is.</summary>
+  private ISpan? _open;
 
   internal ExchangeTracker()
   {
-    foreach (var addonName in AddonSources.Keys)
+    foreach (var addonName in AddonSpans.Keys)
     {
       Svc.AddonLifecycle.RegisterListener(AddonEvent.PostSetup, addonName, OnOpen);
       Svc.AddonLifecycle.RegisterListener(AddonEvent.PreFinalize, addonName, OnClose);
@@ -50,61 +43,31 @@ internal sealed class ExchangeTracker : IDisposable
 
   public void Dispose()
   {
-    foreach (var addonName in AddonSources.Keys)
+    foreach (var addonName in AddonSpans.Keys)
     {
       Svc.AddonLifecycle.UnregisterListener(AddonEvent.PostSetup, addonName, OnOpen);
       Svc.AddonLifecycle.UnregisterListener(AddonEvent.PreFinalize, addonName, OnClose);
     }
-    _catchallBlock?.Dispose();
-    _catchallBlock = null;
+    _open?.Close();
+    _open = null;
   }
 
   private void OnOpen(AddonEvent type, AddonArgs args)
   {
-    if (_active) return; // ignore nested openings — one snapshot per session
-    if (!AddonSources.TryGetValue(args.AddonName, out var source)) return;
-    if (GameSafe.PlayerGil() is not long openGil) return; // no baseline — skip this session
+    if (_open is not null) return; // ignore nested openings - one span per window
+    if (!AddonSpans.TryGetValue(args.AddonName, out var span)) return;
 
-    _openGil = openGil;
-    _counterparty = args.AddonName; // window titles come later for addons that need them
-    _source = source;
-    _active = true;
-    _catchallBlock?.Dispose();
-    _catchallBlock = GilTrackingState.Block($"exchange:{source}");
-
-    Svc.Log.Debug($"[GilTrack] {source} opened: snapshot {_openGil:N0}g");
+    // The addon names the rows: item and counterparty, as the window rows always carried.
+    span.Open(args.AddonName, args.AddonName);
+    _open = span;
+    Svc.Log.Debug($"[GilTrack] {span.Source} opened");
   }
 
   private void OnClose(AddonEvent type, AddonArgs args)
   {
-    if (!_active) return;
-
-    try
-    {
-      if (GameSafe.PlayerGil() is not long currentGil) return;
-
-      var diff = currentGil - _openGil;
-      if (diff > 0)
-        RecordExchange("earned", diff, _source, _counterparty);
-      else if (diff < 0)
-        RecordExchange("spent", -diff, _source, _counterparty);
-
-      Svc.Log.Debug($"[GilTrack] {_source} closed: diff {diff:N0}g");
-    }
-    finally
-    {
-      _active = false;
-      _counterparty = "";
-      _source = "";
-      _catchallBlock?.Dispose();
-      _catchallBlock = null;
-    }
-  }
-
-  private static void RecordExchange(string direction, long amount, string source, string counterparty)
-  {
-    var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-    GilStorage.InsertTransaction(now, direction, source, amount,
-      0, counterparty, "", 1, (int)amount, false, "", counterparty);
+    if (_open is null || !AddonSpans.TryGetValue(args.AddonName, out var span) || span != _open) return;
+    span.Close();
+    _open = null;
+    Svc.Log.Debug($"[GilTrack] {span.Source} closed");
   }
 }

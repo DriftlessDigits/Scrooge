@@ -1,0 +1,93 @@
+{
+ "vendor_at_bell": [
+  {
+   "id": 1066,
+   "ts": 1792349736,
+   "old_gil": 24455588,
+   "new_gil": 24475588,
+   "delta": 20000,
+   "territory": 1185,
+   "flags": "NormalConditions|OccupiedSummoningBell",
+   "addons": "RetainerSellList",
+   "last_line": "[57] You sell 4 clear demimateria III for 20,000 gil."
+  },
+  {
+   "id": 1065,
+   "ts": 1792349734,
+   "old_gil": 24452588,
+   "new_gil": 24455588,
+   "delta": 3000,
+   "territory": 1185,
+   "flags": "NormalConditions|OccupiedSummoningBell",
+   "addons": "RetainerSellList",
+   "last_line": "[57] You sell 3 clear demimateria II for 3,000 gil."
+  }
+ ],
+ "teleport_line_before": [
+  {
+   "id": 1055,
+   "ts": 1792344021,
+   "old_gil": 24437219,
+   "new_gil": 24436203,
+   "delta": -1016,
+   "territory": 129,
+   "flags": "NormalConditions|BetweenAreas|BetweenAreas51",
+   "addons": "",
+   "last_line": "[57] You spent 1,016 gil."
+  }
+ ],
+ "teleport_line_after": [
+  {
+   "id": 1067,
+   "ts": 1792352212,
+   "old_gil": 24475588,
+   "new_gil": 24475080,
+   "delta": -508,
+   "territory": 1185,
+   "flags": "NormalConditions|BetweenAreas|BetweenAreas51",
+   "addons": "",
+   "last_line": "[57] You change to reaper.",
+   "line_after": []
+  }
+ ],
+ "npc_purchase": [
+  {
+   "id": 946,
+   "ts": 1792202486,
+   "old_gil": 24925515,
+   "new_gil": 24425515,
+   "delta": -500000,
+   "territory": 1185,
+   "flags": "NormalConditions|OccupiedInEvent",
+   "addons": "Shop",
+   "last_line": "",
+   "line_after": []
+  }
+ ],
+ "fare": [
+  {
+   "id": 802,
+   "ts": 1791159740,
+   "old_gil": 24659285,
+   "new_gil": 24658671,
+   "delta": -614,
+   "territory": 129,
+   "flags": "NormalConditions|BetweenAreas|BetweenAreas51",
+   "addons": "",
+   "last_line": ""
+  }
+ ],
+ "catchall": [
+  {
+   "id": 1022,
+   "ts": 1792248868,
+   "old_gil": 24378595,
+   "new_gil": 24379595,
+   "delta": 1000,
+   "territory": 1346,
+   "flags": "NormalConditions|BoundByDuty|BoundByDuty56",
+   "addons": "",
+   "last_line": "[57] Thank you for the elixir! Take care, and good luck!"
+  }
+ ]
+}

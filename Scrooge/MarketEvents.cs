@@ -5,35 +5,26 @@ using System.Linq;
 namespace Scrooge;
 
 /// <summary>
-/// Market memory - the append-diff core (LanePricing/StandingMemory mold: no game
-/// reads, no storage, no statics, linked into Scrooge.Tests). Diffs an incoming
-/// board scan against the stored snapshot and emits one row per change.
+/// Pure market-memory diff core (linked into <c>Scrooge.Tests</c>): compares an incoming
+/// board scan against the prior snapshot and emits <see cref="MarketEvent"/> changes.
 ///
-/// The memory is STROBOSCOPIC (design Section 2): foreign activity is only ever
-/// observed as a window between two scans, never at a point. So this core never
-/// stamps a point timestamp on a foreign event - it works in identity + price
-/// space only, and the wiring wraps the result in an <see cref="ObservationWindow"/>
-/// (seen_after, seen_by) before persisting.
-///
-/// Identity is SOFT (Drift's ruling, design Section 3): a foreign listing is matched
-/// across scans on (retainer, qty, HQ); price is the mutable field that can move
-/// without breaking the match. Two listings from the same retainer at the same
-/// qty/HQ are a "twin" collision - unresolvable by soft identity, so every event
-/// touching such a key is flagged <c>ambiguous_match</c> rather than guessed
-/// (the fence-lesson tripwire: the ambiguity becomes a queryable count, not a vibe).
+/// <para>Foreign activity is observed only across bounded intervals (<see cref="ObservationWindow"/>:
+/// <c>seen_after</c> to <c>seen_by</c>) rather than point timestamps. Listings match across scans
+/// by soft identity <c>(retainer, quantity, isHq)</c>; same-key twin collisions mark emitted
+/// events <c>Ambiguous = true</c> so ambiguity stays explicitly queryable.</para>
 /// </summary>
 internal static class MarketEvents
 {
   /// <summary>One live board listing at scan time. Identity = (Retainer, Quantity, IsHq); UnitPrice is mutable.</summary>
   internal readonly record struct BoardListing(string Retainer, int Quantity, bool IsHq, long UnitPrice, bool IsOwn);
 
-  /// <summary>The diff kinds (design Section 3, append-diff shape).</summary>
+  /// <summary>Diff event kinds.</summary>
   internal enum EventKind { Appeared, Disappeared, PriceMoved }
 
-  /// <summary>Where the observation came from. Every row is <c>own_scan</c> until the 4.0 community eye lands.</summary>
+  /// <summary>Observation source (<c>OwnScan</c> for local board scans; <c>Community</c> reserved for DC data).</summary>
   internal enum Observer { OwnScan, Community }
 
-  /// <summary>Certainty tier (design Section 3). Foreign disappearances stay <c>Observed</c> forever; own can be <c>Confirmed</c> by GilTrack.</summary>
+  /// <summary>Certainty tier. Foreign disappearances stay <c>Observed</c>; own listings upgrade to <c>Confirmed</c> via GilTrack.</summary>
   internal enum Certainty { Observed, Confirmed }
 
   /// <summary>
@@ -178,11 +169,9 @@ internal static class MarketEvents
     => new(EventKind.PriceMoved, now.Retainer, now.Quantity, now.IsHq, oldPrice, now.UnitPrice, now.IsOwn, ambiguous, null);
 
   /// <summary>
-  /// Wraps a diffed event in the window + observer it is persisted with. The
-  /// certainty tier falls out of ownership: a foreign row is always Observed; an own
-  /// row is Observed at diff time and only reaches Confirmed once GilTrack confirms
-  /// the sale (design Section 3). Foreign events NEVER carry a point timestamp - the
-  /// window is the only timing this method will attach.
+  /// Wraps a diffed event in its <see cref="ObservationWindow"/> and <see cref="Observer"/>.
+  /// Certainty derives from ownership (<see cref="Certainty.Confirmed"/> only for own sales);
+  /// foreign events carry only the observation window, never a point timestamp.
   /// </summary>
   internal static MarketEventRow ToRow(MarketEvent ev, ObservationWindow window, Observer observer)
   {

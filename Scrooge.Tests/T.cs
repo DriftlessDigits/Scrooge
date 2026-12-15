@@ -20,7 +20,11 @@ internal static class T
     SealToGilRate = sealRate,
     SealRateEmpirical = empirical,
     Rules = cfg ?? new RoutingConfig(),
+    NowUnix = BatchNowUnix,
   };
+
+  /// <summary>The fixed instant every test batch is stamped at (2026-09-15 00:00 UTC). The pure rules never read it; Collect does.</summary>
+  public const long BatchNowUnix = 1_789_430_400;
 
   public static RoutingItemInputs Gear(
     int vendor = 0,
@@ -32,11 +36,7 @@ internal static class T
     double? velocity = null,
     long? communityMedian = null,
     int communityCount = 0,
-    long? tapeMedian = null,
-    int tapeCount = 0,
-    double? tapeAgeDays = null,
-    long? lookAsk = null,
-    double? lookAgeHours = null,
+    ListWrite? write = null,
     bool equipment = true,
     bool marketable = true,
     bool? desynthable = null,
@@ -64,11 +64,7 @@ internal static class T
     MeltBandPrior = meltPrior,
     SealValue = seals,
     MarketVelocity = velocity,
-    LocalTapeMedian = tapeMedian,
-    LocalTapeSampleCount = tapeCount,
-    LocalTapeAgeDays = tapeAgeDays,
-    LookAsk = lookAsk,
-    LookAgeHours = lookAgeHours,
+    Write = write,
     CommunityMedian = communityMedian,
     CommunitySampleCount = communityCount,
     DesynthColor = redSkillup ? DesynthSkillupColor.Red : skillup ? DesynthSkillupColor.Yellow : null,
@@ -78,4 +74,25 @@ internal static class T
     IsProtected = isProtected,
     ProtectionReason = protection,
   };
+
+  /// <summary>
+  /// The write (Board Pricing ruling 5): what the spine would list the item at
+  /// today. Confident by default - a board of five read an hour ago, ten sales
+  /// behind the going rate, our own tape. A doubt branch is the thin ice the
+  /// router turns into a review when the write wins.
+  /// </summary>
+  public static ListWrite Write(
+    long ask,
+    DoubtBranch doubt = DoubtBranch.None,
+    LaneSource source = LaneSource.Local,
+    int sellers = 5,
+    int sales = 10,
+    double? boardAgeHours = 1,
+    LaneOutcome outcome = LaneOutcome.Undercut,
+    bool listing = true)
+    => new(ask, outcome, listing, doubt, source, sellers, sales, boardAgeHours);
+
+  /// <summary>The spine held: one sale, no board read. A hold is not a price.</summary>
+  public static ListWrite Held()
+    => new(null, LaneOutcome.HeldThinHistory, false, DoubtBranch.NoTape, null, 0, 1, null);
 }

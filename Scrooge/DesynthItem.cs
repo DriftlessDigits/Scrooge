@@ -1,4 +1,3 @@
-using FFXIVClientStructs.FFXIV.Client.Game;
 
 namespace Scrooge;
 
@@ -51,13 +50,13 @@ internal sealed class DesynthItem
   /// unique/untradable item" checkbox to be ticked before its Desynthesize
   /// button enables. Set when Lumina <c>Item.IsUntradable</c> or
   /// <c>Item.IsUnique</c> is true. The orchestrator auto-clicks the checkbox
-  /// when this is set — not a protection flag, just a ceremony the player
+  /// when this is set - not a protection flag, just a ceremony the player
   /// shouldn't have to manage during a bulk run.
   /// </summary>
   public bool RequiresUntradableConfirm { get; init; }
 
   /// <summary>The inventory slot this item lives in (for the orchestrator).</summary>
-  public InventoryType Container { get; init; }
+  public uint Container { get; init; }
 
   /// <summary>Inventory slot index within <see cref="Container"/>. Reserved for future precision-gearset matching.</summary>
   public int SlotIndex { get; init; }
@@ -66,10 +65,8 @@ internal sealed class DesynthItem
   public bool Selected { get; set; }
 
   /// <summary>
-  /// True for a pile row that is NOT in the salvage agent's current list - it
-  /// lives in the bag category the window's filter is hiding (decision walk,
-  /// 2026-08-30). Rendered checkable like any row; the run holds checked hidden
-  /// rows aside and the category walk melts them after switching the filter.
+  /// True for a melt-routed bag row hidden under another salvage filter category.
+  /// Rendered checkable; checked rows are held aside and melted during the category walk.
   /// </summary>
   public bool Hidden { get; init; }
 

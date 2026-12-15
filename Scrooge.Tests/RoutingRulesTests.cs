@@ -35,7 +35,7 @@ public class RoutingScoresTests
   public void ValueVerdict_CarriesAllFourScores()
   {
     var v = RoutingRules.Evaluate(
-      T.Gear(sale: (50_000, 0, 5), seals: 400, melt: 3_000, vendor: 900), T.Batch(sealRate: 25));
+      T.Gear(write: T.Write(50_000), seals: 400, melt: 3_000, vendor: 900), T.Batch(sealRate: 25));
     Assert.Equal(RoutingExit.List, v.Exit);
     Assert.NotNull(v.Scores);
     Assert.Equal(50_000, v.Scores!.Value.List);
@@ -56,53 +56,54 @@ public class RoutingScoresTests
   }
 
   [Fact]
-  public void SettledTape_ScoresListWhenTheOwnSaleIsSilent()
+  public void TheWrite_IsTheListScore()
   {
-    // F6 (ruled 08-22): this world's banked settled sales - everyone's tape,
-    // already trusted to BUILD prices - finally seated as a List scoring
-    // witness. No own sale, tape at 120 over 8 banked sales: the router reads
-    // the table its accuser reads, and the 75-gil-class penny referral never
-    // has to happen.
-    var v = RoutingRules.Evaluate(
-      T.Gear(vendor: 4, tapeMedian: 120, tapeCount: 8, tapeAgeDays: 6), T.Batch());
+    // Board Pricing ruling 5 (2026-10-18): the List operand is what the spine
+    // would write today - the same number the walk page's List cell shows. No
+    // own sale, no DC, a write of 120 under a 4-gil counter: List, at 120, and
+    // the reason says where the number came from.
+    var v = RoutingRules.Evaluate(T.Gear(vendor: 4, write: T.Write(120, sellers: 8)), T.Batch());
     Assert.Equal(RoutingExit.List, v.Exit);
     Assert.Equal(120, v.Scores!.Value.List);
-    Assert.Contains("this world's settled sales", v.Reason);
+    Assert.Contains("you'd write 120", v.Reason);
+    Assert.Contains("8 on the board", v.Reason);
   }
 
   [Fact]
-  public void SettledTape_LocalOutranksDC_TheVetoNeverFires()
+  public void TheDcMedian_IsContextNeverTheOperand()
   {
-    // F4's precedence law: with the local tape speaking, the DC's read is
-    // context, not the witness - even when the DC number is bigger.
+    // The DC prices only through the write's community substitute lane. A
+    // bare DC median beside a write - even a bigger one - changes nothing.
     var v = RoutingRules.Evaluate(
-      T.Gear(seals: 400, tapeMedian: 30_000, tapeCount: 6,
-        communityMedian: 60_000, communityCount: 9), T.Batch(sealRate: 25));
+      T.Gear(seals: 400, write: T.Write(30_000), communityMedian: 60_000, communityCount: 9),
+      T.Batch(sealRate: 25));
     Assert.Equal(RoutingExit.List, v.Exit);
     Assert.Equal(30_000, v.Scores!.Value.List);
-    Assert.Contains("this world's settled sales", v.Reason);
+    Assert.DoesNotContain("the DC pays", v.Reason);
   }
 
   [Fact]
-  public void SettledTape_AFreshOwnSaleStillOutranksIt()
+  public void TheOwnSale_IsTheAsideNeverTheOperand()
   {
-    // The own receipt is the strongest witness the plugin holds - the tape
-    // speaks only where it is silent or stale.
+    // The Folded Futon (2026-10-18): the old ladder seated your September sale
+    // as the List number while the walk page said no legal ask. The write is
+    // the number; the sale rides under it as the one receipt in your name.
     var v = RoutingRules.Evaluate(
-      T.Gear(sale: (50_000, 0, 5), saleAgeDays: 3, tapeMedian: 9_000, tapeCount: 20),
+      T.Gear(write: T.Write(888, sellers: 18, sales: 20), sale: (970, 0, 5), saleAgeDays: 37),
       T.Batch());
     Assert.Equal(RoutingExit.List, v.Exit);
-    Assert.Equal(50_000, v.Scores!.Value.List);
+    Assert.Equal(888, v.Scores!.Value.List);
+    Assert.Contains("You last sold one at 970, 37d ago.", v.Reason);
   }
 
   [Fact]
-  public void SettledTape_UnderTheFloor_ForfeitsListWithoutAccusing()
+  public void TheWrite_UnderTheFloor_ForfeitsListWithoutAccusing()
   {
-    // The Tumbleclaw composition, bag-side: a tape clearing under the minimum
-    // names an honest ask the floor refuses - List forfeits, the other exits
-    // compete, and no contradiction theater rides along.
+    // The Tumbleclaw composition, bag-side: a write under the minimum is an
+    // ask the floor refuses - List forfeits, the other exits compete, and no
+    // contradiction theater rides along.
     var v = RoutingRules.Evaluate(
-      T.Gear(vendor: 4, tapeMedian: 44, tapeCount: 12), T.Batch(cfg: new RoutingConfig
+      T.Gear(vendor: 4, write: T.Write(44)), T.Batch(cfg: new RoutingConfig
       {
         MinimumListingPrice = 75,
       }));
@@ -111,25 +112,28 @@ public class RoutingScoresTests
   }
 
   [Fact]
-  public void SettledTape_TooFewSales_StaysSilent()
+  public void AHeldWrite_LeavesListUnscored()
   {
-    // The same min-samples bar every market witness answers to: a 1-sale tape
-    // never SCORES List. The item routes exactly as it did before the witness
-    // existed - here, the evidence-only door (Review, leaning List).
-    var v = RoutingRules.Evaluate(
-      T.Gear(vendor: 400, tapeMedian: 9_000, tapeCount: 1), T.Batch());
+    // The spine held (one sale, no board read): a hold is not a price. The item
+    // routes exactly as it did before the write existed - here, the
+    // evidence-only door (Review, leaning List).
+    var v = RoutingRules.Evaluate(T.Gear(vendor: 400, write: T.Held()), T.Batch());
     Assert.True(v.IsReview);
-    Assert.DoesNotContain("this world's settled sales", v.Reason);
+    Assert.Null(v.Scores!.Value.List);
+    Assert.DoesNotContain("you'd write", v.Reason);
   }
 
   [Fact]
-  public void CommunityVeto_PutsTheMedianItWeighedInTheListSlot()
+  public void ABareDcMedian_NoLongerSeatsList()
   {
-    // No local sale - the community median IS the list witness the router used.
+    // Before ruling 5 the community veto put the DC's median in the List slot
+    // when no local witness spoke. The DC still prices - through the write's
+    // substitute lane - but a median with no write behind it is a number
+    // nobody would list at.
     var v = RoutingRules.Evaluate(
       T.Gear(seals: 400, communityMedian: 60_000, communityCount: 8), T.Batch(sealRate: 25));
-    Assert.Equal(RoutingExit.List, v.Exit);
-    Assert.Equal(60_000, v.Scores!.Value.List);
+    Assert.Equal(RoutingExit.Gc, v.Exit);
+    Assert.Null(v.Scores!.Value.List);
   }
 
   [Fact]
@@ -155,59 +159,47 @@ public class RoutingScoresTests
 public class ListEvidenceTests
 {
   [Fact]
-  public void SaleOnRecord_ListsConfidently()
+  public void AWrite_ListsConfidently()
   {
-    var v = RoutingRules.Evaluate(T.Gear(sale: (20_000, 0, 5)), T.Batch());
+    var v = RoutingRules.Evaluate(T.Gear(write: T.Write(20_000)), T.Batch());
     Assert.Equal(RoutingExit.List, v.Exit);
     Assert.False(v.IsReview);
   }
 
-  // THE DOOR GATES ARE GONE (cleanup pass): a sale is evidence of what the market
-  // pays, and the exits compete on score. A small sale, a slow sale or a dead
-  // world velocity no longer disqualifies the List exit - it just gives the other
-  // exits a smaller number to beat.
+  // THE DOOR GATES ARE GONE (cleanup pass), and since Board Pricing ruling 5
+  // the write is the List score: the exits compete on it. A small write, a
+  // slow seller or a dead world velocity no longer disqualifies the List exit
+  // - it just gives the other exits a smaller number to beat.
 
   [Fact]
-  public void SmallSale_StillScoresAsTheListValue()
+  public void ASmallWrite_StillScoresAsTheListValue()
   {
-    var v = RoutingRules.Evaluate(T.Gear(vendor: 100, sale: (14_999, 0, 5)), T.Batch());
+    var v = RoutingRules.Evaluate(T.Gear(vendor: 100, write: T.Write(14_999)), T.Batch());
     Assert.Equal(RoutingExit.List, v.Exit);
     Assert.Equal(14_999, v.Scores!.Value.List);
   }
 
   [Fact]
-  public void SlowSale_StillLists()
-  {
-    var v = RoutingRules.Evaluate(T.Gear(vendor: 100, sale: (20_000, 0, 11)), T.Batch());
-    Assert.Equal(RoutingExit.List, v.Exit);
-  }
-
-  [Fact]
-  public void UnknownSitTime_Lists()
-    => Assert.Equal(RoutingExit.List,
-      RoutingRules.Evaluate(T.Gear(sale: (20_000, 0, null)), T.Batch()).Exit);
-
-  [Fact]
-  public void UnknownSitTime_DeadAlmanacVelocity_StillLists()
+  public void DeadAlmanacVelocity_StillListsOnTheWrite()
   {
     var v = RoutingRules.Evaluate(
-      T.Gear(vendor: 100, sale: (20_000, 0, null), velocity: 0.05), T.Batch());
+      T.Gear(vendor: 100, write: T.Write(20_000), velocity: 0.05), T.Batch());
     Assert.Equal(RoutingExit.List, v.Exit);
   }
 
   [Fact]
-  public void NonGear_SaleScoresAsIs()
+  public void NonGear_TheWriteScoresAsIs()
     => Assert.Equal(RoutingExit.List,
-      RoutingRules.Evaluate(T.Gear(equipment: false, sale: (6_000, 0, null)), T.Batch()).Exit);
+      RoutingRules.Evaluate(T.Gear(equipment: false, write: T.Write(6_000)), T.Batch()).Exit);
 
   [Fact]
   public void SubLowStock_WinningListing_Lists()
   {
     // THE LOW-STOCK DECREE IS DEAD (ruled 08-22): sub-750 stock used to seize a
     // 20k listing for the GC because 20k sat under a 45k escape nobody could see.
-    // Exits compete on score, period - a live 20k sale beats 100 seals of turn-in,
+    // Exits compete on score, period - a 20k write beats 100 seals of turn-in,
     // and restocking is the player's call, made at the dashboard's warning color.
-    var v = RoutingRules.Evaluate(T.Gear(seals: 100, sale: (20_000, 0, 5)), T.Batch(stock: 700));
+    var v = RoutingRules.Evaluate(T.Gear(seals: 100, write: T.Write(20_000)), T.Batch(stock: 700));
     Assert.Equal(RoutingExit.List, v.Exit);
     Assert.DoesNotContain("Venture low", v.Reason);
   }
@@ -217,7 +209,7 @@ public class ListEvidenceTests
   {
     // Same law from the other side - always listed, now for the honest reason
     // (score), not because 50k happened to clear a hidden escape.
-    var v = RoutingRules.Evaluate(T.Gear(seals: 100, sale: (50_000, 0, 5)), T.Batch(stock: 700));
+    var v = RoutingRules.Evaluate(T.Gear(seals: 100, write: T.Write(50_000)), T.Batch(stock: 700));
     Assert.Equal(RoutingExit.List, v.Exit);
   }
 }
@@ -228,7 +220,7 @@ public class ReviewBandTests
   public void ScoresInsideBand_DegradeToReview()
   {
     // |20000 - 17000| = 3000 = exactly 15% of 20000: inside.
-    var v = RoutingRules.Evaluate(T.Gear(sale: (20_000, 0, 5), melt: 17_000), T.Batch());
+    var v = RoutingRules.Evaluate(T.Gear(write: T.Write(20_000), melt: 17_000), T.Batch());
     Assert.Equal(RoutingExit.List, v.Exit);
     Assert.True(v.IsReview);
     Assert.Equal(RoutingExit.Desynth, v.RunnerUp);
@@ -237,7 +229,7 @@ public class ReviewBandTests
   [Fact]
   public void ScoresOutsideBand_StayConfident()
   {
-    var v = RoutingRules.Evaluate(T.Gear(sale: (20_000, 0, 5), melt: 16_999), T.Batch());
+    var v = RoutingRules.Evaluate(T.Gear(write: T.Write(20_000), melt: 16_999), T.Batch());
     Assert.Equal(RoutingExit.List, v.Exit);
     Assert.False(v.IsReview);
   }
@@ -245,8 +237,8 @@ public class ReviewBandTests
   [Fact]
   public void BorderlineGcContender_ThinStock_TiltsToChurn()
   {
-    // gc = 720 x 25 = 18000, inside the band vs list 20000; stock < full band.
-    var v = RoutingRules.Evaluate(T.Gear(seals: 720, sale: (20_000, 0, 5)), T.Batch(stock: 1_200));
+    // gc = 720 x 25 = 18000, inside the band vs list 20000; stock < S-curve full-value floor (1,000).
+    var v = RoutingRules.Evaluate(T.Gear(seals: 720, write: T.Write(20_000)), T.Batch(stock: 950));
     Assert.Equal(RoutingExit.Gc, v.Exit);
     Assert.Contains("tilted to turn-in", v.Reason);
   }
@@ -254,9 +246,9 @@ public class ReviewBandTests
   [Fact]
   public void BorderlineGcContender_FullStock_StaysReview()
   {
-    // 1,250: at the tilt band's edge (no thin-stock tilt) and barely onto the
-    // curve (~96% seal value) - the tie survives and Review is the honest call.
-    var v = RoutingRules.Evaluate(T.Gear(seals: 720, sale: (20_000, 0, 5)), T.Batch(stock: 1_250));
+    // 1,000: at the S-curve full-value edge (no thin-stock tilt) - the tie survives
+    // and Review is the honest call.
+    var v = RoutingRules.Evaluate(T.Gear(seals: 720, write: T.Write(20_000)), T.Batch(stock: 1_000));
     Assert.True(v.IsReview);
   }
 
@@ -273,7 +265,7 @@ public class ReviewBandTests
     // The saturation tilt's own convicting board, re-decided by the curve:
     // 5,100 tokens is past the melt line, seals score at nothing, and the gil
     // exit wins outright - no projection, no tie to break.
-    var v = RoutingRules.Evaluate(T.Gear(seals: 720, sale: (20_000, 0, 5)),
+    var v = RoutingRules.Evaluate(T.Gear(seals: 720, write: T.Write(20_000)),
       T.Batch(stock: 5_100));
     Assert.Equal(RoutingExit.List, v.Exit);
     Assert.False(v.IsReview);
@@ -285,7 +277,7 @@ public class ReviewBandTests
     // 2,262 tokens = ~31% seal value: 720 seals score ~5,500 against a 20,000
     // sale. The old flat rate made this a Review tie; the curve makes it no
     // contest. (Drift's live numbers from the day the saturation tilt shipped.)
-    var v = RoutingRules.Evaluate(T.Gear(seals: 720, sale: (20_000, 0, 5)),
+    var v = RoutingRules.Evaluate(T.Gear(seals: 720, write: T.Write(20_000)),
       T.Batch(stock: 2_262));
     Assert.Equal(RoutingExit.List, v.Exit);
     Assert.False(v.IsReview);
@@ -306,7 +298,7 @@ public class ReviewBandTests
   {
     // No stock read = no curve: the seal pile scores at full rate and this
     // stays the honest Review tie it always was.
-    var v = RoutingRules.Evaluate(T.Gear(seals: 720, sale: (20_000, 0, 5)),
+    var v = RoutingRules.Evaluate(T.Gear(seals: 720, write: T.Write(20_000)),
       T.Batch(stock: null));
     Assert.True(v.IsReview);
   }
@@ -346,7 +338,7 @@ public class SkillupTests
   public void Skillup_OutranksOrdinaryLocalSale()
   {
     // 20k sale vs a yellow worth 50k: the rare skillup wins.
-    var v = RoutingRules.Evaluate(T.Gear(skillup: true, sale: (20_000, 0, 5)), T.Batch());
+    var v = RoutingRules.Evaluate(T.Gear(skillup: true, write: T.Write(20_000)), T.Batch());
     Assert.Equal(RoutingExit.Desynth, v.Exit);
     Assert.Contains("Skillup", v.Reason);
   }
@@ -355,17 +347,20 @@ public class SkillupTests
   public void VeryVeryHighLocalSale_OutranksSkillup()
   {
     // 200k sale vs yellow 50k: melting this is burning gil - market wins.
-    var v = RoutingRules.Evaluate(T.Gear(skillup: true, sale: (200_000, 0, 5)), T.Batch());
+    var v = RoutingRules.Evaluate(T.Gear(skillup: true, write: T.Write(200_000)), T.Batch());
     Assert.Equal(RoutingExit.List, v.Exit);
   }
 
   [Fact]
   public void VeryVeryHighCommunityValue_OutranksSkillup()
   {
-    // Never sold locally, but the DC pays 200k on enough samples - the
-    // community veto outbids both the seals and the priced skillup.
+    // Never sold locally, but the DC pays 200k on enough samples - the write
+    // off the DC's lane outbids both the seals and the priced skillup. On thin
+    // ice (no tape of ours), so the player rules it, but List leads.
     var v = RoutingRules.Evaluate(
-      T.Gear(skillup: true, seals: 500, communityMedian: 200_000, communityCount: 5),
+      T.Gear(skillup: true, seals: 500,
+        write: T.Write(200_000, doubt: DoubtBranch.NoTape, source: LaneSource.Community),
+        communityMedian: 200_000, communityCount: 5),
       T.Batch());
     Assert.Equal(RoutingExit.List, v.Exit);
   }
@@ -375,9 +370,9 @@ public class SkillupTests
   {
     // An 80k sale outbids a yellow (50k) but NOT a red (100k) - red is rarer.
     Assert.Equal(RoutingExit.List,
-      RoutingRules.Evaluate(T.Gear(skillup: true, sale: (80_000, 0, 5)), T.Batch()).Exit);
+      RoutingRules.Evaluate(T.Gear(skillup: true, write: T.Write(80_000)), T.Batch()).Exit);
     Assert.Equal(RoutingExit.Desynth,
-      RoutingRules.Evaluate(T.Gear(redSkillup: true, sale: (80_000, 0, 5)), T.Batch()).Exit);
+      RoutingRules.Evaluate(T.Gear(redSkillup: true, write: T.Write(80_000)), T.Batch()).Exit);
   }
 
   [Fact]
@@ -385,7 +380,7 @@ public class SkillupTests
   {
     // 95k sale vs a red worth 100k: inside the review band - honest coin flip,
     // the player rules it.
-    var v = RoutingRules.Evaluate(T.Gear(redSkillup: true, sale: (95_000, 0, 5)), T.Batch());
+    var v = RoutingRules.Evaluate(T.Gear(redSkillup: true, write: T.Write(95_000)), T.Batch());
     Assert.True(v.IsReview);
   }
 }
@@ -622,164 +617,115 @@ public class FallbackTests
   }
 }
 
-public class CommunityCrossCheckTests
+public class TheDcThroughTheWriteTests
 {
-  // Rule 6 veto: gear with no LOCAL sale used to lose to seals by forfeit —
-  // the market was never consulted. DC settled sales are the missing witness.
+  // The community veto (rule 6) used to seat the DC's median as the List score
+  // when the local witnesses were silent. Since Board Pricing ruling 5 the DC
+  // speaks through ONE door: the write's community substitute lane, which the
+  // spine consults when our own window is thin. A write off that lane carries
+  // the no-tape doubt branch, so its wins are the player's to rule.
 
   [Fact]
-  public void CommunityBeatsSeals_RoutesToList()
+  public void TheDcPricesThroughTheWrite_AndItsWinIsThinIce()
   {
-    // 2,000 seals at 25 gil/seal = 50,000; the DC pays 100,000 — list it.
+    // 2,000 seals at 25 gil/seal = 50,000; the write off the DC's lane is
+    // 100,000 - List leads, in review, with the turn-in as the runner-up.
     var v = RoutingRules.Evaluate(
-      T.Gear(seals: 2000, communityMedian: 100_000, communityCount: 3), T.Batch());
+      T.Gear(seals: 2000, write: T.Write(100_000, doubt: DoubtBranch.NoTape, source: LaneSource.Community),
+        communityMedian: 100_000, communityCount: 3), T.Batch());
     Assert.Equal(RoutingExit.List, v.Exit);
-    Assert.False(v.IsReview);
-    Assert.Contains("Universalis community", v.Reason);
+    Assert.True(v.IsReview);
+    Assert.Equal(RoutingExit.Gc, v.RunnerUp);
+    Assert.Contains("The DC's sales set the going rate here.", v.Reason);
+    Assert.Contains("your call", v.Reason);
   }
 
   [Fact]
-  public void CommunityBelowSeals_SealsStillWin()
+  public void ADcWriteBelowSeals_SealsStillWin()
   {
     var v = RoutingRules.Evaluate(
-      T.Gear(seals: 2000, communityMedian: 30_000, communityCount: 5), T.Batch());
+      T.Gear(seals: 2000, write: T.Write(30_000, doubt: DoubtBranch.NoTape, source: LaneSource.Community),
+        communityMedian: 30_000, communityCount: 5), T.Batch());
     Assert.Equal(RoutingExit.Gc, v.Exit);
   }
 
   [Fact]
-  public void ThinCommunitySample_DoesNotVeto()
+  public void ThinCommunitySample_IsNoWrite_AndNoVeto()
   {
-    // Two DC sales is gossip, not evidence — same bar the lane uses.
+    // Two DC sales is gossip, not evidence - the spine's own bar, so no write
+    // comes out of them, and nothing else re-opens List for the DC.
     var v = RoutingRules.Evaluate(
       T.Gear(seals: 2000, communityMedian: 100_000, communityCount: 2), T.Batch());
     Assert.Equal(RoutingExit.Gc, v.Exit);
   }
 
   [Fact]
-  public void CommunityNearSeals_DegradesToReview()
+  public void TheLabrys_TheStaleOwnSaleIsTheAside_TheWriteIsTheNumber()
   {
-    // 55k vs 50k is inside the 15% band — honest Review, List leading.
-    var v = RoutingRules.Evaluate(
-      T.Gear(seals: 2000, communityMedian: 55_000, communityCount: 3), T.Batch());
-    Assert.Equal(RoutingExit.List, v.Exit);
-    Assert.True(v.IsReview);
-    Assert.Equal(RoutingExit.Gc, v.RunnerUp);
-  }
-
-  [Fact]
-  public void LocalSaleEvidence_OutranksCommunity()
-  {
-    // A real FRESH local sale below the list floor already answered the question —
-    // the community number never re-litigates rule 4's rejection.
-    var v = RoutingRules.Evaluate(
-      T.Gear(seals: 2000, sale: (3_000, 0, 5), saleAgeDays: 3,
-        communityMedian: 100_000, communityCount: 5),
-      T.Batch());
-    Assert.Equal(RoutingExit.Gc, v.Exit);
-  }
-
-  // ---- SF-B2 (ruled 2026-08-13): "let the DC speak if the local sale is stale" ----
-
-  [Fact]
-  public void StaleLocalSale_NoLongerSilencesTheCommunity()
-  {
-    // THE LABRYS EXHIBIT (2026-08-13): an April sale at 13,338 silenced 9 fresh
-    // DC sales at ~7,780, and the row sat unruled in Review over a question the
-    // DC had already answered. A sale past the window is the same evidential
-    // silence as no sale - the veto runs and the DC's number wins.
+    // THE LABRYS EXHIBIT (2026-08-13): an April sale at 13,338 once silenced 9
+    // fresh DC sales at ~7,780. Under ruling 5 the sale never seats anything:
+    // the write off the DC's lane is the operand and the old sale is named
+    // under it, with its age, as the receipt it is.
     var v = RoutingRules.Evaluate(
       T.Gear(seals: 1691, sale: (13_338, 0, 5), saleAgeDays: 107,
+        write: T.Write(7_780, doubt: DoubtBranch.NoTape, source: LaneSource.Community),
         communityMedian: 7_780, communityCount: 9),
       T.Batch(sealRate: 2));
     Assert.Equal(RoutingExit.List, v.Exit);
     Assert.Equal(7_780, v.Scores!.Value.List);
-    Assert.Contains("Universalis community", v.Reason);
-    // The verdict names the sale it overruled - outranked, not forgotten.
-    Assert.Contains("13,338", v.Reason);
-    Assert.Contains("fresher", v.Reason);
+    Assert.Contains("You last sold one at 13,338, 107d ago.", v.Reason);
   }
 
   [Fact]
-  public void SaleInsideTheWindow_StillOutranksCommunity()
+  public void AFreshOwnSale_DoesNotOutrankTheWriteEither()
   {
-    // RoutingRules.LocalSaleSeniorityDays is the wall: day 14 is still ours.
+    // The seniority wall (14 days) is gone with the ladder: fresh or stale,
+    // the sale is the aside. A 3,000 sale three days old beside a 100,000
+    // write routes on the write.
     var v = RoutingRules.Evaluate(
-      T.Gear(seals: 2000, sale: (3_000, 0, 5), saleAgeDays: 14,
-        communityMedian: 100_000, communityCount: 5),
-      T.Batch());
-    Assert.Equal(RoutingExit.Gc, v.Exit);
-  }
-
-  [Fact]
-  public void SaleWithUnknownAge_KeepsTheOldBehavior()
-  {
-    // An unstamped batch (age null) must not invent staleness - fail toward
-    // the pre-SF-B2 shape, where any local sale outranks the DC.
-    var v = RoutingRules.Evaluate(
-      T.Gear(seals: 2000, sale: (3_000, 0, 5),
-        communityMedian: 100_000, communityCount: 5),
-      T.Batch());
-    Assert.Equal(RoutingExit.Gc, v.Exit);
-  }
-
-  [Fact]
-  public void StaleSale_OpensTheEvidenceOnlyBranchToo()
-  {
-    // Same silence, other gate (same-pattern-same-scope): gear with no melt or
-    // seal evidence and only a stale sale gets the community/velocity witnesses,
-    // exactly as a never-sold item does.
-    var v = RoutingRules.Evaluate(
-      T.Gear(sale: (3_000, 0, 5), saleAgeDays: 60,
-        communityMedian: 20_000, communityCount: 4),
+      T.Gear(seals: 2000, sale: (3_000, 0, 5), saleAgeDays: 3,
+        write: T.Write(100_000, doubt: DoubtBranch.NoTape, source: LaneSource.Community)),
       T.Batch());
     Assert.Equal(RoutingExit.List, v.Exit);
-    Assert.Contains("the DC buys it", v.Reason);
+    Assert.Equal(100_000, v.Scores!.Value.List);
   }
 
   [Fact]
-  public void VentureLowStock_NoLongerOutranksTheCommunityVeto()
+  public void VentureLowStock_NeverOutranksTheWrite()
   {
-    // The decree outranked the veto BY DESIGN; the design died 08-22. A DC that
-    // pays 100k for what the seals value at ~50k is the witness the veto exists
-    // to hear, and thin stock no longer shouts it down.
+    // The low-stock decree died 08-22; thin stock still does not shout a
+    // 100,000 write down to a 50,000 turn-in.
     var v = RoutingRules.Evaluate(
-      T.Gear(seals: 2000, communityMedian: 100_000, communityCount: 3), T.Batch(stock: 600));
+      T.Gear(seals: 2000, write: T.Write(100_000, doubt: DoubtBranch.NoTape, source: LaneSource.Community)),
+      T.Batch(stock: 600));
     Assert.NotEqual(RoutingExit.Gc, v.Exit);
     Assert.DoesNotContain("Venture low", v.Reason);
   }
 
-  // Evidence-only branch: DC history outranks home-world velocity as witness.
-
   [Fact]
-  public void EvidenceOnly_CommunityAboveWorthFloor_ListsConfidently()
+  public void EvidenceOnly_ADcMedianWithNoWrite_IsTheHonestShrug()
   {
+    // The evidence-only door's own DC rung is gone with the veto: no write
+    // means the spine could not price it, and a DC median the spine did not
+    // use is not a List score. Review, leaning List, vendor as the runner-up.
     var v = RoutingRules.Evaluate(
       T.Gear(communityMedian: 20_000, communityCount: 4), T.Batch());
     Assert.Equal(RoutingExit.List, v.Exit);
-    Assert.False(v.IsReview);
-    Assert.Contains("the DC buys it", v.Reason);
+    Assert.True(v.IsReview);
+    Assert.DoesNotContain("the DC buys it", v.Reason);
   }
 
   [Fact]
-  public void EvidenceOnly_SmallCommunityMedian_StillWitnessesTheList()
+  public void EvidenceOnly_ASmallDcWrite_IsASmallListScore()
   {
-    // The worth floor retired with the door gates: the DC's read is the price
-    // witness, and a small median is a small List score, not a disqualification.
+    // The worth floor retired with the door gates: a small write is a small
+    // List score, not a disqualification - the vendor takes it when the vendor
+    // scores higher.
     var v = RoutingRules.Evaluate(
-      T.Gear(vendor: 300, communityMedian: 800, communityCount: 6), T.Batch());
+      T.Gear(vendor: 300, write: T.Write(800, doubt: DoubtBranch.NoTape, source: LaneSource.Community)),
+      T.Batch());
     Assert.Equal(RoutingExit.List, v.Exit);
     Assert.Equal(800, v.Scores!.Value.List);
-  }
-
-  [Fact]
-  public void EvidenceOnly_CommunityOutranksDeadVelocity()
-  {
-    // Velocity ~0 on one world hides gear that sells DC-wide — the community
-    // read wins over the velocity shrug.
-    var v = RoutingRules.Evaluate(
-      T.Gear(velocity: 0.01, communityMedian: 20_000, communityCount: 4), T.Batch());
-    Assert.Equal(RoutingExit.List, v.Exit);
-    Assert.Contains("the DC buys it", v.Reason);
   }
 }
 
@@ -796,17 +742,19 @@ public class PriceVelocityWitnessTests
   // ---- High value + dead velocity: List-and-forget / Review, NEVER confident Vendor ----
 
   [Fact]
-  public void CashmereHood_HighCommunityValue_DeadWorldVelocity_ListsNotVendors()
+  public void CashmereHood_HighDcWrite_DeadWorldVelocity_ListsNotVendors()
   {
     // The DC pays ~95k on 8 sales; world velocity is 0/day. DC travel means a
-    // dead-world listing still sells to world-hoppers — the price witness
-    // clears the listing floor, so it lists, never confident-vendors for 1 gil.
+    // dead-world listing still sells to world-hoppers - the write off the DC's
+    // lane clears the counter by a mile, so it lists (on thin ice: no tape of
+    // our own), never confident-vendors for 1 gil.
     var v = RoutingRules.Evaluate(
-      T.Gear(vendor: 1, velocity: 0.0, communityMedian: 95_000, communityCount: 8),
+      T.Gear(vendor: 1, velocity: 0.0,
+        write: T.Write(95_000, doubt: DoubtBranch.NoTape, source: LaneSource.Community),
+        communityMedian: 95_000, communityCount: 8),
       T.Batch());
     Assert.Equal(RoutingExit.List, v.Exit);
-    Assert.False(v.IsReview);
-    Assert.Contains("the DC buys it", v.Reason);
+    Assert.Equal(95_000, v.Scores!.Value.List);
   }
 
   [Fact]
@@ -821,23 +769,22 @@ public class PriceVelocityWitnessTests
     Assert.Equal(RoutingExit.Vendor, v.RunnerUp);
   }
 
-  // ---- Low value + live velocity: the DC's price IS the witness ----
+  // ---- Low value + live velocity: the write IS the witness ----
 
   [Fact]
-  public void GreenBeret_LowCommunityValue_LiveVelocity_ListsAtTheDcPrice()
+  public void GreenBeret_LowDcWrite_LiveVelocity_ListsAtTheWrite()
   {
     // 7 community receipts at ~1 gil with a live world velocity: it moves, and
     // the DC says what it moves AT. Since the door gates retired there is no
     // worth floor to fail - the junk price is simply a junk List score, and the
     // vendor takes it whenever the vendor scores higher.
     var v = RoutingRules.Evaluate(
-      T.Gear(vendor: 1, velocity: 0.2, communityMedian: 1, communityCount: 7),
+      T.Gear(vendor: 1, velocity: 0.2,
+        write: T.Write(1, doubt: DoubtBranch.NoTape, source: LaneSource.Community),
+        communityMedian: 1, communityCount: 7),
       T.Batch());
     Assert.Equal(RoutingExit.List, v.Exit);
     Assert.Equal(1, v.Scores!.Value.List);
-    // The reason names settled DC sales, not a forecast: "fetches" is what an
-    // unsold item would get, and the operand here is 7 sales that already happened.
-    Assert.Contains("the DC buys it", v.Reason);
     Assert.DoesNotContain("fetches", v.Reason);
     Assert.DoesNotContain("floor", v.Reason);
   }
@@ -871,7 +818,7 @@ public class RoutingFloorTests
   [Fact]
   public void NoFloorConfigured_ChangesNothing()
   {
-    var v = RoutingRules.Evaluate(T.Gear(sale: (900, 0, 3), vendor: 100), T.Batch());
+    var v = RoutingRules.Evaluate(T.Gear(write: T.Write(900), vendor: 100), T.Batch());
     Assert.Equal(RoutingExit.List, v.Exit);
     Assert.Equal(900, v.Scores!.Value.List);
   }
@@ -882,7 +829,7 @@ public class RoutingFloorTests
     // Honest ask 900, minimum 5,000: no legal listing exists. The vendor is still
     // a real exit and wins it on score - nothing is priced UP to reach the floor.
     var v = RoutingRules.Evaluate(
-      T.Gear(sale: (900, 0, 3), vendor: 100),
+      T.Gear(write: T.Write(900), vendor: 100),
       T.Batch(cfg: Floor(PriceFloorMode.None, minimum: 5_000)));
     Assert.Equal(RoutingExit.Vendor, v.Exit);
     Assert.Null(v.Scores!.Value.List);
@@ -892,7 +839,7 @@ public class RoutingFloorTests
   public void AnAskUnderTheVendorFloor_ForfeitsList_ButTheVendorStillTakesIt()
   {
     var v = RoutingRules.Evaluate(
-      T.Gear(sale: (900, 0, 3), vendor: 1_159),
+      T.Gear(write: T.Write(900), vendor: 1_159),
       T.Batch(cfg: Floor(PriceFloorMode.Vendor)));
     Assert.Equal(RoutingExit.Vendor, v.Exit);
     Assert.Null(v.Scores!.Value.List);
@@ -903,18 +850,18 @@ public class RoutingFloorTests
   public void AnAskThatClearsTheFloor_KeepsItsListScore()
   {
     var v = RoutingRules.Evaluate(
-      T.Gear(sale: (5_000, 0, 3), vendor: 1_159),
+      T.Gear(write: T.Write(5_000), vendor: 1_159),
       T.Batch(cfg: Floor(PriceFloorMode.Vendor)));
     Assert.Equal(RoutingExit.List, v.Exit);
     Assert.Equal(5_000, v.Scores!.Value.List);
   }
 
   [Fact]
-  public void TheCommunityWitnessAnswersToTheFloorToo()
+  public void AWriteOffTheDcsLaneAnswersToTheFloorToo()
   {
-    // No local sale: the DC's read is the honest ask, and it fails the same law.
+    // No local sale: the DC's lane wrote the ask, and it fails the same law.
     var v = RoutingRules.Evaluate(
-      T.Gear(vendor: 1_159, communityMedian: 900, communityCount: 8),
+      T.Gear(vendor: 1_159, write: T.Write(900, doubt: DoubtBranch.NoTape, source: LaneSource.Community)),
       T.Batch(cfg: Floor(PriceFloorMode.Vendor)));
     Assert.NotEqual(RoutingExit.List, v.Exit);
     Assert.Null(v.Scores!.Value.List);
@@ -926,7 +873,7 @@ public class RoutingFloorTests
     // 2x1,159 = 2,318. A 900 ask forfeits List; selling at 1,159 would realize half
     // of what the Enclave pays, so the item is kept in the bags instead.
     var v = RoutingRules.Evaluate(
-      T.Gear(sale: (900, 0, 3), vendor: 1_159),
+      T.Gear(write: T.Write(900), vendor: 1_159),
       T.Batch(cfg: Floor(PriceFloorMode.DomanEnclave)));
     Assert.Equal(RoutingExit.Hold, v.Exit);
     Assert.Contains("Kept in bags for the Enclave", v.Reason);
@@ -944,7 +891,7 @@ public class RoutingFloorTests
     // ("worth 5,000 there" over an Enclave that pays 20). The payout operand is
     // always 2x vendor; the minimum gets named as the rule that bound.
     var v = RoutingRules.Evaluate(
-      T.Gear(sale: (300, 0, 3), vendor: 10),
+      T.Gear(write: T.Write(300), vendor: 10),
       T.Batch(cfg: Floor(PriceFloorMode.DomanEnclave, minimum: 5_000)));
     Assert.Equal(RoutingExit.Hold, v.Exit);
     Assert.Contains("worth 20 there", v.Reason);
@@ -958,7 +905,7 @@ public class RoutingFloorTests
     // The hold is the LAST answer, not the first: melt and the turn-in get their
     // ordinary comparison, and a measurable melt beats sitting in the bags.
     var v = RoutingRules.Evaluate(
-      T.Gear(sale: (900, 0, 3), vendor: 1_159, melt: 40_000),
+      T.Gear(write: T.Write(900), vendor: 1_159, melt: 40_000),
       T.Batch(cfg: Floor(PriceFloorMode.DomanEnclave)));
     Assert.Equal(RoutingExit.Desynth, v.Exit);
   }
@@ -967,7 +914,7 @@ public class RoutingFloorTests
   public void UnderTheEnclaveFloor_SealsStillCompeteAndCanWin()
   {
     var v = RoutingRules.Evaluate(
-      T.Gear(sale: (900, 0, 3), vendor: 1_159, seals: 400),
+      T.Gear(write: T.Write(900), vendor: 1_159, seals: 400),
       T.Batch(sealRate: 25, cfg: Floor(PriceFloorMode.DomanEnclave)));
     Assert.Equal(RoutingExit.Gc, v.Exit);
   }
@@ -976,7 +923,7 @@ public class RoutingFloorTests
   public void TheEnclaveHoldNeverFiresForAnItemTheFloorDidNotRefuse()
   {
     var v = RoutingRules.Evaluate(
-      T.Gear(sale: (5_000, 0, 3), vendor: 1_159),
+      T.Gear(write: T.Write(5_000), vendor: 1_159),
       T.Batch(cfg: Floor(PriceFloorMode.DomanEnclave)));
     Assert.Equal(RoutingExit.List, v.Exit);
   }
@@ -990,77 +937,44 @@ public class RoutingFloorTests
       T.Batch(cfg: Floor(PriceFloorMode.DomanEnclave)));
     Assert.Equal(RoutingExit.Desynth, v.Exit);
   }
-
-  // ========================================================================
-  // The two agreeing 14s (3b-8, RULED B1.5b/c)
-  // ========================================================================
-
-  [Fact]
-  public void TheTwoFourteens_AreTwoNamedConstantsMeasuringTwoThings()
-  {
-    // WITNESS SENIORITY vs EVIDENCE FRESHNESS. They agreed at 14 and one's doc claimed
-    // it "mirrored" the other, which welded two different questions - whose evidence
-    // wins, and whether any of it is still current. Both are named now, each with its
-    // own reason, so a retune of either cannot move the other by accident.
-    Assert.Equal(14, RoutingRules.LocalSaleSeniorityDays);
-    Assert.Equal(14, BoardConfidence.EvidenceStaleDays);
-  }
-
-  [Fact]
-  public void TheSeniorityWall_RunsOffTheConstantAndNotAConfigOmission()
-  {
-    // It used to run by accident: a RoutingConfig init property BeginBatch never copied,
-    // so the record default always won. The behaviour must be identical off the constant
-    // - a sale exactly AT the wall still outranks the DC, one past it does not.
-    var atTheWall = RoutingRules.Evaluate(
-      T.Gear(seals: 2000, sale: (3_000, 0, 5), saleAgeDays: RoutingRules.LocalSaleSeniorityDays,
-        communityMedian: 100_000, communityCount: 5),
-      T.Batch());
-    Assert.Equal(RoutingExit.Gc, atTheWall.Exit);
-
-    var pastIt = RoutingRules.Evaluate(
-      T.Gear(seals: 2000, sale: (3_000, 0, 5), saleAgeDays: RoutingRules.LocalSaleSeniorityDays + 1,
-        communityMedian: 100_000, communityCount: 5),
-      T.Batch());
-    Assert.NotEqual(RoutingExit.Gc, pastIt.Exit);
-  }
 }
 
-public class LookWitnessTests
+public class ThinIceTests
 {
-  // THE LOOK'S RUNG (ruled 08-23 - the Nightsteel Sword, routing receipt 2356):
-  // recon runs the whole pricing spine on a real board and banks its answer, and
-  // the router consumes it as its best available evidence when the settled rungs
-  // are silent. Reaching the rung at all means the history is thin, so a List
-  // that WINS on the Look goes to Bag decisions; a Look that loses fairly lets
-  // the better exit ride.
+  // THE LOOK RUNG'S LAW, KEPT FOR THE WRITE (ruled 08-23, the Nightsteel Sword;
+  // Board Pricing ruling 5, 2026-10-18): "if the sale history is thin or we
+  // aren't confident in the price calc, then send it to Decisions." The write
+  // carries the walk's own doubt branch; a List that WINS on a doubtful write
+  // goes to Bag decisions, and one that loses fairly lets the better exit ride.
 
   [Fact]
-  public void TheNightsteelSword_AFreshLookSendsItToDecisions_NotSilentlyToGc()
+  public void TheNightsteelSword_AThinIceWriteSendsItToDecisions_NotSilentlyToGc()
   {
-    // The receipt's own numbers: gc ~2,150, melt 1,537, vendor 414, tape 2 sales
-    // (under the bar), and a banked Look at 20,454 off a 5-seller queue. The old
-    // ladder never scored List and called GC "Unanimous" - a lane that never voted.
+    // The receipt's own numbers: gc ~2,150, melt 1,537, vendor 414, two sales
+    // (under the bar), and the spine's write at 20,454 off a 5-seller queue
+    // with no tape of ours behind it. The old ladder never scored List and
+    // called GC "Unanimous" - a lane that never voted.
     var v = RoutingRules.Evaluate(
-      T.Gear(seals: 86, melt: 1_537, vendor: 414, tapeMedian: 20_000, tapeCount: 2,
-        lookAsk: 20_454, lookAgeHours: 0.2),
+      T.Gear(seals: 86, melt: 1_537, vendor: 414,
+        write: T.Write(20_454, doubt: DoubtBranch.NoTape, sellers: 5, sales: 2, boardAgeHours: 0.2)),
       T.Batch(sealRate: 25));
 
     Assert.Equal(RoutingExit.List, v.Exit);
     Assert.True(v.IsReview);
     Assert.False(v.BandTie); // a referral, never "a dead heat"
-    Assert.Contains("your Look", v.Reason);
     Assert.Contains("20,454", v.Reason);
+    Assert.Contains("too few sales on your world", v.Reason);
+    Assert.Contains("your call", v.Reason);
     Assert.Equal(RoutingExit.Gc, v.RunnerUp);
     Assert.Equal(20_454, v.Scores!.Value.List);
   }
 
   [Fact]
-  public void ALookThatLosesFairly_LetsTheBetterExitRide_NoReview()
+  public void AThinIceWriteThatLosesFairly_LetsTheBetterExitRide_NoReview()
   {
-    // The lane was consulted and lost - that is the whole fix; no human needed.
+    // The board was consulted and lost - that is the whole fix; no human needed.
     var v = RoutingRules.Evaluate(
-      T.Gear(seals: 86, melt: 1_537, vendor: 414, lookAsk: 400, lookAgeHours: 2),
+      T.Gear(seals: 86, melt: 1_537, vendor: 414, write: T.Write(400, doubt: DoubtBranch.NoTape)),
       T.Batch(sealRate: 25));
     Assert.Equal(RoutingExit.Gc, v.Exit);
     Assert.False(v.IsReview);
@@ -1068,30 +982,13 @@ public class LookWitnessTests
   }
 
   [Fact]
-  public void AFreshLookClosesTheCommunityVetosDoor()
+  public void AWriteThatLostToTheCounter_FallsToRule8WithItsLossOnTheRecord()
   {
-    // The veto's premise is "the market was never consulted" - a Look IS the
-    // market consulted (final pass, 08-23). Look 400 loses to GC fairly; the
-    // DC's 50,000 story must not re-open List over our own board's read, let
-    // alone ride it confident where the Look's own win would be review.
+    // "No local evidence" is false once the spine has priced the item. A
+    // write that lost to vendor falls to rule 8 - never to a confident DC
+    // List or a "no price on record" review.
     var v = RoutingRules.Evaluate(
-      T.Gear(seals: 86, melt: 1_537, vendor: 414, lookAsk: 400, lookAgeHours: 2,
-        communityMedian: 50_000, communityCount: 8),
-      T.Batch(sealRate: 25));
-    Assert.Equal(RoutingExit.Gc, v.Exit);
-    Assert.False(v.IsReview);
-    Assert.DoesNotContain("the DC pays", v.Reason);
-    Assert.Equal(400, v.Scores!.Value.List); // the Look's loss stays on the receipt
-  }
-
-  [Fact]
-  public void AFreshLookBarsTheEvidenceOnlyShrugToo()
-  {
-    // "No local evidence" is false once recon has priced the item off our live
-    // board. A Look that lost to vendor falls to rule 8 with its loss on the
-    // record - never to a confident DC List or a "no price on record" review.
-    var v = RoutingRules.Evaluate(
-      T.Gear(vendor: 500, lookAsk: 40, lookAgeHours: 1,
+      T.Gear(vendor: 500, write: T.Write(40, doubt: DoubtBranch.NoTape),
         communityMedian: 50_000, communityCount: 8),
       T.Batch());
     Assert.Equal(RoutingExit.Vendor, v.Exit);
@@ -1101,40 +998,50 @@ public class LookWitnessTests
   }
 
   [Fact]
-  public void NoFreshLook_KeepsTheOldLadder()
+  public void NoWrite_GcWinsTheFightListNeverEntered()
   {
-    // The pre-rung Nightsteel behavior, now the fallback: no Look banked, thin
-    // tape, GC wins the fight List never entered.
+    // The pre-rung Nightsteel behavior, still the fallback: the spine held,
+    // and GC wins the fight List never entered.
     var v = RoutingRules.Evaluate(
-      T.Gear(seals: 86, melt: 1_537, vendor: 414, tapeMedian: 20_000, tapeCount: 2),
+      T.Gear(seals: 86, melt: 1_537, vendor: 414, write: T.Held()),
       T.Batch(sealRate: 25));
     Assert.Equal(RoutingExit.Gc, v.Exit);
     Assert.Null(v.Scores!.Value.List);
   }
 
   [Fact]
-  public void TheSettledRungsOutrankTheLook()
+  public void AConfidentWrite_RidesConfident()
   {
-    // A speaking tape seats the List score; the Look never fires and the verdict
-    // rides confident (no thin-history review) - the rung is strictly the
-    // silent-rungs fallback.
+    // Our own tape behind the board, no doubt branch: the win is the router's,
+    // not the player's.
     var v = RoutingRules.Evaluate(
-      T.Gear(seals: 10, tapeMedian: 5_000, tapeCount: 5, lookAsk: 20_454),
+      T.Gear(seals: 10, write: T.Write(5_000, sales: 5)),
       T.Batch(sealRate: 25));
     Assert.Equal(RoutingExit.List, v.Exit);
     Assert.False(v.IsReview);
-    Assert.Contains("settled sales", v.Reason);
     Assert.Equal(5_000, v.Scores!.Value.List);
   }
 
   [Fact]
-  public void ALookUnderTheFloor_ForfeitsListLikeEveryOtherWitness()
+  public void EveryDoubtBranch_IsSpokenPlainInTheReview()
   {
-    // The one floor law reads the Look through the same honest-ask ladder: an
-    // ask that cannot clear the floor means no legal listing exists, and the
-    // other exits compete without a review.
+    foreach (var doubt in new[] { DoubtBranch.NoTape, DoubtBranch.DeadHeat, DoubtBranch.UnconvictableHq })
+    {
+      var v = RoutingRules.Evaluate(T.Gear(vendor: 100, write: T.Write(5_000, doubt: doubt)), T.Batch());
+      Assert.True(v.IsReview);
+      Assert.Contains(ListWrite.DoubtClause(doubt), v.Reason);
+      Assert.DoesNotContain(doubt.ToString(), v.Reason);
+    }
+  }
+
+  [Fact]
+  public void AThinIceWriteUnderTheFloor_ForfeitsListLikeAnyOther()
+  {
+    // The one floor law reads the write like any ask: one that cannot clear
+    // the floor means no legal listing exists, and the other exits compete
+    // without a review.
     var v = RoutingRules.Evaluate(
-      T.Gear(seals: 86, vendor: 30, lookAsk: 40, lookAgeHours: 1),
+      T.Gear(seals: 86, vendor: 30, write: T.Write(40, doubt: DoubtBranch.NoTape)),
       T.Batch(sealRate: 25, cfg: new RoutingConfig { MinimumListingPrice = 75 }));
     Assert.Equal(RoutingExit.Gc, v.Exit);
     Assert.False(v.IsReview);
@@ -1144,10 +1051,11 @@ public class LookWitnessTests
   public void BandTie_IsTheBandDoorsClaimAlone()
   {
     // The review band's genuine tie carries BandTie (the case page's "a dead
-    // heat" keys off it); the Look-review above must not - see the Nightsteel
-    // pin's BandTie assert. Own sale 2,600 vs melt 2,500 sits inside the 15%.
+    // heat" keys off it); the thin-ice review above must not - see the
+    // Nightsteel pin's BandTie assert. A 2,600 write vs melt 2,500 sits inside
+    // the 15%.
     var v = RoutingRules.Evaluate(
-      T.Gear(sale: (2_600, 0, 5), melt: 2_500),
+      T.Gear(write: T.Write(2_600), melt: 2_500),
       T.Batch());
     Assert.True(v.IsReview);
     Assert.True(v.BandTie);
